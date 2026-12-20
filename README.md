@@ -49,6 +49,38 @@ Fresh-install head-to-head across **34 tasks / 102 runs** (`hard`, multi-file `r
 
 ---
 
+## Auditable SQLite Session History & Verifiable Benchmarks (`.harness/grantbound.db`)
+
+Unlike typical coding harnesses that scatter loose `.jsonl` or markdown session files across your home directory with no integrity checks or policy context, Grantbound stores the **entire agent session history, every governed tool receipt, every matched policy rule, and every pre-write file checkpoint** inside a single local SQLite database (`.harness/grantbound.db`, using Node 22's built-in `node:sqlite`).
+
+- **One SQLite database instead of loose session files**: Query any session, tool call, policy decision, or rollback snapshot with standard SQL (`sqlite3`), Studio UI, or CI verification scripts.
+- **Tamper-evident SHA-256 hash chain (`gb_receipts`)**: Every governed read, write, edit, and shell command records a sequential `seq`, `prev_hash` -> `event_hash` chain starting from genesis (`0000...`), `input_hash`, `matchedPolicies`, `policyVersion`, `provenance`, `approved_by`, and `reversible_by`. Modifying or deleting any row breaks the chain.
+- **Linked session transcript (`harness_sessions`)**: Every `user`, `assistant`, and `tool` turn is persisted in SQLite with each tool observation linked directly to its cryptographic `receiptId`.
+- **Cross-restart undo (`harness_checkpoints`)**: Every `workspace.write` / `workspace.edit` captures the pre-write file snapshot bound to `receipt_id`, enabling 1-click rollback even after restarting the CLI or Studio.
+- **Provable benchmarks & audits**: Combine `.harness/grantbound.db` with optional ATIF-v1.6 exports (`--atif-trajectory`) to verify every command and file edit performed during a benchmark run. Full walkthrough at [grantbound.com/audit-trail](https://grantbound.com/audit-trail/).
+
+### Sample Hash-Chained Ledger (from a `MultiPL-E TypeScript` run)
+
+| `seq` | `capability_id` | `operation` | `matchedPolicies` (`policyVersion`) | `prev_hash` -> `event_hash` (prefix) |
+| :---: | :--- | :---: | :--- | :--- |
+| `1` | `memory:agent:coder` | `read` | `["agent:coder-res-memory:*"]` (`policy-32`) | `000000000000` -> `8b110e917a24` |
+| `2` | `memory:agent:coder` | `read` | `["agent:coder-res-memory:*"]` (`policy-32`) | `8b110e917a24` -> `fe6b130d2365` |
+| `3` | `workspace.glob` | `execute` | `["agent:coder-cap-workspace.glob"]` (`policy-32`) | `fe6b130d2365` -> `569aef7fe4b1` |
+| `4` | `workspace.read` | `execute` | `["agent:coder-cap-workspace.read"]` (`policy-32`) | `569aef7fe4b1` -> `bf5b062c9931` |
+| `5` | `workspace.bash` | `execute` | `["agent:coder-cap-workspace.bash"]` (`policy-32`) | `bf5b062c9931` -> `de6b411c062c` |
+
+```bash
+# Inspect any workspace's hash-chained audit ledger and session history directly
+sqlite3 .harness/grantbound.db \
+  "SELECT seq, capability_id, status, substr(prev_hash,1,12), substr(event_hash,1,12), created_at FROM gb_receipts ORDER BY seq;"
+
+# Verify zero broken links in the SHA-256 receipt chain
+sqlite3 .harness/grantbound.db \
+  "SELECT count(*) AS broken_links FROM gb_receipts cur JOIN gb_receipts prev ON cur.seq = prev.seq + 1 WHERE cur.prev_hash != prev.event_hash;"
+```
+
+---
+
 ## Grantbound Studio Showcase
 
 ### 1. Chat, Tool Activity, Reversible Checkpoints & HMAC Approval Cards
