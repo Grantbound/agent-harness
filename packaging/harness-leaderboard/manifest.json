@@ -6,11 +6,11 @@
   "homepage": "https://github.com/Grantbound/agent-harness",
   "license": "MIT",
   "logo": "logo.svg",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "install": {
     "release": {
       "url": "https://github.com/Grantbound/agent-harness/releases/download/v<version>/grantbound-linux-x64.tar.gz",
-      "sha256": "4feb66c630493be9b5bd8e43c5bdba59d1b5840b361f2b8fe0e61c5f930b6ee0",
+      "sha256": "8d42e47c349a5ddc64b1d177814d16678ff81b5a188e09081be8f3e424781da1",
       "unpack": [
         "grantbound"
       ]
