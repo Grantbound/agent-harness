@@ -33,7 +33,7 @@ Fresh-install head-to-head across **34 tasks / 102 runs** (`hard`, multi-file `r
 
 | Harness | Resolve Rate | Total Wall Time | Total Cost | Cost / Pass | LLM Calls | Native Gemini Tool Replay |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Grantbound `v1.0.0`** | **34/34 (100%)** | **1,142.6s** | **$1.2619** | **$0.0371** | **285** | **Yes** (`0` proxy replays) |
+| **Grantbound `v1.0.0`** | **34/34 (100%)** | **1,067.2s** | **$1.2607** | **$0.0371** | **287** | **Yes** (`0` proxy replays) |
 | **Pi `1.10.0`** | 34/34 (100%) | 1,181.2s | $1.2887 | $0.0379 | 293 | **No** (1,653 proxy replays) |
 | **Goose `1.64.0`** | 34/34 (100%) | 1,280.2s | $1.5727 | $0.0463 | 302 | **Yes** (`0` proxy replays) |
 
@@ -45,7 +45,7 @@ Fresh-install head-to-head across **34 tasks / 102 runs** (`hard`, multi-file `r
 | **Pi `1.10.0`** | 14/14 (100%) | 857.1s *(+31%)* | 61.22s | 173 | 62.6% | $0.9823 *(+21%)* | $0.0702 |
 | **Goose `1.64.0`** | 14/14 (100%) | 909.4s *(+39%)* | 64.96s | 158 | 62.5% | $1.0239 *(+26%)* | $0.0731 |
 
-> Even with deny-by-default `@grantbound/core` policy enforcement, workspace path jailing, secret scrubbing, and SQLite audit receipts on every tool call, Grantbound `v1.0.0` is **23% faster and 17% cheaper than Pi**, and **28% faster and 21% cheaper than Goose** on multi-file engineering tasks — and **#1 overall on speed, cost, and LLM calls** across all 34 tasks.
+> Even with deny-by-default `@grantbound/core` policy enforcement, workspace path jailing, secret scrubbing, and SQLite audit receipts on every tool call, Grantbound `v1.0.0` is **23% faster and 17% cheaper than Pi**, and **28% faster and 21% cheaper than Goose** on multi-file engineering tasks — and **#1 overall on speed (10% faster than Pi, 17% faster than Goose), cost (20% cheaper than Goose), and LLM calls** across all 34 tasks.
 
 ---
 

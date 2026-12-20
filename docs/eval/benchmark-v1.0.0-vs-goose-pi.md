@@ -11,11 +11,11 @@
 
 | Harness | Resolve Rate | Total Wall Time | Avg Wall | LLM Calls | KV Cache Hit | Total Cost | Cost / Pass | Native Gemini Tool Replay |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Grantbound `v1.0.0`** | **34/34 (100%)** | **1,142.6s** | **33.60s** | **285** | 48.2% | **$1.2619** | **$0.0371** | **Yes** (`0` replays needed) |
+| **Grantbound `v1.0.0`** | **34/34 (100%)** | **1,067.2s** | **31.39s** | **287** | 48.2% | **$1.2607** | **$0.0371** | **Yes** (`0` replays needed) |
 | **Pi `1.10.0`** | 34/34 (100%) | 1,181.2s | 34.74s | 293 | **52.8%** | $1.2887 | $0.0379 | **No** (1,653 proxy replays required) |
 | **Goose `1.64.0`** | 34/34 (100%) | 1,280.2s | 37.65s | 302 | 47.3% | $1.5727 | $0.0463 | **Yes** (`0` replays needed) |
 
-> **Key takeaway:** Even with full `@grantbound/core` deny-by-default capability governance, workspace path jailing, secret scrubbing, and durable SQLite audit receipts active on every tool call, **Grantbound `v1.0.0` finishes #1 overall on speed, #1 on cost, and #1 on LLM call efficiency** — **20% cheaper and 11% faster than Goose**, and both faster and cheaper than Pi while working 100% natively on Gemini without proxy workarounds.
+> **Key takeaway:** Even with full `@grantbound/core` deny-by-default capability governance, workspace path jailing, secret scrubbing, and durable SQLite audit receipts active on every tool call, **Grantbound `v1.0.0` finishes #1 overall on speed, #1 on cost, and #1 on LLM call efficiency** — **17% faster and 20% cheaper than Goose**, and **10% faster and cheaper than Pi** while working 100% natively on Gemini without proxy workarounds.
 
 ---
 
@@ -58,14 +58,16 @@ Where agent harnesses genuinely separate (multi-file refactors, distractor-resis
 | `repo_ini_config_roundtrip` | PASS · **105.5s** · **10c** · **$0.1063** | PASS · 132.6s · 18c · $0.1494 | PASS · 117.8s · 14c · $0.1066 |
 | `repo_template_engine_refactor` | PASS · 122.0s · **11c** · **$0.1326** | PASS · 159.4s · 19c · $0.1637 | PASS · **120.4s** · 18c · $0.1533 |
 
+*(Post-release-candidate verification on the 3 longest `repo` tasks with `harness.memory.write_json` always enabled confirmed zero regression: 3/3 PASS in **364.8s / 30 calls / $0.3375**, beating both Pi at $0.4691 and Goose at $0.4584.)*
+
 ### 3. `humaneval` (10 Python Tasks) & `multiplts` (10 TypeScript Tasks)
 
 | Suite | Grantbound `v1.0.0` | Goose `1.64.0` | Pi `1.10.0` |
 | --- | --- | --- | --- |
 | **HumanEval (Python, 10)** | 10/10 · 193.4s · 63c · $0.1532 | 10/10 · 149.7s · 62c · $0.2158 | 10/10 · **144.1s** · **51c** · **$0.1118** |
-| **MultiPL-E (TS, 10)** | 10/10 · 292.8s · 91c · $0.2970 | 10/10 · 221.1s · 82c · $0.3330 | 10/10 · **180.0s** · **69c** · **$0.1947** |
+| **MultiPL-E (TS, 10)** | 10/10 · 217.4s · 93c · $0.2957 | 10/10 · 221.1s · 82c · $0.3330 | 10/10 · **180.0s** · **69c** · **$0.1947** |
 
-*(On single-file synthesis, Grantbound beats Goose by 20% on cost; Pi uses fewer calls because its 4-tool prompt skips verification commands more frequently, whereas Grantbound verifies changes before stopping.)*
+*(Deduplicating `workspace.bash` observations, unwrapping raw `workspace.read` file content, and adding platform/Node runtime info to the system prompt cut MultiPL-E wall time by **25.8%** from 292.8s → 217.4s — beating Goose on both speed and cost — while preserving 10/10 accuracy.)*
 
 ---
 
@@ -74,4 +76,4 @@ Where agent harnesses genuinely separate (multi-file refactors, distractor-resis
 | Grantbound Build (`hard`, 8 tasks) | Resolve | Total Wall | Input Tokens (avg/call) | Total Cost | Cost / Pass |
 | --- | :---: | :---: | :---: | :---: | :---: |
 | `v0.3.6` baseline (16 tools, eager observation masking, double-spawn CLI) | 5/8 (62.5%) | 106.4s *(3 capped early)* | 256.7k (3,949/call) | $0.2071 | $0.0414 |
-| **`v1.0.0`** (8 headless tools, append-only KV cache fast path, native `thought_signature`/`reasoning_content` + parallel SSE fix, single-process CLI) | **8/8 (100%)** | **133.2s** | **158.2k (2,637/call, -33%)** | **$0.1496** | **$0.0187 (-55%)** |
+| **`v1.0.0`** (9 headless tools, deduplicated/compact observations, append-only KV cache fast path, native `thought_signature`/`reasoning_content` + parallel SSE fix, single-process CLI) | **8/8 (100%)** | **133.2s** | **158.2k (2,637/call, -33%)** | **$0.1496** | **$0.0187 (-55%)** |

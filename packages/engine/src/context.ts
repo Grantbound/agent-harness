@@ -47,7 +47,7 @@ export function buildSystemPrompt(state: HarnessState, workspaceRoot: string, go
     state.prompt.trim() || 'You are a coding agent.',
     '',
     '## Workspace',
-    workspaceRoot,
+    `${workspaceRoot} (${process.platform}, Node ${process.version})`,
   ];
   if (agents) {
     sections.push('', '## AGENTS.md', agents);
@@ -62,8 +62,8 @@ export function buildSystemPrompt(state: HarnessState, workspaceRoot: string, go
     '',
     '## Tool rules',
     'Use workspace.* tools for files and commands. Prefer workspace.edit for surgical changes; use workspace.write when rewriting a whole file.',
-    'Batch independent read/search/edit tool calls in the same turn to minimize round-trips, and avoid re-reading files already in context.',
-    'Do not claim tests pass unless you ran them and saw them succeed.',
+    'Batch independent read/search/edit tool calls in the same turn to minimize round-trips. Do not re-read files you just wrote or already have in context.',
+    'Do not invoke `npx` for uninstalled packages or write duplicate throwaway scripts to test trivial single-file edits; when a workspace has tests, run them and do not claim tests pass unless you ran them and saw them succeed.',
     'Large outputs may be truncated to `.harness/artifacts/<name>.txt`; call `harness.artifact.read` if needed.',
   );
   if (state.subagents.length > 0) {

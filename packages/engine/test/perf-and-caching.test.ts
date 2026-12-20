@@ -202,3 +202,28 @@ test('compactMessages keeps tool observations intact below maxTokens for KV pref
   assert.equal(toolMsgs.at(-1)?.content, 'file-body-7');
 });
 
+test('formatObservation avoids duplicating bash stdout/stderr, unwraps file reads, and compacts JSON', async () => {
+  const { formatObservation } = await import('../src/loop.js');
+  const okReceipt = { status: 'succeeded', decision: { reasonCode: 'ALLOWED' } } as any;
+
+  // Shell result with both raw stdout/stderr and formatted/truncated observation emits only observation
+  const bashObs = formatObservation(okReceipt, {
+    exitCode: 0,
+    stdout: 'HUGE_RAW_STDOUT_THAT_SHOULD_NOT_REPEAT',
+    stderr: 'HUGE_RAW_STDERR_THAT_SHOULD_NOT_REPEAT',
+    observation: 'exitCode=0\nstdout:\n[truncated summary]',
+  });
+  assert.equal(bashObs, 'exitCode=0\nstdout:\n[truncated summary]');
+  assert.ok(!bashObs.includes('HUGE_RAW_STDOUT_THAT_SHOULD_NOT_REPEAT'));
+
+  // File read `{ path, content }` emits raw source text without JSON newline/quote escaping
+  const readObs = formatObservation(okReceipt, {
+    path: 'solution.ts',
+    content: 'export function add(a: number, b: number) {\n  return a + b;\n}\n',
+  });
+  assert.equal(readObs, 'export function add(a: number, b: number) {\n  return a + b;\n}\n');
+
+  // Other structured tool results use compact JSON (no 2-space pretty-printing)
+  const writeObs = formatObservation(okReceipt, { path: 'a.ts', bytes: 42, requestId: 'req-1' });
+  assert.equal(writeObs, '{"path":"a.ts","bytes":42,"requestId":"req-1"}');
+});

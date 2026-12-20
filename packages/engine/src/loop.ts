@@ -99,10 +99,23 @@ function parseArgs(raw: string): unknown {
   }
 }
 
-function formatObservation(receipt: Receipt, result: unknown): string {
+export function formatObservation(receipt: Receipt, result: unknown): string {
   if (receipt.status === 'succeeded') {
     const payload = result !== undefined ? result : receipt.resultSummary;
-    return typeof payload === 'string' ? payload : JSON.stringify(payload ?? {}, null, 2);
+    if (typeof payload === 'string') return payload;
+    if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+      const rec = payload as Record<string, unknown>;
+      // Shell/exec handlers return both structured fields (for programmatic callers)
+      // and a pre-formatted, truncation-capped `observation` string for the LLM.
+      // Send only `observation` so stdout/stderr are not duplicated 2x and truncation holds.
+      if (typeof rec.observation === 'string') return rec.observation;
+      // File reads return `{ path, content }` — emit raw content directly to avoid
+      // JSON-escaping newlines/quotes inside source files.
+      if (typeof rec.path === 'string' && typeof rec.content === 'string' && Object.keys(rec).length === 2) {
+        return rec.content;
+      }
+    }
+    return JSON.stringify(payload ?? {});
   }
   const detail = result !== undefined ? result : (receipt.resultSummary ?? {});
   return `status=${receipt.status} reason=${receipt.decision.reasonCode} detail=${JSON.stringify(detail)}`;
