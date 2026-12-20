@@ -88,7 +88,11 @@ let cachedSandbox: OsSandboxKind | undefined;
 export function detectOsSandbox(): OsSandboxKind {
   if (cachedSandbox !== undefined) return cachedSandbox;
   if (process.platform === 'linux') {
-    const res = spawnSync('bwrap', ['--ro-bind', '/', '/', '--', 'true'], { stdio: 'ignore' });
+    const res = spawnSync(
+      'bwrap',
+      ['--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp', '--unshare-net', '--', 'true'],
+      { stdio: 'ignore' },
+    );
     if (res.status === 0) {
       cachedSandbox = 'bwrap';
       return cachedSandbox;
@@ -103,6 +107,31 @@ export function detectOsSandbox(): OsSandboxKind {
   }
   cachedSandbox = 'none';
   return cachedSandbox;
+}
+
+export function buildBwrapArgs(workspaceRoot: string, targetBin: string, targetArgs: string[], allowNetwork: boolean): string[] {
+  const maskArgs: string[] = [];
+  for (const dir of getSensitiveHostDirs()) {
+    if (existsSync(dir) && !isAncestorPath(dir, workspaceRoot)) {
+      maskArgs.push('--tmpfs', dir);
+    }
+  }
+  const harnessDirPath = join(workspaceRoot, HARNESS_DIR);
+  const harnessRoArgs = existsSync(harnessDirPath) ? ['--ro-bind', harnessDirPath, harnessDirPath] : [];
+  return [
+    '--ro-bind', '/', '/',
+    '--dev', '/dev',
+    '--proc', '/proc',
+    '--tmpfs', '/tmp',
+    ...maskArgs,
+    '--bind', workspaceRoot, workspaceRoot,
+    ...harnessRoArgs,
+    '--chdir', workspaceRoot,
+    ...(allowNetwork ? [] : ['--unshare-net']),
+    '--',
+    targetBin,
+    ...targetArgs,
+  ];
 }
 
 export interface SandboxedCommandOptions {
@@ -185,29 +214,8 @@ export async function runSandboxedCommand(options: SandboxedCommandOptions): Pro
   let args = targetArgs;
 
   if (sandbox === 'bwrap') {
-    const maskArgs: string[] = [];
-    for (const dir of getSensitiveHostDirs()) {
-      if (existsSync(dir) && !isAncestorPath(dir, workspace.root)) {
-        maskArgs.push('--tmpfs', dir);
-      }
-    }
-    const harnessDirPath = join(workspace.root, HARNESS_DIR);
-    const harnessRoArgs = existsSync(harnessDirPath) ? ['--ro-bind', harnessDirPath, harnessDirPath] : [];
     bin = 'bwrap';
-    args = [
-      '--ro-bind', '/', '/',
-      ...maskArgs,
-      '--bind', workspace.root, workspace.root,
-      ...harnessRoArgs,
-      '--dev', '/dev',
-      '--proc', '/proc',
-      '--tmpfs', '/tmp',
-      '--chdir', workspace.root,
-      ...(allowNetwork ? [] : ['--unshare-net']),
-      '--',
-      targetBin,
-      ...targetArgs,
-    ];
+    args = buildBwrapArgs(workspace.root, targetBin, targetArgs, allowNetwork);
   } else if (sandbox === 'sandbox-exec') {
     const profile = buildSeatbeltProfile(workspace.root, allowNetwork);
     bin = 'sandbox-exec';
