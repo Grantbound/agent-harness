@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Grantbound, DelegationGrant, Subject } from '@grantbound/core';
+import type { CheckpointManager } from './checkpoints.js';
 import { DEFAULT_MAX_TURNS } from './constants.js';
 import type { GrantboundStore } from './grantbound-store.js';
 import { installSubagentResourcePolicies } from './grants.js';
@@ -27,6 +28,7 @@ export async function runNamedSubagent(options: {
   grantbound: Grantbound;
   model: LanguageModel;
   store?: GrantboundStore;
+  checkpoints?: CheckpointManager;
   secrets?: SecretManager;
   parentSubject?: Subject;
   maxTurns?: number;
@@ -111,6 +113,7 @@ export async function runNamedSubagent(options: {
       goal: options.goal,
       maxTurns,
       session,
+      checkpoints: options.checkpoints,
       secrets: options.secrets ?? new SecretManager(options.workspace.root),
       onBehalfOf: { id: parent.id, type: parent.type },
       initialProvenance: options.initialProvenance,

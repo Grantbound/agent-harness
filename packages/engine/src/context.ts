@@ -35,7 +35,13 @@ function isScaffoldProgress(progress: string): boolean {
   return trimmed.includes('No sessions yet.') && trimmed.includes('leftover scaffold');
 }
 
-export function buildSystemPrompt(state: HarnessState, workspaceRoot: string, goal?: string): string {
+export function buildSystemPrompt(
+  state: HarnessState,
+  workspaceRoot: string,
+  goal?: string,
+  options?: { isSubagent?: boolean },
+): string {
+  const isSubagent = Boolean(options?.isSubagent);
   const agents = state.agentsMd.trim().length > 0
     ? (state.agentsMd.length <= AGENTS_MD_BYTE_BUDGET
         ? state.agentsMd
@@ -55,7 +61,7 @@ export function buildSystemPrompt(state: HarnessState, workspaceRoot: string, go
   if (state.skills.length > 0) {
     sections.push('', '## Skills (name and description only; call harness.skill.read to load a body)', skillCatalogText(state.skills));
   }
-  if (state.subagents.length > 0) {
+  if (!isSubagent && state.subagents.length > 0) {
     sections.push('', '## Sub-agent specs', skillCatalogText(state.subagents));
   }
   sections.push(
@@ -66,8 +72,15 @@ export function buildSystemPrompt(state: HarnessState, workspaceRoot: string, go
     'Do not invoke `npx` for uninstalled packages or write duplicate throwaway scripts to test trivial single-file edits; when a workspace has tests, run them and do not claim tests pass unless you ran them and saw them succeed.',
     'Large outputs may be truncated to `.harness/artifacts/<name>.txt`; call `harness.artifact.read` if needed.',
   );
-  if (state.subagents.length > 0) {
-    sections.push('To launch a saved subagent, call harness.subagent.run (in-process). Do not nest `harness subagent run` inside workspace.bash.');
+  if (isSubagent) {
+    sections.push('You are a focused specialist subagent. Work ONLY inside your assigned files/directory, verify your assigned test command once, and return a concise 2-5 line summary of exact root causes and changes.');
+  } else {
+    sections.push(
+      '',
+      '## Subagents',
+      'You can create reusable subagents with `harness.subagent.create` or spawn specialists in 1 step via `harness.subagent.run` (pass inline `prompt` and `allow`; multiple `harness.subagent.run` calls for distinct names in the same turn run in parallel). Do not nest `harness subagent run` inside workspace.bash.',
+      'Use a SINGLE parallel wave of subagents when optimal: when the task spans 3+ independent directories/services/packages with separate tests or audits (so each worker keeps a small focused context, fixes/verifies its own directory concurrently, and returns a concise summary), or when the user requests subagents or an isolated review. Do NOT read all services yourself first—inspect the top-level layout, spawn 1 worker per independent directory in parallel (with `allow` including `workspace.bash` if it needs to run its own tests), then run final verification and synthesize once. For small or tightly coupled single-app builds, work directly in one cache-warm context.',
+    );
   }
   if (memoryPreview) {
     sections.push('', '## Memory (persisted)', memoryPreview);

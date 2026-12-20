@@ -5,6 +5,7 @@ import './sqlite-warning.js';
 import {
   defineCapability,
   subject as makeSubject,
+  verifyReceiptChain,
   type Capability,
   type ExecutionContext,
   type UiHints,
@@ -25,10 +26,12 @@ const FORBIDDEN_VIEW_ACTION_CAPABILITIES = new Set<string>([
   'workspace.write',
   'workspace.edit',
   'workspace.revert',
+  'harness.subagent.create',
   'harness.subagent.run',
 ]);
 
 const SAFE_ARTIFACT_NAME_RE = /^[a-zA-Z0-9._-]+\.txt$/;
+const HARNESS_SHELL_PATH_RE = /(?:^|[\s'"`=:/\\])\.harness(?:[/\\]|$|[\s'"`;|&)])|\bgrantbound\.db(?:-wal|-shm)?\b/i;
 
 function isHarnessControlPath(workspace: Workspace, absPath: string): boolean {
   const rel = relative(workspace.root, absPath).replace(/\\/g, '/');
@@ -44,8 +47,21 @@ function assertNotHarnessControlPath(workspace: Workspace, relPath: string): str
   return abs;
 }
 
+function assertNoHarnessAccessInShell(text: string): void {
+  if (HARNESS_SHELL_PATH_RE.test(text)) {
+    throw new Error(
+      'HARNESS_INTERNAL_PATH_DENIED: direct shell access to .harness/ or grantbound.db is blocked; use harness.audit.query, harness.memory.*, or harness.skill.read instead',
+    );
+  }
+}
+
 function actingSubject(context: ExecutionContext): string {
   return context.actorId ?? CODER_SUBJECT_ID;
+}
+
+function contextSessionId(context: ExecutionContext): string | undefined {
+  const raw = (context as Record<string, unknown>).sessionId;
+  return typeof raw === 'string' && raw.length > 0 ? raw : undefined;
 }
 
 async function assertResourceNotDenied(
@@ -151,8 +167,12 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
         const path = str(rec, 'path');
         const content = str(rec, 'content');
         assertNotHarnessControlPath(workspace, path);
+        const actorId = actingSubject(context);
         if (runtime?.checkpoints) {
-          await runtime.checkpoints.captureBeforeWrite(workspace, context.requestId, path);
+          await runtime.checkpoints.captureBeforeWrite(workspace, context.requestId, path, {
+            actorId,
+            sessionId: contextSessionId(context),
+          });
         }
         let res: { path: string; bytes: number };
         try {
@@ -161,8 +181,11 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
           await runtime?.checkpoints?.remove(context.requestId);
           throw err;
         }
+        if (runtime?.checkpoints) {
+          await runtime.checkpoints.recordAfterWrite(workspace, context.requestId, path, content);
+        }
         if (runtime?.grantbound) {
-          registerFileArtifact(runtime.grantbound, workspace, path, { owner: actingSubject(context), content });
+          registerFileArtifact(runtime.grantbound, workspace, path, { owner: actorId, content });
         }
         return { ...res, requestId: context.requestId };
       },
@@ -187,8 +210,12 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
         const rec = asRecord(input);
         const path = str(rec, 'path');
         assertNotHarnessControlPath(workspace, path);
+        const actorId = actingSubject(context);
         if (runtime?.checkpoints) {
-          await runtime.checkpoints.captureBeforeWrite(workspace, context.requestId, path);
+          await runtime.checkpoints.captureBeforeWrite(workspace, context.requestId, path, {
+            actorId,
+            sessionId: contextSessionId(context),
+          });
         }
         let res: { path: string; replacements: number };
         try {
@@ -197,15 +224,18 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
           await runtime?.checkpoints?.remove(context.requestId);
           throw err;
         }
+        const updated = await workspace.readText(path).catch(() => undefined);
+        if (runtime?.checkpoints && updated !== undefined) {
+          await runtime.checkpoints.recordAfterWrite(workspace, context.requestId, path, updated);
+        }
         if (runtime?.grantbound) {
-          const updated = await workspace.readText(path).catch(() => '');
-          registerFileArtifact(runtime.grantbound, workspace, path, { owner: actingSubject(context), content: updated });
+          registerFileArtifact(runtime.grantbound, workspace, path, { owner: actorId, content: updated ?? '' });
         }
         return { ...res, requestId: context.requestId };
       },
     }),
     capabilityBase('workspace.revert', {
-      description: 'Revert a previous workspace.write or workspace.edit receipt using its saved checkpoint.',
+      description: 'Revert a previous workspace.write or workspace.edit receipt using its saved checkpoint (invoked via grantbound.reverse).',
       risk: 'medium',
       sideEffects: ['filesystem_write'],
       reversibility: 'partially_reversible',
@@ -215,10 +245,14 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
         required: ['receiptId'],
         properties: {
           receiptId: { type: 'string', description: 'Receipt ID or request ID of the edit/write to undo.' },
+          force: { type: 'boolean', description: 'Optional override to bypass stale content or Git branch mismatch checks.' },
         },
       },
       handler: async (input: unknown, context: ExecutionContext) => {
         if (!runtime?.checkpoints) throw new Error('CHECKPOINTS_NOT_ENABLED');
+        if (context.purpose !== 'reverse') {
+          throw new Error('REVERT_REQUIRES_GRANTBOUND_REVERSE');
+        }
         const rec = asRecord(input);
         const receiptId = str(rec, 'receiptId');
         const original = asRecord(rec.original);
@@ -227,13 +261,27 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
           ?? (fallbackRequestId ? await runtime.checkpoints.lookup(fallbackRequestId) : undefined);
         if (cp) {
           assertNotHarnessControlPath(workspace, cp.path);
+          const actorId = actingSubject(context);
+          if (cp.actorId && actorId !== 'user:local' && actorId !== cp.actorId) {
+            throw new Error(`REVERT_ACTOR_MISMATCH:${actorId}:${cp.actorId}`);
+          }
         }
-        let reverted: { reverted: boolean; path: string; action: 'restored' | 'deleted' };
+        const force = (context as Record<string, unknown>).force === true || rec.force === true;
+        const reversedReceiptIds = store
+          ? new Set(store.receiptSink.all().filter(r => Boolean(r.reversedAt)).map(r => r.id))
+          : undefined;
+        const revertOpts = { force, reversedReceiptIds };
+        let reverted;
         try {
-          reverted = await runtime.checkpoints.revert(workspace, receiptId);
+          reverted = await runtime.checkpoints.revert(workspace, receiptId, revertOpts);
         } catch (err) {
-          if (fallbackRequestId && fallbackRequestId !== receiptId) {
-            reverted = await runtime.checkpoints.revert(workspace, fallbackRequestId);
+          if (
+            fallbackRequestId
+            && fallbackRequestId !== receiptId
+            && err instanceof Error
+            && err.message.startsWith('CHECKPOINT_NOT_FOUND')
+          ) {
+            reverted = await runtime.checkpoints.revert(workspace, fallbackRequestId, revertOpts);
           } else {
             throw err;
           }
@@ -291,7 +339,7 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
       },
     }),
     capabilityBase('workspace.bash', {
-      description: 'Run a shell command from the workspace root in an env-scrubbed sandbox (secrets stripped) and return stdout, stderr, and exit code. Do not nest `harness subagent run` here; use harness.subagent.run instead.',
+      description: 'Run a shell command from the workspace root in an env-scrubbed sandbox (secrets stripped) and return stdout, stderr, and exit code. Do not access .harness/ or grantbound.db here (use harness.* tools) and do not nest `harness subagent run` (use harness.subagent.run).',
       risk: 'high',
       sideEffects: ['process_spawn'],
       reversibility: 'irreversible',
@@ -302,12 +350,14 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
         properties: { command: { type: 'string', description: 'Shell command to execute, e.g. "npm test".' } },
       },
       handler: async (input: unknown, context: ExecutionContext) => {
+        const command = str(asRecord(input), 'command');
+        assertNoHarnessAccessInShell(command);
         const extraEnv = runtime?.secrets
           ? { ...runtime.secrets.resolveVars(), ...runtime.secrets.resolveSecretsForTarget('workspace.bash') }
           : undefined;
         const result = await runSandboxedCommand({
           workspace,
-          command: str(asRecord(input), 'command'),
+          command,
           extraEnv,
           redact: runtime?.secrets ? text => runtime.secrets!.redactText(text) : undefined,
           redactMaxLen: runtime?.secrets?.maxSecretLength(),
@@ -320,7 +370,7 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
       },
     }),
     capabilityBase('workspace.exec', {
-      description: 'Execute a registered workspace script/code artifact in a sandboxed environment with scrubbed credentials.',
+      description: 'Execute a registered workspace script/code artifact in a sandboxed environment with scrubbed credentials (cannot access .harness/ or grantbound.db).',
       risk: 'high',
       sideEffects: ['process_spawn'],
       reversibility: 'irreversible',
@@ -348,6 +398,9 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
           throw new Error(`INVALID_RUNNER:${runner}`);
         }
         const rawArgs = Array.isArray(rec.args) ? (rec.args as unknown[]).map(a => String(a)) : [];
+        for (const arg of rawArgs) {
+          assertNoHarnessAccessInShell(arg);
+        }
         if (runtime?.grantbound && !runtime.grantbound.getResource(artifactResourceId(relPath))) {
           const content = await workspace.readText(relPath).catch(() => '');
           registerFileArtifact(runtime.grantbound, workspace, relPath, { owner: actingSubject(context), content, executable: true });
@@ -549,6 +602,168 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
         }
         runtime?.onViewEmitted?.(view);
         return { emitted: true, viewId: `view:${view.id}`, view };
+      },
+    }),
+    capabilityBase('harness.audit.query', {
+      description:
+        'Structured, read-only query of the Grantbound SQLite audit trail (receipts, sessions, checkpoint metadata, or cryptographic hash-chain verification). Strictly actor-scoped for subagents; never exposes raw secrets or historical file contents.',
+      risk: 'low',
+      sideEffects: [],
+      reversibility: 'reversible',
+      uiHints: { label: 'Query Audit Trail', group: 'harness', previewFormat: 'json' },
+      inputSchema: {
+        type: 'object',
+        required: ['kind'],
+        properties: {
+          kind: {
+            type: 'string',
+            enum: ['receipts', 'sessions', 'checkpoints', 'verify'],
+            description: 'Audit view to inspect: "receipts", "sessions", "checkpoints" (metadata only), or "verify" (hash-chain check).',
+          },
+          sessionId: { type: 'string', description: 'Optional session/run ID filter.' },
+          actor: { type: 'string', description: 'Optional actor ID filter (e.g. "agent:coder" or "agent:sub:worker"). Subagents are always scoped to themselves.' },
+          capability: { type: 'string', description: 'Optional capability ID filter for kind="receipts" (e.g. "workspace.edit").' },
+          status: { type: 'string', enum: ['succeeded', 'denied', 'failed'], description: 'Optional status filter for kind="receipts".' },
+          reversibleOnly: { type: 'boolean', description: 'If true (for kind="receipts"), return only un-reversed reversible receipts.' },
+          path: { type: 'string', description: 'Optional workspace-relative file path filter for kind="checkpoints".' },
+          limit: { type: 'number', description: 'Max rows to return (default 50, cap 100).' },
+        },
+      },
+      handler: async (input: unknown, context: ExecutionContext) => {
+        if (!store) throw new Error('AUDIT_STORE_NOT_AVAILABLE');
+        const rec = asRecord(input);
+        const kind = str(rec, 'kind').trim();
+        const callerId = actingSubject(context);
+        const isSubagent = callerId.startsWith('agent:sub:');
+        const requestedActor = str(rec, 'actor').trim() || undefined;
+        // Row-level scoping: subagents can NEVER inspect other actors' receipts, sessions, or checkpoints
+        const effectiveActor = isSubagent ? callerId : requestedActor;
+        const sessionId = str(rec, 'sessionId').trim() || undefined;
+        const limitRaw = rec.limit;
+        const limit = typeof limitRaw === 'number' && Number.isFinite(limitRaw)
+          ? Math.max(1, Math.min(Math.floor(limitRaw), 100))
+          : 50;
+
+        if (kind === 'verify') {
+          const all = store.receiptSink.all();
+          const verification = verifyReceiptChain(all);
+          const scopedCount = effectiveActor
+            ? all.filter(r => r.actor?.id === effectiveActor).length
+            : all.length;
+          return {
+            kind: 'verify',
+            ...verification,
+            totalReceipts: all.length,
+            scopedCount,
+            scope: effectiveActor ?? 'workspace',
+          };
+        }
+
+        if (kind === 'sessions') {
+          const rows = await store.listSessions(effectiveActor);
+          const filtered = sessionId ? rows.filter(s => s.runId === sessionId) : rows;
+          return {
+            kind: 'sessions',
+            scope: effectiveActor ?? 'workspace',
+            total: filtered.length,
+            sessions: filtered.slice(0, limit).map(s => ({
+              subject: s.subject,
+              runId: s.runId,
+              ...(s.title ? { title: s.title } : {}),
+              ...(s.approvalMode ? { approvalMode: s.approvalMode } : {}),
+              eventCount: s.eventCount,
+              firstAt: s.firstAt,
+              lastAt: s.lastAt,
+            })),
+          };
+        }
+
+        if (kind === 'checkpoints') {
+          const filePath = str(rec, 'path').trim() || undefined;
+          const rows = store.listCheckpoints
+            ? await store.listCheckpoints({
+                path: filePath,
+                sessionId,
+                actorId: effectiveActor,
+                limit,
+              })
+            : [];
+          return {
+            kind: 'checkpoints',
+            scope: effectiveActor ?? 'workspace',
+            count: rows.length,
+            checkpoints: rows,
+          };
+        }
+
+        if (kind === 'receipts') {
+          const capabilityFilter = str(rec, 'capability').trim() || undefined;
+          const statusFilter = str(rec, 'status').trim() || undefined;
+          const reversibleOnly = rec.reversibleOnly === true;
+
+          let sessionReceiptIds: Set<string> | undefined;
+          if (sessionId) {
+            sessionReceiptIds = new Set<string>();
+            try {
+              const { rows } = await store.client.query<{ event: string }>(
+                'select event from harness_sessions where run_id = ?',
+                [sessionId],
+              );
+              for (const row of rows) {
+                try {
+                  const ev = JSON.parse(row.event) as { receiptId?: string };
+                  if (typeof ev.receiptId === 'string' && ev.receiptId) {
+                    sessionReceiptIds.add(ev.receiptId);
+                  }
+                } catch { /* ignore */ }
+              }
+            } catch { /* ignore */ }
+            if (store.listCheckpoints) {
+              const cps = await store.listCheckpoints({ sessionId, actorId: effectiveActor, limit: 100 });
+              for (const cp of cps) {
+                if (cp.receiptId) sessionReceiptIds.add(cp.receiptId);
+              }
+            }
+          }
+
+          let list = store.receiptSink.all();
+          if (effectiveActor) {
+            list = list.filter(r => r.actor?.id === effectiveActor);
+          }
+          if (sessionReceiptIds) {
+            list = list.filter(r => sessionReceiptIds!.has(r.id));
+          }
+          if (capabilityFilter) {
+            list = list.filter(r => r.capability === capabilityFilter);
+          }
+          if (statusFilter) {
+            list = list.filter(r => r.status === statusFilter);
+          }
+          if (reversibleOnly) {
+            list = list.filter(r => r.status === 'succeeded' && Boolean(r.reversibleBy) && !r.reversedAt);
+          }
+          const newest = list.slice().reverse().slice(0, limit);
+          return {
+            kind: 'receipts',
+            scope: effectiveActor ?? 'workspace',
+            totalMatched: list.length,
+            receipts: newest.map(r => ({
+              id: r.id,
+              seq: r.seq,
+              createdAt: r.createdAt,
+              actor: r.actor?.id,
+              ...(r.onBehalfOf ? { onBehalfOf: r.onBehalfOf.id } : {}),
+              capability: r.capability,
+              operation: r.operation,
+              status: r.status,
+              reasonCode: r.decision?.reasonCode,
+              ...(r.reversibleBy ? { reversibleBy: r.reversibleBy } : {}),
+              ...(r.reversedAt ? { reversedAt: r.reversedAt } : {}),
+            })),
+          };
+        }
+
+        throw new Error(`INVALID_AUDIT_QUERY_KIND:${kind || 'empty'} (expected receipts, sessions, checkpoints, or verify)`);
       },
     }),
   ];

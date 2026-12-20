@@ -16,6 +16,7 @@ export const GUARDED_CAPABILITIES = [
   'workspace.revert',
   'workspace.bash',
   'workspace.exec',
+  'harness.subagent.create',
   'harness.subagent.run',
 ] as const;
 
@@ -25,10 +26,12 @@ export const EXTERNAL_INPUT_GUARDED_CAPABILITIES = [
   'workspace.write',
   'workspace.edit',
   'workspace.revert',
+  'harness.subagent.create',
   'harness.subagent.run',
   'harness.memory.append_progress',
   'harness.memory.write_json',
   'harness.view.emit',
+  'harness.audit.query',
 ] as const;
 
 /** Regex denying shell chaining/substitution/redirection/newline metacharacters in allowlisted commands. */

@@ -50,7 +50,7 @@ export function escapeSbplString(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
 
-/** Build a hardened macOS Seatbelt (SBPL) profile with escaped path literals, sensitive directory read denial, and .harness/ write protection. */
+/** Build a hardened macOS Seatbelt (SBPL) profile with escaped path literals, sensitive directory read denial, and .harness/ read+write isolation. */
 export function buildSeatbeltProfile(workspaceRoot: string, allowNetwork: boolean, sensitiveDirs: string[] = getSensitiveHostDirs()): string {
   const wsEsc = escapeSbplString(workspaceRoot);
   const harnessEsc = escapeSbplString(join(workspaceRoot, HARNESS_DIR));
@@ -60,8 +60,8 @@ export function buildSeatbeltProfile(workspaceRoot: string, allowNetwork: boolea
     .join(' ');
   const denyReadClause = denyReads ? `(deny file-read* ${denyReads})` : '';
   const netClause = allowNetwork ? '' : '(deny network*)';
-  // SBPL is last-match-wins: deny .harness/ writes AFTER allowing workspace writes so sandboxed shell commands cannot tamper with policies/DB/receipts.
-  return `(version 1)(allow default)${netClause}${denyReadClause}(deny file-write* (subpath "/"))(allow file-write* (subpath "${wsEsc}") (subpath "/tmp") (subpath "/private/tmp"))(deny file-write* (subpath "${harnessEsc}"))`;
+  // SBPL is last-match-wins: deny .harness/ reads AND writes AFTER allowing workspace writes so sandboxed shell commands cannot read or tamper with grantbound.db/policies/receipts/checkpoints.
+  return `(version 1)(allow default)${netClause}${denyReadClause}(deny file-read* (subpath "${harnessEsc}"))(deny file-write* (subpath "/"))(allow file-write* (subpath "${wsEsc}") (subpath "/tmp") (subpath "/private/tmp"))(deny file-write* (subpath "${harnessEsc}"))`;
 }
 
 function isAncestorPath(candidate: string, target: string): boolean {
@@ -117,7 +117,7 @@ export function buildBwrapArgs(workspaceRoot: string, targetBin: string, targetA
     }
   }
   const harnessDirPath = join(workspaceRoot, HARNESS_DIR);
-  const harnessRoArgs = existsSync(harnessDirPath) ? ['--ro-bind', harnessDirPath, harnessDirPath] : [];
+  const harnessMaskArgs = existsSync(harnessDirPath) ? ['--tmpfs', harnessDirPath, '--remount-ro', harnessDirPath] : [];
   return [
     '--ro-bind', '/', '/',
     '--dev', '/dev',
@@ -125,7 +125,7 @@ export function buildBwrapArgs(workspaceRoot: string, targetBin: string, targetA
     '--tmpfs', '/tmp',
     ...maskArgs,
     '--bind', workspaceRoot, workspaceRoot,
-    ...harnessRoArgs,
+    ...harnessMaskArgs,
     '--chdir', workspaceRoot,
     ...(allowNetwork ? [] : ['--unshare-net']),
     '--',

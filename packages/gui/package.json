@@ -1,6 +1,6 @@
 {
   "name": "@grantbound/harness-gui",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "React + Vite Web GUI for agent-harness powered by Grantbound AuthorizedViews.",
   "type": "module",
   "private": true,

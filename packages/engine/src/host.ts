@@ -11,7 +11,7 @@ import {
 } from './grants.js';
 import type { HarnessRuntime } from './runtime.js';
 import { SecretManager } from './secrets.js';
-import { subagentRunCapability } from './subagent-tool.js';
+import { subagentCreateCapability, subagentRunCapability } from './subagent-tool.js';
 import { codingCapabilities } from './tools.js';
 import type { Workspace } from './workspace.js';
 
@@ -87,6 +87,7 @@ export function createHarnessCup(
 
   const capabilities = [
     ...codingCapabilities(workspace, store, runtime),
+    subagentCreateCapability(workspace, runtime),
     subagentRunCapability(workspace, runtime),
   ];
   for (const capability of capabilities) {

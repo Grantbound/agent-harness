@@ -33,6 +33,7 @@ const DEFAULT_GUARDED = [
   'workspace.write',
   'workspace.bash',
   'workspace.exec',
+  'harness.subagent.create',
   'harness.subagent.run',
 ];
 

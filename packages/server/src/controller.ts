@@ -63,6 +63,7 @@ import {
   type ApprovalRequest,
   type ApprovalResponse,
   type ChatMessage,
+  type CheckpointPreflightResult,
   type DoctorReport,
   type GrantboundStore,
   type HarnessRuntime,
@@ -214,7 +215,7 @@ export interface ControllerOptions {
 
 const VALID_MODES: ApprovalMode[] = ['autonomous', 'ask', 'allowlist', 'turbo'];
 const CONNECTOR_NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
-const PROTECTED_UI_ACTION_CAPABILITIES = new Set(['workspace.bash', 'workspace.exec', 'harness.subagent.run']);
+const PROTECTED_UI_ACTION_CAPABILITIES = new Set(['workspace.bash', 'workspace.exec', 'harness.subagent.create', 'harness.subagent.run']);
 
 function isSystemProtectedPolicyId(id: string): boolean {
   return id.startsWith('external-input-guard-') || id.startsWith('taint-guard-') || id.endsWith('-owner-all');
@@ -240,6 +241,7 @@ const CAPABILITY_FRIENDLY_NAMES: Record<string, string> = {
   'workspace.exec': 'Execute Script',
   'workspace.git_status': 'Git Status',
   'workspace.git_diff': 'Git Diff',
+  'harness.subagent.create': 'Create Subagent',
   'harness.subagent.run': 'Delegate Subagent',
 };
 
@@ -753,11 +755,149 @@ export class HarnessSessionController {
     return verifyReceiptChain(this.listReceipts());
   }
 
-  async reverseReceipt(receiptId: string): Promise<Receipt> {
+  async preflightReverseReceipt(receiptId: string, options?: { force?: boolean }): Promise<CheckpointPreflightResult> {
+    if (!this.runtime.checkpoints) {
+      return { ok: false, code: 'CHECKPOINT_NOT_FOUND', message: 'CHECKPOINTS_NOT_ENABLED' };
+    }
+    const reversedReceiptIds = new Set(this.listReceipts().filter(r => Boolean(r.reversedAt)).map(r => r.id));
+    return this.runtime.checkpoints.preflightRevert(this.workspace, receiptId, {
+      force: options?.force,
+      reversedReceiptIds,
+    });
+  }
+
+  async reverseReceipt(receiptId: string, options?: { force?: boolean }): Promise<Receipt> {
     return this.grantbound.reverse(receiptId, {
       subject: this.human,
-      context: { channel: 'gui', purpose: 'reverse' },
+      context: {
+        channel: 'gui',
+        purpose: 'reverse',
+        ...(options?.force ? { force: true } : {}),
+      },
     });
+  }
+
+  async reverseSession(
+    sessionId: string,
+    options?: { force?: boolean },
+  ): Promise<{
+    ok: boolean;
+    sessionId: string;
+    reversed: Receipt[];
+    conflicts: Array<{
+      receiptId: string;
+      path?: string;
+      code: string;
+      message: string;
+      newerReceiptIds?: string[];
+      gitBranchRecorded?: string;
+      gitBranchCurrent?: string;
+    }>;
+    warnings: Array<{
+      receiptId: string;
+      path?: string;
+      code: 'GIT_HEAD_CHANGED';
+      gitHeadBefore?: string;
+      gitHeadCurrent?: string;
+    }>;
+    irreversibleActions: Array<{ receiptId?: string; capability: string; at?: string }>;
+  }> {
+    const allReceipts = this.listReceipts();
+    const byId = new Map(allReceipts.map(r => [r.id, r]));
+    const reversedReceiptIds = new Set(allReceipts.filter(r => Boolean(r.reversedAt)).map(r => r.id));
+
+    // Collect any irreversible shell actions recorded in this session (works for both parent and subagent sessions)
+    const irreversibleActions: Array<{ receiptId?: string; capability: string; at?: string }> = [];
+    try {
+      const { rows } = await this.store.client.query<{ event: string }>(
+        'select event from harness_sessions where run_id = ? order by seq asc',
+        [sessionId],
+      );
+      for (const row of rows) {
+        try {
+          const ev = JSON.parse(row.event) as { kind?: string; name?: string; receiptId?: string; status?: string; at?: string };
+          if (ev.kind === 'tool' && ev.status === 'succeeded' && (ev.name === 'workspace.bash' || ev.name === 'workspace.exec')) {
+            irreversibleActions.push({ receiptId: ev.receiptId, capability: ev.name, at: ev.at });
+          }
+        } catch { /* ignore malformed row */ }
+      }
+    } catch { /* ignore */ }
+
+    const checkpoints = this.runtime.checkpoints ? await this.runtime.checkpoints.listBySession(sessionId) : [];
+    const targetReceipts: Receipt[] = [];
+    const seen = new Set<string>();
+    for (const cp of checkpoints) {
+      if (!cp.receiptId || seen.has(cp.receiptId)) continue;
+      const r = byId.get(cp.receiptId);
+      if (!r || r.status !== 'succeeded' || r.reversibleBy !== 'workspace.revert' || r.reversedAt) continue;
+      seen.add(cp.receiptId);
+      targetReceipts.push(r);
+    }
+    // Strict LIFO order (newest receipt first)
+    targetReceipts.sort((a, b) => (b.seq ?? 0) - (a.seq ?? 0) || b.createdAt.localeCompare(a.createdAt));
+
+    const conflicts: Array<{
+      receiptId: string;
+      path?: string;
+      code: string;
+      message: string;
+      newerReceiptIds?: string[];
+      gitBranchRecorded?: string;
+      gitBranchCurrent?: string;
+    }> = [];
+    const warnings: Array<{
+      receiptId: string;
+      path?: string;
+      code: 'GIT_HEAD_CHANGED';
+      gitHeadBefore?: string;
+      gitHeadCurrent?: string;
+    }> = [];
+
+    // All-or-nothing dry-run preflight across every receipt in LIFO order before mutating any file
+    if (this.runtime.checkpoints) {
+      const simulatedFiles = new Map<string, { exists: boolean; content?: string }>();
+      const simReversed = new Set(reversedReceiptIds);
+      for (const r of targetReceipts) {
+        const check = await this.runtime.checkpoints.preflightRevert(this.workspace, r.id, {
+          force: options?.force,
+          simulatedFiles,
+          reversedReceiptIds: simReversed,
+        });
+        if (!check.ok) {
+          conflicts.push({
+            receiptId: r.id,
+            path: check.checkpoint?.path,
+            code: check.code ?? 'PREFLIGHT_FAILED',
+            message: check.message ?? 'Cannot safely undo receipt',
+            ...(check.newerReceiptIds?.length ? { newerReceiptIds: check.newerReceiptIds } : {}),
+            ...(check.gitBranchRecorded ? { gitBranchRecorded: check.gitBranchRecorded } : {}),
+            ...(check.gitBranchCurrent ? { gitBranchCurrent: check.gitBranchCurrent } : {}),
+          });
+        } else {
+          simReversed.add(r.id);
+          if (check.gitHeadChanged) {
+            warnings.push({
+              receiptId: r.id,
+              path: check.checkpoint?.path,
+              code: 'GIT_HEAD_CHANGED',
+              gitHeadBefore: check.gitHeadBefore,
+              gitHeadCurrent: check.gitHeadCurrent,
+            });
+          }
+        }
+      }
+    }
+
+    if (conflicts.length > 0 && !options?.force) {
+      return { ok: false, sessionId, reversed: [], conflicts, warnings: [], irreversibleActions };
+    }
+
+    const reversed: Receipt[] = [];
+    for (const r of targetReceipts) {
+      const rev = await this.reverseReceipt(r.id, options);
+      reversed.push(rev);
+    }
+    return { ok: true, sessionId, reversed, conflicts: [], warnings, irreversibleActions };
   }
 
   listResources() {
@@ -1791,13 +1931,15 @@ export class HarnessSessionController {
         );
         const hasFeatures = Array.isArray(state.featureList) && state.featureList.length > 0;
         const mentionsMemory = /\b(memory|progress|remember)\b/i.test(options.prompt);
+        const mentionsAudit = /\b(audit|receipt|receipts|history|checkpoint|checkpoints|undo|revert|verify|chain|grantbound\.db)\b/i.test(options.prompt);
         const filterCapabilities = (cap: { id: string }): boolean => {
+          if (cap.id === 'workspace.revert') return false;
           if (cap.id === 'harness.skill.read' && state.skills.length === 0) return false;
-          if (cap.id === 'harness.subagent.run' && state.subagents.length === 0) return false;
           if (cap.id === 'harness.features.read' && !hasFeatures) return false;
           if ((cap.id === 'harness.memory.read' || cap.id === 'harness.memory.append_progress') && !hasMemory && !mentionsMemory) {
             return false;
           }
+          if (cap.id === 'harness.audit.query' && !mentionsAudit) return false;
           return true;
         };
 

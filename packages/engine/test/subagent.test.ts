@@ -138,3 +138,251 @@ test('memory isolation: coder can read a subagent, another subagent cannot', asy
     store.close();
   }
 });
+
+test('harness.subagent.create lets parent create and immediately run a delegated builder subagent with checkpoints, and blocks recursive delegation', async () => {
+  const workspace = await tmpWorkspace();
+  const store = openGrantboundStore(workspace);
+  const { runAgentLoop } = await import('../src/loop.js');
+  const { SessionLog } = await import('../src/session.js');
+  const { loadHarnessState } = await import('../src/harness-state.js');
+  try {
+    const { grantbound, coder, runtime } = createHarnessCup(workspace, { store, approvalMode: 'autonomous' });
+
+    // Recursive delegation must fail closed
+    const recursive = await grantbound.executeWithResult({
+      subject: coder,
+      capability: 'harness.subagent.create',
+      input: { name: 'forker', prompt: 'spawn more', allow: ['workspace.read', 'harness.subagent.create'] },
+      purpose: 'coding',
+      context: { purpose: 'coding', channel: 'cli' },
+    });
+    assert.equal(recursive.receipt.status, 'failed');
+    await assert.rejects(() => loadSubagent(workspace, 'forker'), /SUBAGENT_NOT_FOUND/);
+
+    // Priority-50 external-input guardrail escalates harness.subagent.create to human_review
+    const guardedDec = await grantbound.authorize({
+      subject: coder,
+      operation: 'execute',
+      resource: { id: 'harness.subagent.create' },
+      purpose: 'coding',
+      context: { purpose: 'coding', provenance: ['untrusted_external'] },
+    });
+    assert.ok(guardedDec.obligations.some(o => o.type === 'human_review'));
+
+    // End-to-end parent loop: create builder subagent with write/read, then run it in-process
+    let parentTurn = 0;
+    let childTurn = 0;
+    runtime.model = {
+      async complete(_messages, tools) {
+        if (tools.some(t => t.name === 'harness.subagent.create')) {
+          parentTurn += 1;
+          if (parentTurn === 1) {
+            return {
+              text: '',
+              toolCalls: [{
+                id: 'p1',
+                name: 'harness.subagent.create',
+                arguments: JSON.stringify({
+                  name: 'module-builder',
+                  prompt: 'You build modules cleanly.',
+                  allow: ['workspace.read', 'workspace.write'],
+                }),
+              }],
+            };
+          }
+          if (parentTurn === 2) {
+            return {
+              text: '',
+              toolCalls: [{
+                id: 'p2',
+                name: 'harness.subagent.run',
+                arguments: JSON.stringify({
+                  name: 'module-builder',
+                  goal: 'Write module.js exporting answer = 42',
+                }),
+              }],
+            };
+          }
+          return { text: 'Delegated build complete.', toolCalls: [] };
+        }
+        // Child subagent turn
+        childTurn += 1;
+        assert.ok(tools.some(t => t.name === 'workspace.write'));
+        assert.ok(!tools.some(t => t.name === 'harness.subagent.create'));
+        assert.ok(!tools.some(t => t.name === 'workspace.bash'));
+        if (childTurn === 1) {
+          return {
+            text: '',
+            toolCalls: [{
+              id: 'c1',
+              name: 'workspace.write',
+              arguments: JSON.stringify({ path: 'module.js', content: 'export const answer = 42;\n' }),
+            }],
+          };
+        }
+        return { text: 'Wrote module.js', toolCalls: [] };
+      },
+    };
+
+    const state = await loadHarnessState(workspace, store, coder.id);
+    const session = new SessionLog(workspace, 'parent-sub-create', store, coder.id);
+    const res = await runAgentLoop({
+      grantbound,
+      coder,
+      workspace,
+      state,
+      model: runtime.model,
+      goal: 'Create a builder subagent to write module.js',
+      maxTurns: 6,
+      session,
+      checkpoints: runtime.checkpoints,
+      secrets: runtime.secrets,
+    });
+
+    assert.equal(res.stopReason, 'model_halt');
+    assert.equal(await workspace.readText('module.js'), 'export const answer = 42;\n');
+    const saved = await loadSubagent(workspace, 'module-builder');
+    assert.deepEqual(saved.spec.allow, ['workspace.read', 'workspace.write']);
+    // Subagent write receipt must have a bound checkpoint in SQLite
+    const cpCount = (await store.client.query<{ n: number }>('SELECT count(*) AS n FROM harness_checkpoints')).rows[0]?.n ?? 0;
+    assert.ok(cpCount >= 1, `Expected child write checkpoint in SQLite, got ${cpCount}`);
+  } finally {
+    store.close();
+  }
+});
+
+test('runAgentLoop executes distinct harness.subagent.run calls concurrently in the same turn', async () => {
+  const workspace = await tmpWorkspace();
+  const store = openGrantboundStore(workspace);
+  const { runAgentLoop } = await import('../src/loop.js');
+  const { SessionLog } = await import('../src/session.js');
+  const { loadHarnessState } = await import('../src/harness-state.js');
+  try {
+    const { grantbound, coder, runtime } = createHarnessCup(workspace, { store, approvalMode: 'autonomous' });
+    await createSubagent(workspace, { name: 'worker-a', promptText: 'Worker A', allow: ['workspace.write'] });
+    await createSubagent(workspace, { name: 'worker-b', promptText: 'Worker B', allow: ['workspace.write'] });
+
+    let inFlight = 0;
+    let peak = 0;
+    let parentTurn = 0;
+    runtime.model = {
+      async complete(_messages, tools) {
+        if (tools.some(t => t.name === 'harness.subagent.run')) {
+          parentTurn += 1;
+          if (parentTurn === 1) {
+            return {
+              text: '',
+              toolCalls: [
+                { id: 'ra', name: 'harness.subagent.run', arguments: JSON.stringify({ name: 'worker-a', goal: 'A' }) },
+                { id: 'rb', name: 'harness.subagent.run', arguments: JSON.stringify({ name: 'worker-b', goal: 'B' }) },
+              ],
+            };
+          }
+          return { text: 'Both workers done', toolCalls: [] };
+        }
+        inFlight += 1;
+        peak = Math.max(peak, inFlight);
+        await new Promise(r => setTimeout(r, 60));
+        inFlight -= 1;
+        return { text: 'done', toolCalls: [] };
+      },
+    };
+
+    const state = await loadHarnessState(workspace, store, coder.id);
+    const session = new SessionLog(workspace, 'parallel-sub-test', store, coder.id);
+    const res = await runAgentLoop({
+      grantbound,
+      coder,
+      workspace,
+      state,
+      model: runtime.model,
+      goal: 'Run worker-a and worker-b in parallel',
+      maxTurns: 4,
+      session,
+      checkpoints: runtime.checkpoints,
+      secrets: runtime.secrets,
+    });
+    assert.equal(res.stopReason, 'model_halt');
+    assert.ok(peak >= 2, `Expected concurrent subagent execution (peak=${peak})`);
+  } finally {
+    store.close();
+  }
+});
+
+test('harness.subagent.run supports 1-step inline creation with prompt + allow and rejects recursive allow', async () => {
+  const workspace = await tmpWorkspace();
+  const store = openGrantboundStore(workspace);
+  const { runAgentLoop } = await import('../src/loop.js');
+  const { SessionLog } = await import('../src/session.js');
+  const { loadHarnessState } = await import('../src/harness-state.js');
+  try {
+    const { grantbound, coder, runtime } = createHarnessCup(workspace, { store, approvalMode: 'autonomous' });
+
+    // Recursive delegation must still fail closed on 1-step inline spawn
+    const bad = await grantbound.executeWithResult({
+      subject: coder,
+      capability: 'harness.subagent.run',
+      input: { name: 'inline-bad', goal: 'x', prompt: 'p', allow: ['workspace.read', 'harness.subagent.run'] },
+      purpose: 'coding',
+      context: { purpose: 'coding', channel: 'cli' },
+    });
+    assert.equal(bad.receipt.status, 'failed');
+
+    let parentTurn = 0;
+    let childTurn = 0;
+    runtime.model = {
+      async complete(_messages, tools) {
+        if (tools.some(t => t.name === 'harness.subagent.run')) {
+          parentTurn += 1;
+          if (parentTurn === 1) {
+            return {
+              text: '',
+              toolCalls: [{
+                id: 'inline1',
+                name: 'harness.subagent.run',
+                arguments: JSON.stringify({
+                  name: 'inline-writer',
+                  prompt: 'Write the requested file concisely.',
+                  allow: ['workspace.write'],
+                  goal: 'Write inline.txt with content ok',
+                }),
+              }],
+            };
+          }
+          return { text: 'Inline subagent finished', toolCalls: [] };
+        }
+        childTurn += 1;
+        if (childTurn === 1) {
+          return {
+            text: '',
+            toolCalls: [{ id: 'cw1', name: 'workspace.write', arguments: JSON.stringify({ path: 'inline.txt', content: 'ok\n' }) }],
+          };
+        }
+        return { text: 'Wrote inline.txt', toolCalls: [] };
+      },
+    };
+
+    const state = await loadHarnessState(workspace, store, coder.id);
+    const session = new SessionLog(workspace, 'inline-sub-test', store, coder.id);
+    const res = await runAgentLoop({
+      grantbound,
+      coder,
+      workspace,
+      state,
+      model: runtime.model,
+      goal: 'Spawn inline-writer',
+      maxTurns: 4,
+      session,
+      checkpoints: runtime.checkpoints,
+      secrets: runtime.secrets,
+    });
+    assert.equal(res.stopReason, 'model_halt');
+    assert.equal(await workspace.readText('inline.txt'), 'ok\n');
+    const saved = await loadSubagent(workspace, 'inline-writer');
+    assert.deepEqual(saved.spec.allow, ['workspace.write']);
+  } finally {
+    store.close();
+  }
+});
+
+

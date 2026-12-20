@@ -25,10 +25,12 @@ const CAPABILITY_LABELS: Record<string, string> = {
   'workspace.grep': 'Search code',
   'workspace.bash': 'Run shell command',
   'workspace.exec': 'Execute script',
+  'harness.subagent.create': 'Create subagent',
   'harness.subagent.run': 'Run subagent',
   'harness.memory.append_progress': 'Append progress note',
   'harness.memory.write': 'Save memory',
   'harness.view.emit': 'Render interactive view',
+  'harness.audit.query': 'Query audit trail',
 };
 
 export function formatCapabilityLabel(id: string): string {

@@ -111,6 +111,7 @@ export async function ensureHarnessLayout(workspace: Workspace): Promise<void> {
     mkdir(join(root, 'artifacts'), { recursive: true }),
   ]);
   const seeds: Array<[string, string]> = [
+    [join(root, '.gitignore'), '*\n'],
     [join(root, PROMPT_FILE), 'You are a coding agent. Prefer small, tested changes. Use tools instead of guessing file contents.\n'],
     [join(root, PROGRESS_FILE), '# Progress\n\nNo sessions yet.\n\nAuthoritative progress lives in `.harness/grantbound.db`; this file is a leftover scaffold.\n'],
     [join(root, MEMORY_FILE), `${JSON.stringify({ _deprecated: 'Authoritative memory is .harness/grantbound.db; this file is a leftover scaffold.' }, null, 2)}\n`],

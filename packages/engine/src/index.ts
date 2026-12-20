@@ -72,7 +72,17 @@ export {
   type TokenUsage,
   type StreamOptions,
 } from './provider.js';
-export { CheckpointManager, type FileCheckpoint } from './checkpoints.js';
+export {
+  CheckpointManager,
+  readWorkspaceGitState,
+  hashFileContent,
+  type WorkspaceGitState,
+  type FileCheckpoint,
+  type CheckpointCaptureMeta,
+  type CheckpointPreflightResult,
+  type CheckpointRevertOptions,
+  type CheckpointRevertResult,
+} from './checkpoints.js';
 export {
   registerFileArtifact,
   registerMemoryResource,

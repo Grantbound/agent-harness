@@ -270,7 +270,7 @@ export async function runCli(argv: string[], write: (text: string) => void = tex
     const atifWriter = atifPath
       ? new AtifTrajectoryWriter(atifPath, {
           sessionId,
-          version: process.env.GRANTBOUND_CLI_VERSION ?? '1.0.0',
+          version: process.env.GRANTBOUND_CLI_VERSION ?? '1.1.0',
           modelName: resolvedConfig?.model,
         })
       : undefined;
@@ -284,17 +284,19 @@ export async function runCli(argv: string[], write: (text: string) => void = tex
     );
     const hasFeatures = Array.isArray(state.featureList) && state.featureList.length > 0;
     const mentionsMemory = /\b(memory|progress|remember)\b/i.test(goalPrompt);
+    const mentionsAudit = /\b(audit|receipt|receipts|history|checkpoint|checkpoints|undo|revert|verify|chain|grantbound\.db)\b/i.test(goalPrompt);
     const filterCapabilities = allToolsFlag
       ? undefined
       : (cap: { id: string }): boolean => {
           if (cap.id === 'harness.view.emit') return false;
           if (cap.id === 'workspace.exec') return false;
+          if (cap.id === 'workspace.revert') return false;
           if (cap.id === 'harness.skill.read' && state.skills.length === 0) return false;
-          if (cap.id === 'harness.subagent.run' && state.subagents.length === 0) return false;
           if (cap.id === 'harness.features.read' && !hasFeatures) return false;
           if ((cap.id === 'harness.memory.read' || cap.id === 'harness.memory.append_progress') && !hasMemory && !mentionsMemory) {
             return false;
           }
+          if (cap.id === 'harness.audit.query' && !mentionsAudit) return false;
           return true;
         };
     const result = await runAgentLoop({
@@ -306,6 +308,7 @@ export async function runCli(argv: string[], write: (text: string) => void = tex
       goal: goalPrompt,
       maxTurns: options.maxTurns,
       session,
+      checkpoints: runtime.checkpoints,
       secrets: runtime.secrets,
       filterCapabilities,
       contextWindow,

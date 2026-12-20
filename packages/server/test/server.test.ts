@@ -1144,3 +1144,106 @@ test('POST /api/config/test validates missing credentials (400), succeeds agains
   }
 });
 
+test('server undo hardening: 409 conflict on stale receipt + force override, and atomic LIFO POST /api/sessions/:id/reverse', async () => {
+  const root = join(tmpdir(), `harness-srv-undo-${randomUUID()}`);
+  await mkdir(root, { recursive: true });
+  const { writeFile, readFile, rm } = await import('node:fs/promises');
+  await writeFile(join(root, 'multi.txt'), 'v0\n', 'utf8');
+
+  let turn = 0;
+  const mockModel: LanguageModel = {
+    async complete() {
+      turn += 1;
+      if (turn === 1) {
+        return {
+          text: '',
+          toolCalls: [
+            { id: 'm1', name: 'workspace.edit', arguments: JSON.stringify({ path: 'multi.txt', oldString: 'v0', newString: 'v1' }) },
+            { id: 'm2', name: 'workspace.write', arguments: JSON.stringify({ path: 'newfile.txt', content: 'hello\n' }) },
+          ],
+          stopReason: 'tool_use',
+        };
+      }
+      if (turn === 2) {
+        return {
+          text: '',
+          toolCalls: [
+            { id: 'm3', name: 'workspace.edit', arguments: JSON.stringify({ path: 'multi.txt', oldString: 'v1', newString: 'v2' }) },
+            { id: 'm4', name: 'workspace.bash', arguments: JSON.stringify({ command: 'echo side-effect' }) },
+          ],
+          stopReason: 'tool_use',
+        };
+      }
+      return { text: 'done', toolCalls: [], stopReason: 'end_turn' };
+    },
+  };
+
+  const controller = await HarnessSessionController.create({ workspaceDir: root, approvalMode: 'autonomous', model: mockModel });
+  const srv = await startHarnessServer(controller, { port: 0 });
+  try {
+    const finishPromise = new Promise<void>(resolve => {
+      const unsub = controller.subscribe(ev => {
+        if (ev.type === 'run_finished') {
+          unsub();
+          resolve();
+        }
+      });
+    });
+    const startRes = await fetch(`${srv.url}/api/sessions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ prompt: 'multi-step edits' }),
+    });
+    assert.equal(startRes.status, 202);
+    const { sessionId } = await startRes.json() as { sessionId: string };
+    await finishPromise;
+    assert.equal(await readFile(join(root, 'multi.txt'), 'utf8'), 'v2\n');
+
+    const receipts = controller.listReceipts();
+    const firstEdit = receipts.find(r => r.capability === 'workspace.edit' && r.operation === 'execute')!;
+    assert.ok(firstEdit);
+
+    // 1. Out-of-order single-receipt reverse returns HTTP 409 CHECKPOINT_STALE_CONTENT
+    const conflictRes = await fetch(`${srv.url}/api/receipts/${encodeURIComponent(firstEdit.id)}/reverse`, {
+      method: 'POST',
+    });
+    assert.equal(conflictRes.status, 409);
+    const conflictBody = await conflictRes.json() as { code: string };
+    assert.equal(conflictBody.code, 'CHECKPOINT_STALE_CONTENT');
+    assert.equal(await readFile(join(root, 'multi.txt'), 'utf8'), 'v2\n');
+
+    // 2. Simulate external human edit -> batch session undo fails preflight with 409 without touching ANY file (newfile.txt stays intact!)
+    await writeFile(join(root, 'multi.txt'), 'human-edited\n', 'utf8');
+    const batchConflictRes = await fetch(`${srv.url}/api/sessions/${encodeURIComponent(sessionId)}/reverse`, {
+      method: 'POST',
+    });
+    assert.equal(batchConflictRes.status, 409);
+    const batchConflict = await batchConflictRes.json() as { ok: boolean; reversed: unknown[]; conflicts: Array<{ code: string }>; irreversibleActions: Array<{ capability: string }> };
+    assert.equal(batchConflict.ok, false);
+    assert.equal(batchConflict.reversed.length, 0);
+    assert.equal(batchConflict.conflicts[0]?.code, 'CHECKPOINT_STALE_CONTENT');
+    assert.equal(batchConflict.irreversibleActions.some(a => a.capability === 'workspace.bash'), true);
+    // Atomic preflight guarantee: newfile.txt was NOT deleted because multi.txt failed preflight
+    assert.equal(await readFile(join(root, 'newfile.txt'), 'utf8'), 'hello\n');
+
+    // 3. Restore multi.txt back to v2 -> atomic LIFO session undo now cleanly rolls back v2 -> v1 -> v0 and deletes newfile.txt!
+    await writeFile(join(root, 'multi.txt'), 'v2\n', 'utf8');
+    const batchOkRes = await fetch(`${srv.url}/api/sessions/${encodeURIComponent(sessionId)}/reverse`, {
+      method: 'POST',
+    });
+    assert.equal(batchOkRes.status, 200);
+    const batchOk = await batchOkRes.json() as { ok: boolean; reversed: Array<{ status: string }>; irreversibleActions: Array<{ capability: string }> };
+    assert.equal(batchOk.ok, true);
+    assert.equal(batchOk.reversed.length, 3);
+    assert.ok(batchOk.reversed.every(r => r.status === 'succeeded'));
+    assert.equal(batchOk.irreversibleActions.some(a => a.capability === 'workspace.bash'), true);
+    assert.equal(await readFile(join(root, 'multi.txt'), 'utf8'), 'v0\n');
+    await assert.rejects(() => readFile(join(root, 'newfile.txt'), 'utf8'));
+  } finally {
+    await srv.close().catch(() => {});
+    controller.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+

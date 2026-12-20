@@ -291,7 +291,7 @@ export async function runAgentLoop(options: {
     const messages: ChatMessage[] = options.initialMessages
       ? [...options.initialMessages, ...(goal ? [{ role: 'user' as const, content: goal }] : [])]
       : [
-          { role: 'system', content: buildSystemPrompt(state, workspace.root, goal) },
+          { role: 'system', content: buildSystemPrompt(state, workspace.root, goal, { isSubagent: coder.id.startsWith('agent:sub:') }) },
           { role: 'user', content: goal },
         ];
     if (goal) {
@@ -429,6 +429,30 @@ export async function runAgentLoop(options: {
         return true;
       };
 
+      const isParallelSafeSubagentRun = async (call: ToolCall): Promise<string | null> => {
+        if (call.name !== 'harness.subagent.run') return null;
+        const cap = projectedView.byId.get(call.name);
+        if (!cap || needsConfirmation(cap)) return null;
+        if (forceConfirmation && forceConfirmation(call, cap)) return null;
+        const parsed = parseArgs(call.arguments);
+        if (!parsed || typeof parsed !== 'object' || '_invalid_json' in parsed) return null;
+        const name = typeof (parsed as Record<string, unknown>).name === 'string'
+          ? ((parsed as Record<string, unknown>).name as string).trim()
+          : '';
+        if (!name) return null;
+        const res = grantbound.getResource(call.name);
+        const inputDec = await grantbound.authorize({
+          subject: coder,
+          operation: cap.operation,
+          resource: res ?? { id: call.name },
+          proposedInput: parsed,
+          purpose,
+          context: resolveContext(),
+        });
+        if (inputDec.effect !== 'allow' || decisionNeedsConfirmation(inputDec.obligations)) return null;
+        return name;
+      };
+
       const msgCountBeforeTools = messages.length;
       for (let i = 0; i < turnToolCalls.length; ) {
         if (signal?.aborted) break;
@@ -451,11 +475,22 @@ export async function runAgentLoop(options: {
           continue;
         }
 
-        // Group contiguous read-only tool calls (2+) to run concurrently for lower latency
+        // Group contiguous read-only tool calls (2+) or distinct harness.subagent.run calls (2+) to run concurrently
         const batch: ToolCall[] = [firstCall];
         if (await isParallelSafeReadOnly(firstCall)) {
           while (i + batch.length < turnToolCalls.length && (await isParallelSafeReadOnly(turnToolCalls[i + batch.length]!))) {
             batch.push(turnToolCalls[i + batch.length]!);
+          }
+        } else {
+          const firstSub = await isParallelSafeSubagentRun(firstCall);
+          if (firstSub) {
+            const seenSubagents = new Set<string>([firstSub]);
+            while (i + batch.length < turnToolCalls.length) {
+              const nextSub = await isParallelSafeSubagentRun(turnToolCalls[i + batch.length]!);
+              if (!nextSub || seenSubagents.has(nextSub)) break;
+              seenSubagents.add(nextSub);
+              batch.push(turnToolCalls[i + batch.length]!);
+            }
           }
         }
         i += batch.length;

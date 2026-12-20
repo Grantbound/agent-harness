@@ -861,15 +861,32 @@ export function App() {
     }
   };
 
-  const handleReverseReceipt = async (receiptId: string) => {
+  const handleReverseReceipt = async (receiptId: string, force = false) => {
     try {
-      await apiJson(`/api/receipts/${encodeURIComponent(receiptId)}/reverse`, { method: 'POST' });
+      const res = await apiJson<{ receipt?: ReceiptDto; warning?: string }>(
+        `/api/receipts/${encodeURIComponent(receiptId)}/reverse`,
+        {
+          method: 'POST',
+          ...(force ? { body: JSON.stringify({ force: true }) } : {}),
+        },
+      );
       setFeed(prev =>
         prev.map(item => (item.receiptId === receiptId ? { ...item, reversible: false } : item)),
       );
       await refreshAll();
-      flashNotice('Change undone via Grantbound checkpoint.');
+      if (res?.warning === 'GIT_HEAD_CHANGED') {
+        flashNotice('Change undone in working tree (Git HEAD moved since this edit; commit history was not modified).');
+      } else {
+        flashNotice('Change undone via Grantbound checkpoint.');
+      }
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!force && (msg.includes('CHECKPOINT_STALE_CONTENT') || msg.includes('CHECKPOINT_GIT_BRANCH_MISMATCH'))) {
+        if (window.confirm(`${msg}\n\nForce undo anyway and overwrite the current file?`)) {
+          await handleReverseReceipt(receiptId, true);
+          return;
+        }
+      }
       reportError(err, 'Failed to undo change');
     }
   };

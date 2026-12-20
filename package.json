@@ -1,6 +1,6 @@
 {
   "name": "@grantbound/agent-harness",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Coding agent harness with Grantbound as the operating model, headless server, Ink TUI, and React/Vite Web GUI.",
   "type": "module",
   "workspaces": [

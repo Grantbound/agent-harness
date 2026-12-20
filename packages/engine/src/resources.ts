@@ -153,23 +153,32 @@ export async function registerWorkspaceResources(grantbound: Grantbound, workspa
 
   const subagents = await listSubagents(workspace);
   for (const spec of subagents) {
-    grantbound.register({
-      id: subagentResourceId(spec.name),
-      type: 'agent',
-      version: '1',
-      sensitivity: 'confidential',
-      owner: 'agent:coder',
-      description: spec.displayName ?? `Subagent ${spec.name}`,
-      schema: { type: 'object', properties: { name: { type: 'string' }, allow: { type: 'array' }, model: { type: 'string' } } },
-      metadata: { subjectId: spec.id, allow: spec.allow, model: spec.model },
-      read: async () => {
-        const loaded = await loadSubagent(workspace, spec.name);
-        return [loaded];
-      },
-    });
-    if (store) {
-      registerMemoryResource(grantbound, store, spec.id);
-    }
+    registerSubagentResource(grantbound, workspace, spec, store);
+  }
+}
+
+export function registerSubagentResource(
+  grantbound: Grantbound,
+  workspace: Workspace,
+  spec: { id: string; name: string; displayName?: string; allow: string[]; model?: string },
+  store?: GrantboundStore,
+): void {
+  grantbound.register({
+    id: subagentResourceId(spec.name),
+    type: 'agent',
+    version: '1',
+    sensitivity: 'confidential',
+    owner: 'agent:coder',
+    description: spec.displayName ?? `Subagent ${spec.name}`,
+    schema: { type: 'object', properties: { name: { type: 'string' }, allow: { type: 'array' }, model: { type: 'string' } } },
+    metadata: { subjectId: spec.id, allow: spec.allow, model: spec.model },
+    read: async () => {
+      const loaded = await loadSubagent(workspace, spec.name);
+      return [loaded];
+    },
+  });
+  if (store) {
+    registerMemoryResource(grantbound, store, spec.id);
   }
 }
 

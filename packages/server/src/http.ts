@@ -1297,8 +1297,42 @@ export async function startHarnessServer(
       }
       const reverseMatch = path.match(/^\/api\/receipts\/([^/]+)\/reverse$/);
       if (method === 'POST' && reverseMatch) {
-        const receipt = await controller.reverseReceipt(safeDecodeParam(reverseMatch[1]!));
-        sendJson(req, res, 200, { receipt }, allowedOrigins);
+        const receiptId = safeDecodeParam(reverseMatch[1]!);
+        const body = await readJsonBody(req);
+        const force = body.force === true;
+        const preflight = await controller.preflightReverseReceipt(receiptId, { force });
+        if (
+          !preflight.ok
+          && !force
+          && (preflight.code === 'CHECKPOINT_STALE_CONTENT' || preflight.code === 'CHECKPOINT_GIT_BRANCH_MISMATCH')
+        ) {
+          sendJson(req, res, 409, {
+            error: preflight.message ?? preflight.code,
+            code: preflight.code,
+            preflight,
+          }, allowedOrigins);
+          return;
+        }
+        const receipt = await controller.reverseReceipt(receiptId, { force });
+        sendJson(req, res, 200, {
+          receipt,
+          ...(preflight.gitHeadChanged
+            ? {
+                warning: 'GIT_HEAD_CHANGED',
+                gitHeadBefore: preflight.gitHeadBefore,
+                gitHeadCurrent: preflight.gitHeadCurrent,
+              }
+            : {}),
+        }, allowedOrigins);
+        return;
+      }
+      const reverseSessionMatch = path.match(/^\/api\/sessions\/([^/]+)\/reverse$/);
+      if (method === 'POST' && reverseSessionMatch) {
+        const sessionId = safeDecodeParam(reverseSessionMatch[1]!);
+        const body = await readJsonBody(req);
+        const force = body.force === true;
+        const result = await controller.reverseSession(sessionId, { force });
+        sendJson(req, res, result.ok ? 200 : 409, result, allowedOrigins);
         return;
       }
 

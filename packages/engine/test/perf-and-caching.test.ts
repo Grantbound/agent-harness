@@ -228,7 +228,7 @@ test('formatObservation avoids duplicating bash stdout/stderr, unwraps file read
   assert.equal(writeObs, '{"path":"a.ts","bytes":42,"requestId":"req-1"}');
 });
 
-test('buildBwrapArgs mounts --tmpfs /tmp before --bind workspace.root and keeps .harness read-only', async () => {
+test('buildBwrapArgs mounts --tmpfs /tmp before --bind workspace.root and masks .harness read+write with read-only tmpfs', async () => {
   const { buildBwrapArgs } = await import('../src/sandbox.js');
   const dir = join(tmpdir(), `gb-bwrap-order-${randomUUID()}`);
   await mkdir(join(dir, '.harness'), { recursive: true });
@@ -236,9 +236,11 @@ test('buildBwrapArgs mounts --tmpfs /tmp before --bind workspace.root and keeps 
     const args = buildBwrapArgs(dir, 'bash', ['-c', 'true'], false);
     const tmpfsIdx = args.findIndex((a, i) => a === '--tmpfs' && args[i + 1] === '/tmp');
     const bindIdx = args.findIndex((a, i) => a === '--bind' && args[i + 1] === dir);
-    const harnessRoIdx = args.findIndex((a, i) => a === '--ro-bind' && args[i + 1] === join(dir, '.harness'));
+    const harnessTmpfsIdx = args.findIndex((a, i) => a === '--tmpfs' && args[i + 1] === join(dir, '.harness'));
+    const harnessRoIdx = args.findIndex((a, i) => a === '--remount-ro' && args[i + 1] === join(dir, '.harness'));
     assert.ok(tmpfsIdx >= 0 && bindIdx > tmpfsIdx, `expected --tmpfs /tmp (${tmpfsIdx}) before --bind workspace (${bindIdx})`);
-    assert.ok(harnessRoIdx > bindIdx, `expected --ro-bind .harness (${harnessRoIdx}) after --bind workspace (${bindIdx})`);
+    assert.ok(harnessTmpfsIdx > bindIdx, `expected --tmpfs .harness (${harnessTmpfsIdx}) after --bind workspace (${bindIdx})`);
+    assert.ok(harnessRoIdx > harnessTmpfsIdx, `expected --remount-ro .harness (${harnessRoIdx}) after --tmpfs .harness (${harnessTmpfsIdx})`);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
