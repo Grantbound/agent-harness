@@ -5,7 +5,7 @@
  * Output can be published directly to npm as a zero-workspace CLI or compiled into a Node 22 SEA binary.
  */
 import { cp, mkdir, chmod, writeFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createRequire } from 'node:module';
 
@@ -45,6 +45,9 @@ const stubDevtoolsPlugin = {
   },
 };
 
+const rootPkg = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8'));
+const pkgVersion = typeof rootPkg.version === 'string' ? rootPkg.version : '1.1.1';
+
 await esbuild.build({
   entryPoints: [entry],
   outfile: esmOut,
@@ -56,6 +59,7 @@ await esbuild.build({
   plugins: [stubDevtoolsPlugin],
   define: {
     'process.env.NODE_ENV': '"production"',
+    '__GRANTBOUND_PKG_VERSION__': JSON.stringify(pkgVersion),
   },
   banner: {
     js: [

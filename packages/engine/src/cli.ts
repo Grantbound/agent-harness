@@ -270,7 +270,7 @@ export async function runCli(argv: string[], write: (text: string) => void = tex
     const atifWriter = atifPath
       ? new AtifTrajectoryWriter(atifPath, {
           sessionId,
-          version: process.env.GRANTBOUND_CLI_VERSION ?? '1.1.0',
+          version: process.env.GRANTBOUND_CLI_VERSION ?? '1.1.1',
           modelName: resolvedConfig?.model,
         })
       : undefined;

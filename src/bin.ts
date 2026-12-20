@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { mkdir, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
@@ -23,7 +23,27 @@ import {
 import { HarnessSessionController, startHarnessServer } from '@grantbound/harness-server';
 import { runHarnessTui } from '@grantbound/harness-tui';
 
-const CLI_VERSION = '1.0.0';
+declare const __GRANTBOUND_PKG_VERSION__: string | undefined;
+
+function resolveCliVersion(): string {
+  if (typeof __GRANTBOUND_PKG_VERSION__ === 'string' && __GRANTBOUND_PKG_VERSION__.length > 0) {
+    return __GRANTBOUND_PKG_VERSION__;
+  }
+  try {
+    if (import.meta.url.startsWith('file:')) {
+      const pkgPath = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'package.json');
+      if (existsSync(pkgPath)) {
+        const parsed = JSON.parse(readFileSync(pkgPath, 'utf8')) as { version?: string };
+        if (parsed.version) return parsed.version;
+      }
+    }
+  } catch {
+    // ignore and use fallback
+  }
+  return '1.1.1';
+}
+
+const CLI_VERSION = resolveCliVersion();
 process.env.GRANTBOUND_CLI_VERSION = CLI_VERSION;
 const isSeaRuntime = process.env.GRANTBOUND_SEA === '1';
 
