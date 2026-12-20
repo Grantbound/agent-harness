@@ -292,7 +292,9 @@ export async function runCli(argv: string[], write: (text: string) => void = tex
           if (cap.id === 'harness.skill.read' && state.skills.length === 0) return false;
           if (cap.id === 'harness.subagent.run' && state.subagents.length === 0) return false;
           if (cap.id === 'harness.features.read' && !hasFeatures) return false;
-          if (cap.id.startsWith('harness.memory.') && !hasMemory && !mentionsMemory) return false;
+          if ((cap.id === 'harness.memory.read' || cap.id === 'harness.memory.append_progress') && !hasMemory && !mentionsMemory) {
+            return false;
+          }
           return true;
         };
     const result = await runAgentLoop({

@@ -45,7 +45,7 @@
   "board": {
     "command": "grantbound run --workspace \"$PWD\" --max-turns 0 --task-file <task> --reasoning-effort <effort> --context-window <context_window> --os-sandbox off --atif-trajectory <logs>/trajectory.json",
     "wire_api": "Speaks OpenAI Chat Completions (streaming SSE) pointed at the board proxy via OPENAI_BASE_URL, replaying prior assistant reasoning_content and provider extra_content across tool turns.",
-    "deviations": "Runs headless in autonomous policy mode with no step cap (--max-turns 0), OS bubblewrap sandbox disabled (--os-sandbox off; container is the boundary), and the model's context window (--context-window). Sends no max_tokens unless --max-output-tokens is set, so the board proxy applies the model's longest reply. Uses Grantbound's 8-tool headless CLI projection as shipped; prompts, compaction, and deny-by-default workspace path jail as shipped."
+    "deviations": "Runs headless in autonomous policy mode with no step cap (--max-turns 0), OS bubblewrap sandbox disabled (--os-sandbox off; container is the boundary), and the model's context window (--context-window). Sends no max_tokens unless --max-output-tokens is set, so the board proxy applies the model's longest reply. Uses Grantbound's 9-tool headless CLI projection as shipped; prompts, compaction, and deny-by-default workspace path jail as shipped."
   },
   "settings": {
     "context_window": {
@@ -94,7 +94,7 @@
       }
     ],
     "tools": {
-      "default": "8 core tools projected in fresh headless CLI workspaces (workspace.read, workspace.write, workspace.edit, workspace.revert, workspace.glob, workspace.grep, workspace.bash, harness.artifact.read), with read-only tool calls executed concurrently; additional harness.* capabilities activate dynamically when skills, subagents, feature lists, or persisted memory exist (or with --all-tools).",
+      "default": "9 core tools projected in fresh headless CLI workspaces (workspace.read, workspace.write, workspace.edit, workspace.revert, workspace.glob, workspace.grep, workspace.bash, harness.artifact.read, harness.memory.write_json), with read-only tool calls executed concurrently; additional harness.* capabilities activate dynamically when skills, subagents, feature lists, or persisted memory exist (or with --all-tools).",
       "source": "packages/engine/src/cli.ts (filterCapabilities); packages/engine/src/tools.ts (codingCapabilities)"
     },
     "instructions": {
