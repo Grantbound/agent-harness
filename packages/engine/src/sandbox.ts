@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import type { ProgressChunk } from '@grantbound/core';
 import { BASH_TIMEOUT_MS, HARNESS_DIR } from './constants.js';
@@ -50,18 +50,38 @@ export function escapeSbplString(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
 
-/** Build a hardened macOS Seatbelt (SBPL) profile with escaped path literals, sensitive directory read denial, and .harness/ read+write isolation. */
+function canonicalizePath(target: string): string {
+  try {
+    return realpathSync(target);
+  } catch {
+    return target;
+  }
+}
+
+/** Build a hardened macOS Seatbelt (SBPL) profile with escaped path literals, canonical symlink resolution, sensitive directory read denial, and .harness/ read+write isolation. */
 export function buildSeatbeltProfile(workspaceRoot: string, allowNetwork: boolean, sensitiveDirs: string[] = getSensitiveHostDirs()): string {
+  const canonRoot = canonicalizePath(workspaceRoot);
   const wsEsc = escapeSbplString(workspaceRoot);
+  const canonWsEsc = canonRoot !== workspaceRoot ? escapeSbplString(canonRoot) : undefined;
   const harnessEsc = escapeSbplString(join(workspaceRoot, HARNESS_DIR));
+  const canonHarnessEsc = canonRoot !== workspaceRoot ? escapeSbplString(join(canonRoot, HARNESS_DIR)) : undefined;
   const denyReads = sensitiveDirs
-    .filter(d => !isAncestorPath(d, workspaceRoot))
+    .filter(d => !isAncestorPath(d, workspaceRoot) && !isAncestorPath(d, canonRoot))
     .map(d => `(subpath "${escapeSbplString(d)}")`)
     .join(' ');
   const denyReadClause = denyReads ? `(deny file-read* ${denyReads})` : '';
   const netClause = allowNetwork ? '' : '(deny network*)';
+  const allowWsWriteClause = canonWsEsc
+    ? `(subpath "${wsEsc}") (subpath "${canonWsEsc}")`
+    : `(subpath "${wsEsc}")`;
+  const denyHarnessReadClause = canonHarnessEsc
+    ? `(deny file-read* (subpath "${harnessEsc}"))(deny file-read* (subpath "${canonHarnessEsc}"))`
+    : `(deny file-read* (subpath "${harnessEsc}"))`;
+  const denyHarnessWriteClause = canonHarnessEsc
+    ? `(deny file-write* (subpath "${harnessEsc}"))(deny file-write* (subpath "${canonHarnessEsc}"))`
+    : `(deny file-write* (subpath "${harnessEsc}"))`;
   // SBPL is last-match-wins: deny .harness/ reads AND writes AFTER allowing workspace writes so sandboxed shell commands cannot read or tamper with grantbound.db/policies/receipts/checkpoints.
-  return `(version 1)(allow default)${netClause}${denyReadClause}(deny file-read* (subpath "${harnessEsc}"))(deny file-write* (subpath "/"))(allow file-write* (subpath "${wsEsc}") (subpath "/tmp") (subpath "/private/tmp"))(deny file-write* (subpath "${harnessEsc}"))`;
+  return `(version 1)(allow default)${netClause}${denyReadClause}${denyHarnessReadClause}(deny file-write* (subpath "/"))(allow file-write* ${allowWsWriteClause} (subpath "/tmp") (subpath "/private/tmp"))${denyHarnessWriteClause}`;
 }
 
 function isAncestorPath(candidate: string, target: string): boolean {
