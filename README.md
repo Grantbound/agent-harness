@@ -10,42 +10,64 @@ The future of software is a permissions table, because agents, not humans, will 
 
 As your product evolves, your background data structures will grow and change on your terms, while the permissions governing that data must expand across every permutation of roles, delegations, business rules, and regulations like HIPAA. Grantbound scopes that permission structure into your software and database in one consistent, expansible way. You focus on the goal of the system, the business rules, the business logic, and the database structures. Then you hand the permission structure to Grantbound so traditional UIs, generative UIs, APIs, MCP servers, and agentic surfaces can all be built off it simply, consistently, and with full control over every surface.
 
-Grantbound Agent Harness (`v1.0.0`) proves this model end-to-end: every file read, write, edit, shell execution, memory entry, session log, external MCP tool, subagent delegation, generative UI card, and secret handle runs through Grantbound's deny-by-default policy engine, cryptographically bound confirmations, and durable reversible receipts.
+Grantbound Agent Harness (`v1.1.0`) proves this model end-to-end: every file read, write, edit, shell execution, memory entry, session log, external MCP tool, subagent delegation, audit query, generative UI card, and secret handle runs through Grantbound's deny-by-default policy engine, cryptographically bound confirmations, and durable reversible receipts.
 
-- **Installable Studio App (Apple-Notarized macOS Desktop + Windows/Linux + PWA)**: Warm Dark & Warm Parchment Light themes, live project switcher (**Open Folder**, **New Project** with optional `git init`, Recent Projects), per-chat approval modes, editable Allowlist rules, Policy Catalog with one-click restore, Connectors & Memories UI, and one-click **Undo** checkpoints.
+- **Installable Studio App (Apple-Notarized macOS Desktop + Windows/Linux + PWA)**: Warm Dark & Warm Parchment Light themes, live project switcher (**Open Folder**, **New Project** with optional `git init`, Recent Projects), per-chat approval modes, editable Allowlist rules, Policy Catalog with one-click restore, Connectors & Memories UI, and freshness-checked, Git branch-safe **Undo** checkpoints with atomic session rollback.
 - **Installable CLI (`grantbound` / `gb`)**: Standalone Node 22 SEA binaries (zero Node.js required), interactive Ink TUI, one-shot headless mode (`-p`), configuration (`login`, `config`, `doctor`), encrypted secret vault (`secret`, `var`), and background daemon (`launchd` / `systemd`).
+- **Autonomous Parallel Subagents**: Create and run least-privilege specialist subagents in parallel (`harness.subagent.create` + 1-step inline `harness.subagent.run`) with expiring, non-redelegable grants, automatic Priority-50 external-input escalation, and full child SQLite checkpoints.
 - **Model-Agnostic + Local Coding CLIs**: Native Anthropic Messages API with prompt caching (`claude-opus-5-5`, `claude-fable-5-2`, `claude-sonnet-5-5`, `claude-haiku-5-5`), OpenAI & OpenAI-compatible APIs (`gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, `gpt-6-luna`, Gemini 3.x/4.x with native `thought_signature` & `reasoning_content` replay, OpenRouter, Ollama, vLLM), plus **Claude Code CLI** and **Codex CLI** as direct local model providers — with a built-in **Test Connection** verifier.
 - **Private Local Voice Dictation (`Alt+M`)**: 1-click installer inside Studio for **NVIDIA Parakeet TDT 0.6B v2**, **Whisper.cpp**, **MLX Whisper**, **Faster-Whisper**, plus external **Cohere Transcribe** / local HTTP endpoints and Browser Speech Recognition.
 - **Approval Modes Purely as `@grantbound/core` v0.5.0 Policies**: `ask`, `allowlist`, `autonomous`, and `turbo` compile into declarative Grantbound policies below a Priority-50 `policy.guardrail()` external-input guardrail, never hard-coded `if` checks.
-- **Hardened Security & High Performance**: Exact-port Host/Origin & CSP enforcement, symlink-safe canonical writes, `.harness/` write protection, shell-free `workspace.exec`, `bash --noprofile --norc`, parallel read-only tool execution, append-only KV-cache-preserving compaction, lean 9-tool headless projection, OS sandboxing (`bwrap` / `sandbox-exec`), and 33-pattern ambient env scrubbing.
+- **Hardened Security & High Performance**: Exact-port Host/Origin & CSP enforcement, symlink-safe canonical writes, `.harness/` & `grantbound.db` read+write isolation from shell tools (`bwrap` read-only tmpfs + canonical macOS Seatbelt read/write deny + shell command guard), structured actor-scoped `harness.audit.query`, shell-free `workspace.exec`, `bash --noprofile --norc`, parallel read-only tool execution, append-only KV-cache-preserving compaction, lean headless projection, and 33-pattern ambient env scrubbing.
 - **Hugging Face Harness Leaderboard Ready**: Native ATIF-v1.6 trajectory export (`--atif-trajectory`), unbounded runs (`--max-turns 0`), `--reasoning-effort`, `--context-window`, `--task-file`, and a schema-1 community manifest under [`packaging/harness-leaderboard/`](packaging/harness-leaderboard/).
 - **Capability-Scoped Encrypted Secrets**: AES-256-GCM vault stored outside git (`~/.config/grantbound/`, `0600`), per-target `--allow` gating (`workspace.bash`, `mcp:github`), fail-closed `${secret:NAME}` interpolation, and streaming chunk-boundary redaction.
-- **Durable SQLite State & Cross-Restart Undo**: Memory, sessions, policies, delegations, receipts, and pre-write file checkpoints persist in `.harness/grantbound.db` via Node's built-in `node:sqlite`.
+- **Durable SQLite State & Hardened Cross-Restart Undo**: Memory, sessions, policies, delegations, receipts, and content-hashed, Git branch-aware file checkpoints persist in `.harness/grantbound.db` via Node's built-in `node:sqlite`, with `.harness/.gitignore` keeping `git status` clean.
 - **Technical Paper**: Full formal operational semantics, 7 security theorems, 26-case adversarial audit, and microbenchmarks at [grantbound.com/paper](https://grantbound.com/paper/).
 
 ---
 
-## Benchmarks: Grantbound `v1.0.0` vs. Pi `1.10.0` vs. Goose `1.64.0`
+## Benchmarks: Grantbound `v1.1.0` vs. `v1.0.0` vs. Pi `1.10.0` vs. Goose `1.64.0`
 
-Fresh-install head-to-head across **34 tasks / 102 runs** (`hard`, multi-file `repo`, `HumanEval`, and `MultiPL-E TypeScript`) on the same model (`gemini-3.6-flash`, externally metered via local proxy, zero pre-existing skills/memory/sessions, rotated harness order per task). Full methodology and per-task tables in [`docs/eval/benchmark-v1.0.0-vs-goose-pi.md`](docs/eval/benchmark-v1.0.0-vs-goose-pi.md).
+Fresh-install head-to-head on `gemini-3.6-flash` (externally metered via local proxy, zero pre-existing skills/memory/sessions). Full per-task tables in [`docs/eval/benchmark-v1.1.0-vs-goose-pi.md`](docs/eval/benchmark-v1.1.0-vs-goose-pi.md) (24 matched tasks + 4-service `MicroMesh`) and [`docs/eval/benchmark-v1.0.0-vs-goose-pi.md`](docs/eval/benchmark-v1.0.0-vs-goose-pi.md) (full 34-task / 102-run baseline including `MultiPL-E TS`).
 
-### Overall (All 34 Tasks / 102 Runs)
+### Matched Benchmark (24 Tasks: `hard` 8 + `repo` 6 + `HumanEval` 10)
 
 | Harness | Resolve Rate | Total Wall Time | Total Cost | Cost / Pass | LLM Calls | Native Gemini Tool Replay |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Grantbound `v1.0.0`** | **34/34 (100%)** | **1,067.2s** | **$1.2607** | **$0.0371** | **287** | **Yes** (`0` proxy replays) |
-| **Pi `1.10.0`** | 34/34 (100%) | 1,181.2s | $1.2887 | $0.0379 | 293 | **No** (1,653 proxy replays) |
-| **Goose `1.64.0`** | 34/34 (100%) | 1,280.2s | $1.5727 | $0.0463 | 302 | **Yes** (`0` proxy replays) |
+| **Grantbound `v1.1.0`** | **24/24 (100%)** | **701.7s** | **$0.8649** | **$0.0360** | **160** | **Yes** (`0` proxy replays) |
+| **Grantbound `v1.0.0`** | 24/24 (100%) | 849.8s | $0.9649 | $0.0402 | 194 | **Yes** (`0` proxy replays) |
+| **Pi `1.10.0`** | 24/24 (100%) | 1,001.2s | $1.0940 | $0.0456 | 224 | **No** (proxy replays required) |
+| **Goose `1.64.0`** | 24/24 (100%) | 1,059.1s | $1.2397 | $0.0517 | 220 | **Yes** (`0` proxy replays) |
 
-### Multi-File & Agentic Engineering Workloads (`hard` + `repo`, 14 Tasks)
+### Multi-File & Agentic Engineering (`hard` + `repo`, 14 Tasks)
 
-| Harness | Resolve Rate | Total Wall Time | Avg Wall | LLM Calls | KV Cache Hit | Total Cost | Cost / Pass |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Grantbound `v1.0.0`** | **14/14 (100%)** | **656.4s** | **46.89s** | **131** | **64.2%** | **$0.8118** | **$0.0580** |
-| **Pi `1.10.0`** | 14/14 (100%) | 857.1s *(+31%)* | 61.22s | 173 | 62.6% | $0.9823 *(+21%)* | $0.0702 |
-| **Goose `1.64.0`** | 14/14 (100%) | 909.4s *(+39%)* | 64.96s | 158 | 62.5% | $1.0239 *(+26%)* | $0.0731 |
+| Harness | Resolve Rate | Total Wall Time | Avg Wall | LLM Calls | Total Cost | Cost / Pass |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Grantbound `v1.1.0`** | **14/14 (100%)** | **609.1s** | **43.5s** | **103** | **$0.7068** | **$0.0505** |
+| **Grantbound `v1.0.0`** | 14/14 (100%) | 656.4s | 46.9s | 131 | $0.8118 | $0.0580 |
+| **Pi `1.10.0`** | 14/14 (100%) | 857.1s *(+41%)* | 61.2s | 173 | $0.9823 *(+39%)* | $0.0702 |
+| **Goose `1.64.0`** | 14/14 (100%) | 909.4s *(+49%)* | 65.0s | 158 | $1.0239 *(+45%)* | $0.0731 |
 
-> Even with deny-by-default `@grantbound/core` policy enforcement, workspace path jailing, secret scrubbing, and SQLite audit receipts on every tool call, Grantbound `v1.0.0` is **23% faster and 17% cheaper than Pi**, and **28% faster and 21% cheaper than Goose** on multi-file engineering tasks — and **#1 overall on speed (10% faster than Pi, 17% faster than Goose), cost (20% cheaper than Goose), and LLM calls** across all 34 tasks.
+### Parallel Multi-Service Workload (`MicroMesh`: 4 Independent Microservices)
+
+| Harness | Checks | Wall Time | Prompt Tokens | Total Cost | Notes |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **Grantbound `v1.1.0`** | **6/6** | **101.95s** | **473.5k** | $0.2965 | 4 parallel scoped subagents, 95 receipts, 9 checkpoints |
+| **Goose `1.64.0`** | 6/6 | 136.38s | 855.7k | **$0.1847** | Single sequential thread (higher KV cache reuse) |
+| **Pi `1.10.0`** | 6/6 | 182.55s | 1,528.1k | $0.2990 | Single thread, 666 proxy thought-signature replays |
+
+### Strengths & Trade-offs
+
+**Where Grantbound excels:**
+- **Multi-file engineering speed, cost, and turn efficiency**: On `hard` + `repo` (14 tasks), `v1.1.0` is **29% faster, 28% cheaper, and uses 41% fewer LLM calls than Pi**, and **33% faster, 31% cheaper, and 35% fewer calls than Goose** — even with full deny-by-default authorization, `.harness/` isolation, and SQLite audit receipts on every tool call.
+- **Parallel multi-service speed**: Autonomous 1-wave parallel subagents solve `MicroMesh` **44% faster than Pi** and **25% faster than Goose** with **69% fewer prompt tokens than Pi** and per-service least-privilege grants.
+- **Safety, undo, and auditability**: Freshness-checked and Git-branch-safe rollback (single edit or atomic LIFO session undo), encrypted capability-scoped secrets, `.harness/` shell read+write isolation, and a tamper-evident SQLite receipt ledger.
+
+**Honest weaknesses & trade-offs:**
+- **Tiny single-file algorithmic puzzles (`HumanEval` / `MultiPL-E`)**: Pi's bare-bones 4-tool surface is cheaper per pass on small 1-file scripts ($0.1118 vs. Grantbound's $0.1581 on 10-task `HumanEval`, and $0.1947 vs. $0.2957 on `v1.0.0` `MultiPL-E`), though `v1.1.0` finished faster than Pi on `HumanEval` (92.6s vs. 144.1s).
+- **Parallel subagents trade cost for speed**: On `MicroMesh`, 4 parallel workers beat Goose by 25% on wall time (101.95s vs. 136.38s) but cost more than Goose's single sequential thread ($0.2965 vs. $0.1847) because each worker pays for its own uncached system prompt and thinking tokens.
+- **Shell commands are irreversible**: `workspace.write` and `workspace.edit` support automated checkpoint undo, while `workspace.bash` side effects cannot be auto-reversed (use a `git worktree` when you want atomic discard of shell side effects too).
+- **Startup overhead & model scope**: Bundled Node 22 SEA startup (~0.8s) is slightly heavier than Goose's native Rust binary (~0.2s), and head-to-head runs so far cover `gemini-3.6-flash` (multi-model Harbor / Harness Leaderboard runs are next).
 
 ---
 
@@ -107,7 +129,7 @@ sqlite3 .harness/grantbound.db \
 
 ### Prebuilt Installers (Recommended — No Node.js Required)
 
-- **Download Desktop & CLI releases**: [grantbound.com/download](https://grantbound.com/download/) or [GitHub Releases (`v1.0.0`)](https://github.com/Grantbound/agent-harness/releases/latest)
+- **Download Desktop & CLI releases**: [grantbound.com/download](https://grantbound.com/download/) or [GitHub Releases (`v1.1.0`)](https://github.com/Grantbound/agent-harness/releases/latest)
 - **macOS Studio Desktop (Apple-signed & notarized `.dmg`)**:
   ```bash
   curl -fsSL https://grantbound.com/install-desktop.sh | sh
