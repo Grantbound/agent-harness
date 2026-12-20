@@ -1782,6 +1782,25 @@ export class HarnessSessionController {
           }
         }
 
+        const hasMemory = Boolean(
+          state.memory && typeof state.memory === 'object'
+          && Object.keys(state.memory as Record<string, unknown>).some(k => k !== '_deprecated'),
+        ) || Boolean(
+          state.progress.trim()
+          && !(state.progress.includes('No sessions yet.') && state.progress.includes('leftover scaffold')),
+        );
+        const hasFeatures = Array.isArray(state.featureList) && state.featureList.length > 0;
+        const mentionsMemory = /\b(memory|progress|remember)\b/i.test(options.prompt);
+        const filterCapabilities = (cap: { id: string }): boolean => {
+          if (cap.id === 'harness.skill.read' && state.skills.length === 0) return false;
+          if (cap.id === 'harness.subagent.run' && state.subagents.length === 0) return false;
+          if (cap.id === 'harness.features.read' && !hasFeatures) return false;
+          if ((cap.id === 'harness.memory.read' || cap.id === 'harness.memory.append_progress') && !hasMemory && !mentionsMemory) {
+            return false;
+          }
+          return true;
+        };
+
         const result = await runAgentLoop({
           grantbound: this.grantbound,
           coder: this.coder,
@@ -1794,6 +1813,7 @@ export class HarnessSessionController {
           secrets,
           initialMessages,
           initialProvenance,
+          filterCapabilities,
           channel: 'gui',
           onBehalfOf: { id: this.human.id, type: this.human.type },
           checkpoints: this.runtime.checkpoints,

@@ -10,7 +10,7 @@
   "install": {
     "release": {
       "url": "https://github.com/Grantbound/agent-harness/releases/download/v<version>/grantbound-linux-x64.tar.gz",
-      "sha256": "REPLACE_WITH_SHA256_OF_GRANTBOUND_LINUX_X64_TAR_GZ_AFTER_V1_0_0_RELEASE",
+      "sha256": "4feb66c630493be9b5bd8e43c5bdba59d1b5840b361f2b8fe0e61c5f930b6ee0",
       "unpack": [
         "grantbound"
       ]
