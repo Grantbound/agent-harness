@@ -19,6 +19,7 @@ export interface TokenUsage {
 
 export interface AssistantTurn {
   text: string;
+  reasoning?: string;
   toolCalls: ToolCall[];
   usage?: TokenUsage;
   stopReason?: string;
@@ -38,10 +39,12 @@ export interface LanguageModel {
 interface OpenAiToolCall {
   id?: string;
   function?: { name?: string; arguments?: unknown };
+  extra_content?: Record<string, unknown>;
 }
 
 interface OpenAiMessage {
   content?: string | null | Array<{ text?: string | { value?: string } } | string>;
+  reasoning_content?: string | null;
   tool_calls?: OpenAiToolCall[];
 }
 
@@ -166,6 +169,15 @@ function normalizeArguments(args: unknown): string {
   }
 }
 
+function normalizeReasoningEffort(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const cleaned = raw.trim().toLowerCase();
+  if (!cleaned || cleaned === 'default' || cleaned === 'auto' || cleaned === 'automatic' || cleaned === 'none' || cleaned === 'off') {
+    return undefined;
+  }
+  return cleaned;
+}
+
 export class OpenAiCompatibleModel implements LanguageModel {
   constructor(
     private readonly options: {
@@ -173,6 +185,8 @@ export class OpenAiCompatibleModel implements LanguageModel {
       baseUrl: string;
       model: string;
       timeoutMs?: number;
+      reasoningEffort?: string;
+      maxTokens?: number;
     },
   ) {}
 
@@ -187,8 +201,11 @@ export class OpenAiCompatibleModel implements LanguageModel {
       }
     }
     const codec = createToolNameCodec(originalNames);
+    const wireEffort = normalizeReasoningEffort(this.options.reasoningEffort);
     const body = {
       model: this.options.model,
+      ...(wireEffort ? { reasoning_effort: wireEffort } : {}),
+      ...(this.options.maxTokens && this.options.maxTokens > 0 ? { max_tokens: this.options.maxTokens } : {}),
       messages: messages.map(message => {
         if (message.role === 'tool') {
           return { role: 'tool', content: message.content, tool_call_id: message.toolCallId };
@@ -197,14 +214,20 @@ export class OpenAiCompatibleModel implements LanguageModel {
           return {
             role: 'assistant',
             content: message.content || null,
+            ...(message.reasoningContent ? { reasoning_content: message.reasoningContent } : {}),
             tool_calls: message.toolCalls.map(call => ({
               id: call.id,
               type: 'function',
               function: { name: codec.toWire(call.name), arguments: call.arguments },
+              ...(call.extraContent ? { extra_content: call.extraContent } : {}),
             })),
           };
         }
-        return { role: message.role, content: message.content };
+        return {
+          role: message.role,
+          content: message.content,
+          ...(message.role === 'assistant' && message.reasoningContent ? { reasoning_content: message.reasoningContent } : {}),
+        };
       }),
       ...(tools.length > 0
         ? {
@@ -262,6 +285,7 @@ export class OpenAiCompatibleModel implements LanguageModel {
         id: call.id ?? `call_${index}`,
         name: codec.fromWire(typeof call.function?.name === 'string' ? call.function.name : ''),
         arguments: normalizeArguments(call.function?.arguments),
+        ...(call.extra_content ? { extraContent: call.extra_content } : {}),
       }));
       const usage: TokenUsage | undefined = json.usage
         ? {
@@ -270,7 +294,16 @@ export class OpenAiCompatibleModel implements LanguageModel {
             cachedTokens: json.usage.prompt_tokens_details?.cached_tokens ?? 0,
           }
         : undefined;
-      return { text: normalizeText(message?.content), toolCalls, usage, stopReason: choice?.finish_reason };
+      const reasoning = typeof message?.reasoning_content === 'string' && message.reasoning_content.length > 0
+        ? message.reasoning_content
+        : undefined;
+      return {
+        text: normalizeText(message?.content),
+        ...(reasoning ? { reasoning } : {}),
+        toolCalls,
+        usage,
+        stopReason: choice?.finish_reason,
+      };
     }
     throw lastError instanceof Error ? lastError : new Error('MODEL_HTTP_UNKNOWN: request failed');
   }
@@ -286,10 +319,13 @@ export class OpenAiCompatibleModel implements LanguageModel {
       }
     }
     const codec = createToolNameCodec(originalNames);
+    const wireEffort = normalizeReasoningEffort(this.options.reasoningEffort);
     const body = {
       model: this.options.model,
       stream: true,
       stream_options: { include_usage: true },
+      ...(wireEffort ? { reasoning_effort: wireEffort } : {}),
+      ...(this.options.maxTokens && this.options.maxTokens > 0 ? { max_tokens: this.options.maxTokens } : {}),
       messages: messages.map(message => {
         if (message.role === 'tool') {
           return { role: 'tool', content: message.content, tool_call_id: message.toolCallId };
@@ -298,14 +334,20 @@ export class OpenAiCompatibleModel implements LanguageModel {
           return {
             role: 'assistant',
             content: message.content || null,
+            ...(message.reasoningContent ? { reasoning_content: message.reasoningContent } : {}),
             tool_calls: message.toolCalls.map(call => ({
               id: call.id,
               type: 'function',
               function: { name: codec.toWire(call.name), arguments: call.arguments },
+              ...(call.extraContent ? { extra_content: call.extraContent } : {}),
             })),
           };
         }
-        return { role: message.role, content: message.content };
+        return {
+          role: message.role,
+          content: message.content,
+          ...(message.role === 'assistant' && message.reasoningContent ? { reasoning_content: message.reasoningContent } : {}),
+        };
       }),
       ...(tools.length > 0
         ? {
@@ -364,8 +406,9 @@ export class OpenAiCompatibleModel implements LanguageModel {
     const decoder = new TextDecoder();
     let buffer = '';
     let text = '';
+    let reasoning = '';
     let stopReason: string | undefined;
-    const toolAcc = new Map<number, { id: string; name: string; arguments: string }>();
+    const toolAcc = new Map<number, { id: string; name: string; arguments: string; extraContent?: Record<string, unknown> }>();
     let usage: TokenUsage | undefined;
 
     const processLine = (rawLine: string) => {
@@ -379,7 +422,12 @@ export class OpenAiCompatibleModel implements LanguageModel {
           delta?: {
             content?: string;
             reasoning_content?: string;
-            tool_calls?: Array<{ index?: number; id?: string; function?: { name?: string; arguments?: string } }>;
+            tool_calls?: Array<{
+              index?: number;
+              id?: string;
+              function?: { name?: string; arguments?: string };
+              extra_content?: Record<string, unknown>;
+            }>;
           };
         }>;
         usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } };
@@ -397,6 +445,7 @@ export class OpenAiCompatibleModel implements LanguageModel {
       const delta = choice?.delta;
       if (!delta) return;
       if (delta.reasoning_content) {
+        reasoning += delta.reasoning_content;
         options?.onReasoningDelta?.(delta.reasoning_content);
       }
       if (delta.content) {
@@ -404,11 +453,26 @@ export class OpenAiCompatibleModel implements LanguageModel {
         options?.onTextDelta?.(delta.content);
       }
       for (const tc of delta.tool_calls ?? []) {
-        const idx = tc.index ?? 0;
+        let idx: number;
+        if (tc.index !== undefined) {
+          const cur = toolAcc.get(tc.index);
+          if (cur && tc.id && cur.id && cur.id !== tc.id) {
+            // Provider reused index for a distinct tool call id; allocate a new slot
+            idx = toolAcc.size;
+          } else {
+            idx = tc.index;
+          }
+        } else if (tc.id) {
+          const matched = [...toolAcc.entries()].find(([, e]) => e.id === tc.id);
+          idx = matched ? matched[0] : toolAcc.size;
+        } else {
+          idx = toolAcc.size > 0 ? toolAcc.size - 1 : 0;
+        }
         const existing = toolAcc.get(idx) ?? { id: tc.id ?? `call_${idx}`, name: '', arguments: '' };
         if (tc.id) existing.id = tc.id;
         if (tc.function?.name) existing.name += tc.function.name;
         if (tc.function?.arguments) existing.arguments += tc.function.arguments;
+        if (tc.extra_content) existing.extraContent = tc.extra_content;
         toolAcc.set(idx, existing);
       }
     };
@@ -432,9 +496,16 @@ export class OpenAiCompatibleModel implements LanguageModel {
         id: entry.id,
         name: codec.fromWire(entry.name),
         arguments: entry.arguments || '{}',
+        ...(entry.extraContent ? { extraContent: entry.extraContent } : {}),
       }));
 
-    return { text, toolCalls, usage, stopReason };
+    return {
+      text,
+      ...(reasoning.length > 0 ? { reasoning } : {}),
+      toolCalls,
+      usage,
+      stopReason,
+    };
   }
 }
 
@@ -444,6 +515,8 @@ export interface ModelConfig {
   baseUrl: string;
   model: string;
   cliPath?: string;
+  reasoningEffort?: string;
+  maxTokens?: number;
 }
 
 export function resolveModelConfig(overrides?: Partial<ModelConfig>, workspaceRoot?: string): ModelConfig | undefined {
@@ -502,10 +575,15 @@ export function resolveModelConfig(overrides?: Partial<ModelConfig>, workspaceRo
     ?? vaultOpenAiKey
     ?? (isLoopback ? 'local' : undefined);
   if (!apiKey) return undefined;
+  const reasoningEffort = overrides?.reasoningEffort ?? process.env.GRANTBOUND_REASONING_EFFORT ?? process.env.OPENAI_REASONING_EFFORT;
+  const rawMaxOut = overrides?.maxTokens ?? (process.env.GRANTBOUND_MAX_OUTPUT_TOKENS ? Number(process.env.GRANTBOUND_MAX_OUTPUT_TOKENS) : undefined);
+  const maxTokens = typeof rawMaxOut === 'number' && Number.isFinite(rawMaxOut) && rawMaxOut > 0 ? Math.floor(rawMaxOut) : undefined;
   return {
     apiKey,
     baseUrl,
     model: overrides?.model ?? process.env.OPENAI_MODEL ?? (saved.provider !== 'anthropic' ? saved.model : undefined) ?? DEFAULT_MODEL,
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+    ...(maxTokens ? { maxTokens } : {}),
   };
 }
 

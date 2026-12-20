@@ -137,35 +137,36 @@ function loadOrCreateWorkspaceConfirmationKey(workspaceRoot: string): string {
  * apply the Grantbound core schema plus the harness app schema, and return the store. */
 export function openGrantboundStore(workspace: Workspace): GrantboundStore {
   mkdirSync(workspace.join('.harness'), { recursive: true });
-  const handle = openNodeSqlite(workspace.join('.harness', 'grantbound.db'));
-  try {
-    handle.exec('pragma journal_mode = WAL; pragma busy_timeout = 5000; pragma synchronous = NORMAL; pragma temp_store = MEMORY; pragma cache_size = -64000;');
-  } catch { /* ignore unsupported pragma in restricted builds */ }
+  const dbPath = workspace.join('.harness', 'grantbound.db');
+  const dbExisted = existsSync(dbPath);
+  const handle = openNodeSqlite(dbPath);
   handle.exec(GRANTBOUND_SQLITE_SCHEMA);
   handle.exec(APP_SCHEMA);
   try {
     handle.exec('create index if not exists harness_sessions_at_idx on harness_sessions(subject, run_id, at);');
   } catch { /* ignore */ }
-  // Idempotently ensure v0.4/v0.5 columns exist on pre-existing DBs synchronously
-  for (const ddl of [
-    'alter table gb_receipts add column on_behalf_of text',
-    'alter table gb_receipts add column delegation_chain text',
-    'alter table gb_receipts add column approved_by text',
-    'alter table gb_receipts add column provenance text',
-    'alter table gb_receipts add column reversible_by text',
-    'alter table gb_receipts add column reversed_at text',
-    'alter table gb_receipts add column seq integer',
-    'alter table gb_receipts add column prev_hash text',
-    'alter table gb_receipts add column event_hash text',
-    'alter table gb_receipts add column signature text',
-    'alter table gb_receipts add column scrubbed integer not null default 0',
-    'alter table gb_resources add column description text',
-    'alter table gb_resources add column provenance_tags text',
-    'alter table gb_delegation_grants add column parent_grant_id text',
-    'alter table gb_delegation_grants add column max_depth integer not null default 0',
-    'alter table harness_session_meta add column provenance text',
-  ]) {
-    try { handle.exec(ddl); } catch { /* column already exists */ }
+  // Idempotently ensure v0.4/v0.5 columns exist on pre-existing DBs synchronously (fresh DBs already have the full schema)
+  if (dbExisted) {
+    for (const ddl of [
+      'alter table gb_receipts add column on_behalf_of text',
+      'alter table gb_receipts add column delegation_chain text',
+      'alter table gb_receipts add column approved_by text',
+      'alter table gb_receipts add column provenance text',
+      'alter table gb_receipts add column reversible_by text',
+      'alter table gb_receipts add column reversed_at text',
+      'alter table gb_receipts add column seq integer',
+      'alter table gb_receipts add column prev_hash text',
+      'alter table gb_receipts add column event_hash text',
+      'alter table gb_receipts add column signature text',
+      'alter table gb_receipts add column scrubbed integer not null default 0',
+      'alter table gb_resources add column description text',
+      'alter table gb_resources add column provenance_tags text',
+      'alter table gb_delegation_grants add column parent_grant_id text',
+      'alter table gb_delegation_grants add column max_depth integer not null default 0',
+      'alter table harness_session_meta add column provenance text',
+    ]) {
+      try { handle.exec(ddl); } catch { /* column already exists */ }
+    }
   }
   const client = handle.client;
   const persistence = new SqliteGrantboundPersistence(client);

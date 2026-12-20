@@ -7,6 +7,7 @@ import type {
   Receipt,
   Subject,
 } from '@grantbound/core';
+import type { AtifTrajectoryWriter } from './atif.js';
 import type { CheckpointManager } from './checkpoints.js';
 import { compactMessages } from './compaction.js';
 import type { ChatMessage, ToolCall } from './context.js';
@@ -79,33 +80,13 @@ export interface LifecycleHooks {
   onStop?: (context: { turns: number; text: string; workspace: Workspace }) => Promise<{ allowStop: boolean; feedback?: string } | void>;
 }
 
-function argHint(inputSchema: unknown): string {
-  if (!inputSchema || typeof inputSchema !== 'object') return '';
-  const schema = inputSchema as {
-    properties?: Record<string, { type?: unknown; description?: unknown }>;
-    required?: unknown;
-  };
-  if (!schema.properties || typeof schema.properties !== 'object') return '';
-  const required = new Set(
-    Array.isArray(schema.required) ? (schema.required as unknown[]).map(String) : [],
-  );
-  const parts = Object.entries(schema.properties).map(([key, prop]) => {
-    const type =
-      prop && typeof prop === 'object' && typeof prop.type === 'string' ? prop.type : 'value';
-    return required.has(key) ? `${key} (required, ${type})` : `${key} (${type})`;
-  });
-  if (parts.length === 0) return '';
-  return `Args: { ${parts.join(', ')} }. Call with a single valid JSON object.`;
-}
-
 function toToolSpec(capability: AuthorizedCapability): ToolSpec {
-  const base = capability.description
+  const description = capability.description
     ? `${capability.description} (${capability.risk} risk)`
     : `${capability.id} (${capability.risk} risk)`;
-  const hint = argHint(capability.inputSchema);
   return {
     name: capability.id,
-    description: hint ? `${base}. ${hint}` : base,
+    description,
     inputSchema: (capability.inputSchema ?? { type: 'object' }) as Record<string, unknown>,
   };
 }
@@ -174,6 +155,10 @@ export async function runAgentLoop(options: {
   forceConfirmation?: (call: ToolCall, cap: AuthorizedCapability) => boolean;
   /** Optional max tool calls executed per assistant turn. */
   maxToolCallsPerTurn?: number;
+  /** Optional model context window in tokens (scales compaction ceiling to 75% of window). */
+  contextWindow?: number;
+  /** Optional ATIF-v1.6 trajectory writer for Harbor / Harness Leaderboard exports. */
+  atifWriter?: AtifTrajectoryWriter;
 }): Promise<LoopResult & { messages?: ChatMessage[] }> {
   const {
     grantbound,
@@ -199,6 +184,8 @@ export async function runAgentLoop(options: {
     filterCapabilities,
     forceConfirmation,
     maxToolCallsPerTurn,
+    contextWindow,
+    atifWriter,
   } = options;
 
   const resolveContext = (): Record<string, unknown> => {
@@ -296,19 +283,30 @@ export async function runAgentLoop(options: {
         ];
     if (goal) {
       await session.append({ kind: 'user', at: nowIso(), text: goal });
+      atifWriter?.recordUser(goal);
+      if (atifWriter) await atifWriter.flush().catch(() => {});
     }
+
+    const turnLimit = maxTurns > 0 ? maxTurns : Number.POSITIVE_INFINITY;
+    const compactionMaxTokens = contextWindow && contextWindow > 0
+      ? Math.max(8_000, Math.floor(contextWindow * 0.75))
+      : undefined;
 
     let lastText = '';
     let consecutiveFailures = 0;
     let lastFailureSignature = '';
+    let completedTurns = 0;
 
-    for (let turn = 1; turn <= maxTurns; turn++) {
+    for (let turn = 1; turn <= turnLimit; turn++) {
+      completedTurns = turn;
       if (signal?.aborted) {
         await session.append({ kind: 'stop', at: nowIso(), reason: 'aborted' });
+        if (atifWriter) await atifWriter.flush().catch(() => {});
         return { text: lastText, turns: turn - 1, stopReason: 'aborted', sessionId: session.id, usage, provenance: [...sessionProvenance], messages };
       }
       if (tokenBudget && usage.inputTokens + usage.outputTokens >= tokenBudget) {
         await session.append({ kind: 'stop', at: nowIso(), reason: 'budget_exceeded' });
+        if (atifWriter) await atifWriter.flush().catch(() => {});
         return { text: lastText, turns: turn - 1, stopReason: 'budget_exceeded', sessionId: session.id, usage, provenance: [...sessionProvenance], messages };
       }
 
@@ -317,7 +315,10 @@ export async function runAgentLoop(options: {
 
       callbacks?.onTurnStart?.(turn);
 
-      const compacted = await compactMessages(messages);
+      const compacted = await compactMessages(
+        messages,
+        compactionMaxTokens ? { maxTokens: compactionMaxTokens } : undefined,
+      );
       if (compacted.compacted) {
         messages.splice(0, messages.length, ...compacted.messages);
         const summaryMsg = compacted.messages[2]?.content ?? '';
@@ -355,7 +356,14 @@ export async function runAgentLoop(options: {
       messages.push({
         role: 'assistant',
         content: assistant.text,
+        ...(assistant.reasoning ? { reasoningContent: assistant.reasoning } : {}),
         toolCalls: turnToolCalls.length ? turnToolCalls : undefined,
+      });
+      atifWriter?.recordAgentTurn({
+        text: assistant.text,
+        reasoning: assistant.reasoning,
+        toolCalls: turnToolCalls,
+        usage: assistant.usage,
       });
       await session.append({
         kind: 'assistant',
@@ -368,15 +376,18 @@ export async function runAgentLoop(options: {
       if (turnToolCalls.length === 0) {
         if (hooks?.onStop) {
           const decision = await hooks.onStop({ turns: turn, text: lastText, workspace });
-          if (decision && !decision.allowStop && turn < maxTurns) {
+          if (decision && !decision.allowStop && turn < turnLimit) {
             const feedback = decision.feedback ?? 'Verification failed. Please fix the remaining issues before stopping.';
             messages.push({ role: 'user', content: feedback });
             await session.append({ kind: 'user', at: nowIso(), text: `[stop-hook] ${feedback}` });
+            atifWriter?.recordUser(feedback);
+            if (atifWriter) await atifWriter.flush().catch(() => {});
             continue;
           }
         }
         const stop: SessionEvent = { kind: 'stop', at: nowIso(), reason: 'model_halt' };
         await session.append(stop);
+        if (atifWriter) await atifWriter.flush().catch(() => {});
         return { text: lastText, turns: turn, stopReason: 'model_halt', sessionId: session.id, usage, provenance: [...sessionProvenance], messages };
       }
 
@@ -405,6 +416,7 @@ export async function runAgentLoop(options: {
         return true;
       };
 
+      const msgCountBeforeTools = messages.length;
       for (let i = 0; i < turnToolCalls.length; ) {
         if (signal?.aborted) break;
         await ensureFreshView();
@@ -521,6 +533,16 @@ export async function runAgentLoop(options: {
         }
       }
 
+      if (atifWriter) {
+        for (let mIdx = msgCountBeforeTools; mIdx < messages.length; mIdx++) {
+          const m = messages[mIdx];
+          if (m?.role === 'tool' && m.toolCallId) {
+            atifWriter.recordToolResult(m.toolCallId, m.content);
+          }
+        }
+        await atifWriter.flush().catch(() => {});
+      }
+
       if (deferredApprovals.length > 0) {
         await session.append({ kind: 'stop', at: nowIso(), reason: 'awaiting_approval' });
         return {
@@ -537,7 +559,8 @@ export async function runAgentLoop(options: {
     }
 
     await session.append({ kind: 'stop', at: nowIso(), reason: 'max_turns' });
-    return { text: lastText, turns: maxTurns, stopReason: 'max_turns', sessionId: session.id, usage, provenance: [...sessionProvenance], messages };
+    if (atifWriter) await atifWriter.flush().catch(() => {});
+    return { text: lastText, turns: completedTurns, stopReason: 'max_turns', sessionId: session.id, usage, provenance: [...sessionProvenance], messages };
   } finally {
     if (registeredApprovalCallback) {
       activeApprovalCallbacks.get(grantbound)?.delete(session.id);

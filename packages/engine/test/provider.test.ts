@@ -186,3 +186,81 @@ test('OpenAiCompatibleModel omits tools field when tools array is empty', async 
     globalThis.fetch = originalFetch;
   }
 });
+
+test('OpenAiCompatibleModel preserves extra_content (thought_signature) and parallel SSE tool calls without index', async () => {
+  const model = createModel({ apiKey: 'k', baseUrl: 'https://example.test/v1', model: 'gemini-3.6-flash' });
+  const originalFetch = globalThis.fetch;
+  const capturedPayloads: Array<Record<string, unknown>> = [];
+  const sseChunks = [
+    `data: ${JSON.stringify({
+      choices: [{
+        delta: {
+          role: 'assistant',
+          tool_calls: [{
+            id: 'call_a',
+            type: 'function',
+            function: { name: 'workspace_read', arguments: '{"path":"a.txt"}' },
+            extra_content: { google: { thought_signature: 'SIG_ABC' } },
+          }],
+        },
+      }],
+    })}\n\n`,
+    `data: ${JSON.stringify({
+      choices: [{
+        delta: {
+          role: 'assistant',
+          tool_calls: [{
+            id: 'call_b',
+            type: 'function',
+            function: { name: 'workspace_read', arguments: '{"path":"b.txt"}' },
+          }],
+        },
+      }],
+    })}\n\n`,
+    `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 100, completion_tokens: 20 } })}\n\n`,
+    'data: [DONE]\n\n',
+  ];
+  let callNum = 0;
+  globalThis.fetch = (async (_url, init) => {
+    capturedPayloads.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+    callNum += 1;
+    if (callNum === 1) {
+      const encoder = new TextEncoder();
+      const body = new ReadableStream({
+        start(controller) {
+          for (const chunk of sseChunks) controller.enqueue(encoder.encode(chunk));
+          controller.close();
+        },
+      });
+      return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    }
+    return jsonResponse({ choices: [{ message: { content: 'done' } }] });
+  }) as typeof fetch;
+
+  try {
+    const tools = [{ name: 'workspace.read', description: 'Read file', inputSchema: { type: 'object' } }];
+    const turn1 = await model!.stream!([{ role: 'user', content: 'read both' }], tools);
+    assert.equal(turn1.toolCalls.length, 2, 'parallel SSE tool calls without index must stay separate');
+    assert.equal(turn1.toolCalls[0]?.id, 'call_a');
+    assert.equal(turn1.toolCalls[0]?.name, 'workspace.read');
+    assert.deepEqual(turn1.toolCalls[0]?.extraContent, { google: { thought_signature: 'SIG_ABC' } });
+    assert.equal(turn1.toolCalls[1]?.id, 'call_b');
+    assert.equal(turn1.toolCalls[1]?.arguments, '{"path":"b.txt"}');
+    assert.equal(turn1.toolCalls[1]?.extraContent, undefined);
+
+    await model!.complete([
+      { role: 'user', content: 'read both' },
+      { role: 'assistant', content: '', toolCalls: turn1.toolCalls },
+      { role: 'tool', toolCallId: 'call_a', content: '10' },
+      { role: 'tool', toolCallId: 'call_b', content: '20' },
+    ], tools);
+
+    const replayMsgs = capturedPayloads[1]?.messages as Array<{ role: string; tool_calls?: Array<Record<string, unknown>> }>;
+    const assistantMsg = replayMsgs.find(m => m.role === 'assistant');
+    assert.deepEqual(assistantMsg?.tool_calls?.[0]?.extra_content, { google: { thought_signature: 'SIG_ABC' } });
+    assert.equal('extra_content' in (assistantMsg?.tool_calls?.[1] ?? {}), false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+

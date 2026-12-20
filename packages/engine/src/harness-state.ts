@@ -104,26 +104,25 @@ async function listMarkdownEntries(workspace: Workspace, dir: string): Promise<S
 
 export async function ensureHarnessLayout(workspace: Workspace): Promise<void> {
   const root = workspace.join(HARNESS_DIR);
-  await mkdir(join(root, SKILLS_DIR), { recursive: true });
-  await mkdir(join(root, AGENTS_DIR), { recursive: true });
-  await mkdir(join(root, 'sessions'), { recursive: true });
-  await mkdir(join(root, 'artifacts'), { recursive: true });
-  const promptPath = join(root, PROMPT_FILE);
-  if (!(await readOptional(workspace, promptPath))) {
-    await writeFile(promptPath, 'You are a coding agent. Prefer small, tested changes. Use tools instead of guessing file contents.\n', 'utf8');
-  }
-  const progressPath = join(root, PROGRESS_FILE);
-  if (!(await readOptional(workspace, progressPath))) {
-    await writeFile(progressPath, '# Progress\n\nNo sessions yet.\n\nAuthoritative progress lives in `.harness/grantbound.db`; this file is a leftover scaffold.\n', 'utf8');
-  }
-  const memoryPath = join(root, MEMORY_FILE);
-  if (!(await readOptional(workspace, memoryPath))) {
-    await writeFile(memoryPath, `${JSON.stringify({ _deprecated: 'Authoritative memory is .harness/grantbound.db; this file is a leftover scaffold.' }, null, 2)}\n`, 'utf8');
-  }
-  const featuresPath = join(root, FEATURE_LIST_FILE);
-  if (!(await readOptional(workspace, featuresPath))) {
-    await writeFile(featuresPath, '[]\n', 'utf8');
-  }
+  await Promise.all([
+    mkdir(join(root, SKILLS_DIR), { recursive: true }),
+    mkdir(join(root, AGENTS_DIR), { recursive: true }),
+    mkdir(join(root, 'sessions'), { recursive: true }),
+    mkdir(join(root, 'artifacts'), { recursive: true }),
+  ]);
+  const seeds: Array<[string, string]> = [
+    [join(root, PROMPT_FILE), 'You are a coding agent. Prefer small, tested changes. Use tools instead of guessing file contents.\n'],
+    [join(root, PROGRESS_FILE), '# Progress\n\nNo sessions yet.\n\nAuthoritative progress lives in `.harness/grantbound.db`; this file is a leftover scaffold.\n'],
+    [join(root, MEMORY_FILE), `${JSON.stringify({ _deprecated: 'Authoritative memory is .harness/grantbound.db; this file is a leftover scaffold.' }, null, 2)}\n`],
+    [join(root, FEATURE_LIST_FILE), '[]\n'],
+  ];
+  await Promise.all(
+    seeds.map(async ([targetPath, defaultContent]) => {
+      if (!(await readOptional(workspace, targetPath))) {
+        await writeFile(targetPath, defaultContent, 'utf8');
+      }
+    }),
+  );
 }
 
 export async function loadHarnessState(
@@ -132,27 +131,35 @@ export async function loadHarnessState(
   subject?: string,
 ): Promise<HarnessState> {
   const root = workspace.join(HARNESS_DIR);
-  const repoSkills = await listMarkdownEntries(workspace, workspace.join('skills'));
-  const harnessSkills = await listMarkdownEntries(workspace, join(root, SKILLS_DIR));
   const isSubagent = typeof subject === 'string' && subject.startsWith('agent:sub:');
-  const fileProgress = isSubagent ? '' : await readOptional(workspace, join(root, PROGRESS_FILE));
-  const fileMemory = isSubagent ? {} : await parseJsonFile(workspace, join(root, MEMORY_FILE));
+  const [repoSkills, harnessSkills, fileProgress, fileMemory, prompt, featureList, subagents, agentsMd] = await Promise.all([
+    listMarkdownEntries(workspace, workspace.join('skills')),
+    listMarkdownEntries(workspace, join(root, SKILLS_DIR)),
+    isSubagent ? Promise.resolve('') : readOptional(workspace, join(root, PROGRESS_FILE)),
+    isSubagent ? Promise.resolve({}) : parseJsonFile(workspace, join(root, MEMORY_FILE)),
+    readOptional(workspace, join(root, PROMPT_FILE)),
+    parseJsonFile(workspace, join(root, FEATURE_LIST_FILE)),
+    listMarkdownEntries(workspace, join(root, AGENTS_DIR)),
+    readOptional(workspace, workspace.join('AGENTS.md')),
+  ]);
   let progress = fileProgress;
   let memory = fileMemory;
   if (store && subject) {
-    const storedProgress = await store.readProgress(subject, subject);
+    const [storedProgress, storedMemory] = await Promise.all([
+      store.readProgress(subject, subject),
+      store.readMemoryJson(subject, subject),
+    ]);
     if (storedProgress.trim()) progress = storedProgress;
-    const storedMemory = await store.readMemoryJson(subject, subject);
     if (storedMemory !== undefined) memory = storedMemory;
   }
   return {
-    prompt: await readOptional(workspace, join(root, PROMPT_FILE)),
+    prompt,
     progress,
     memory,
-    featureList: await parseJsonFile(workspace, join(root, FEATURE_LIST_FILE)),
+    featureList,
     skills: [...harnessSkills, ...repoSkills],
-    subagents: await listMarkdownEntries(workspace, join(root, AGENTS_DIR)),
-    agentsMd: await readOptional(workspace, workspace.join('AGENTS.md')),
+    subagents,
+    agentsMd,
   };
 }
 

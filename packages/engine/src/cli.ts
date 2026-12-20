@@ -2,12 +2,13 @@
 import './sqlite-warning.js';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
+import { AtifTrajectoryWriter } from './atif.js';
 import { DEFAULT_MAX_TURNS } from './constants.js';
 import { openGrantboundStore } from './grantbound-store.js';
 import { createHarnessCup } from './host.js';
 import { ensureHarnessLayout, loadHarnessState } from './harness-state.js';
 import { runAgentLoop } from './loop.js';
-import { createModel, stripReasoning } from './provider.js';
+import { createModel, resolveModelConfig, stripReasoning } from './provider.js';
 import { runNamedSubagent } from './run-subagent.js';
 import { SessionLog } from './session.js';
 import { createSubagent, listSubagents, loadSubagent } from './subagent.js';
@@ -24,6 +25,12 @@ interface CliOptions {
   baseUrl?: string;
   model?: string;
   promptFile?: string;
+  taskFile?: string;
+  reasoningEffort?: string;
+  contextWindow?: number;
+  maxOutputTokens?: number;
+  osSandbox?: 'auto' | 'strict' | 'off';
+  atifPath?: string;
   allow?: string;
   help: boolean;
   unknownCommand?: string;
@@ -71,8 +78,38 @@ export function parseHarnessArgv(argv: string[]): CliOptions {
       options.promptFile = argv[++i];
       continue;
     }
+    if (token === '--task-file') {
+      options.taskFile = argv[++i];
+      continue;
+    }
+    if (token === '--reasoning-effort') {
+      options.reasoningEffort = argv[++i];
+      continue;
+    }
+    if (token === '--context-window') {
+      const val = Number(argv[++i]);
+      if (Number.isFinite(val) && val > 0) options.contextWindow = Math.floor(val);
+      continue;
+    }
+    if (token === '--max-output-tokens') {
+      const val = Number(argv[++i]);
+      if (Number.isFinite(val) && val > 0) options.maxOutputTokens = Math.floor(val);
+      continue;
+    }
+    if (token === '--os-sandbox') {
+      const v = argv[++i];
+      if (v === 'auto' || v === 'strict' || v === 'off') options.osSandbox = v;
+      continue;
+    }
+    if (token === '--atif-trajectory' || token === '--atif') {
+      options.atifPath = argv[++i];
+      continue;
+    }
     if (token === '--allow') {
       options.allow = argv[++i];
+      continue;
+    }
+    if (token === '--all-tools') {
       continue;
     }
     if (
@@ -179,39 +216,102 @@ export async function runCli(argv: string[], write: (text: string) => void = tex
   if (options.command === 'subagent') {
     return runSubagentCommand(options, workspace, write);
   }
-  if (!options.prompt) {
-    write('A prompt is required for run.\n');
+  let goalPrompt = options.prompt;
+  if (!goalPrompt && options.taskFile) {
+    if (options.taskFile === '-') {
+      const chunks: Buffer[] = [];
+      for await (const chunk of process.stdin) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      goalPrompt = Buffer.concat(chunks).toString('utf8').trim();
+    } else {
+      goalPrompt = (await readFile(options.taskFile, 'utf8')).trim();
+    }
+  }
+  if (!goalPrompt) {
+    write('A prompt is required for run (pass a prompt or --task-file <path>).\n');
     write(USAGE);
     return 1;
   }
-  const model = createModel({
+  const modelOverrides = {
     apiKey: options.apiKey,
     baseUrl: options.baseUrl,
     model: options.model,
-  }, workspace.root);
+    reasoningEffort: options.reasoningEffort,
+    maxTokens: options.maxOutputTokens,
+  };
+  const resolvedConfig = resolveModelConfig(modelOverrides, workspace.root);
+  const model = createModel(modelOverrides, workspace.root);
   if (!model) {
     write('An API key is required for run (OPENAI_API_KEY, `grantbound secret set OPENAI_API_KEY`, or --api-key).\n');
     return 1;
   }
+  const envOsSandbox = process.env.GRANTBOUND_OS_SANDBOX;
+  const osSandbox: 'auto' | 'strict' | 'off' =
+    options.osSandbox
+    ?? (envOsSandbox === 'auto' || envOsSandbox === 'strict' || envOsSandbox === 'off' ? envOsSandbox : 'auto');
+  const envCtxWin = process.env.GRANTBOUND_CONTEXT_WINDOW ? Number(process.env.GRANTBOUND_CONTEXT_WINDOW) : undefined;
+  const contextWindow = options.contextWindow
+    ?? (envCtxWin && Number.isFinite(envCtxWin) && envCtxWin > 0 ? Math.floor(envCtxWin) : undefined);
+  const atifPath = options.atifPath ?? process.env.GRANTBOUND_ATIF_PATH;
+
   await ensureHarnessLayout(workspace);
   const store = openGrantboundStore(workspace);
   try {
-    const { grantbound, coder, runtime } = createHarnessCup(workspace, store.receiptSink, store);
+    const { grantbound, coder, runtime } = createHarnessCup(workspace, {
+      receipts: store.receiptSink,
+      store,
+      osSandbox,
+    });
     runtime.model = model;
     const state = await loadHarnessState(workspace, store, coder.id);
-    const session = new SessionLog(workspace, randomUUID(), store, coder.id);
+    const sessionId = randomUUID();
+    const session = new SessionLog(workspace, sessionId, store, coder.id);
+    const atifWriter = atifPath
+      ? new AtifTrajectoryWriter(atifPath, {
+          sessionId,
+          version: process.env.GRANTBOUND_CLI_VERSION ?? '1.0.0',
+          modelName: resolvedConfig?.model,
+        })
+      : undefined;
+    const allToolsFlag = argv.includes('--all-tools');
+    const hasMemory = Boolean(
+      state.memory && typeof state.memory === 'object'
+      && Object.keys(state.memory as Record<string, unknown>).some(k => k !== '_deprecated'),
+    ) || Boolean(
+      state.progress.trim()
+      && !(state.progress.includes('No sessions yet.') && state.progress.includes('leftover scaffold')),
+    );
+    const hasFeatures = Array.isArray(state.featureList) && state.featureList.length > 0;
+    const mentionsMemory = /\b(memory|progress|remember)\b/i.test(goalPrompt);
+    const filterCapabilities = allToolsFlag
+      ? undefined
+      : (cap: { id: string }): boolean => {
+          if (cap.id === 'harness.view.emit') return false;
+          if (cap.id === 'workspace.exec') return false;
+          if (cap.id === 'harness.skill.read' && state.skills.length === 0) return false;
+          if (cap.id === 'harness.subagent.run' && state.subagents.length === 0) return false;
+          if (cap.id === 'harness.features.read' && !hasFeatures) return false;
+          if (cap.id.startsWith('harness.memory.') && !hasMemory && !mentionsMemory) return false;
+          return true;
+        };
     const result = await runAgentLoop({
       grantbound,
       coder,
       workspace,
       state,
       model,
-      goal: options.prompt,
+      goal: goalPrompt,
       maxTurns: options.maxTurns,
       session,
       secrets: runtime.secrets,
+      filterCapabilities,
+      contextWindow,
+      atifWriter,
     });
-    write(`${stripReasoning(result.text)}\n\n[stop=${result.stopReason} turns=${result.turns} session=${result.sessionId}]\n`);
+    const u = result.usage;
+    const usageStr = u ? ` in=${u.inputTokens} cached=${u.cachedTokens} out=${u.outputTokens}` : '';
+    write(`${stripReasoning(result.text)}\n\n[stop=${result.stopReason} turns=${result.turns}${usageStr} session=${result.sessionId}]\n`);
     return 0;
   } finally {
     store.close();

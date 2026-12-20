@@ -1,0 +1,113 @@
+{
+  "schema": 1,
+  "id": "grantbound",
+  "display": "Grantbound",
+  "vendor": "Grantbound (jshearin01)",
+  "homepage": "https://github.com/Grantbound/agent-harness",
+  "license": "MIT",
+  "logo": "logo.svg",
+  "version": "1.0.0",
+  "install": {
+    "release": {
+      "url": "https://github.com/Grantbound/agent-harness/releases/download/v<version>/grantbound-linux-x64.tar.gz",
+      "sha256": "REPLACE_WITH_SHA256_OF_GRANTBOUND_LINUX_X64_TAR_GZ_AFTER_V1_0_0_RELEASE",
+      "unpack": [
+        "grantbound"
+      ]
+    },
+    "system_packages": [
+      "curl",
+      "coreutils",
+      "tar"
+    ]
+  },
+  "version_command": "<install>/grantbound --version",
+  "wire_api": "openai-chat-reasoning-content",
+  "key_env": "OPENAI_API_KEY",
+  "effort_map": {
+    "off": "none"
+  },
+  "env": {
+    "OPENAI_BASE_URL": "<base_url>",
+    "OPENAI_MODEL": "<model>",
+    "GRANTBOUND_REASONING_EFFORT": "<effort>",
+    "GRANTBOUND_CONTEXT_WINDOW": "<context_window>",
+    "GRANTBOUND_OS_SANDBOX": "off",
+    "GRANTBOUND_ATIF_PATH": "<logs>/trajectory.json"
+  },
+  "run": "<install>/grantbound run --workspace \"$PWD\" --max-turns 0 --task-file <task_file> --reasoning-effort <effort> --context-window <context_window> --os-sandbox off --atif-trajectory <logs>/trajectory.json </dev/null > <logs>/grantbound.stdout.log 2> <logs>/grantbound.stderr.log",
+  "trajectory": "atif",
+  "notes": [
+    "Standalone Node 22 SEA Linux x64 binary built by GitHub Actions release workflow (.github/workflows/release.yml) with zero runtime dependencies.",
+    "Speaks OpenAI Chat Completions (streaming SSE) against /reasoning-content/v1, replays reasoning_content and Gemini extra_content.google.thought_signature across tool-call turns, and exports native ATIF-v1.6 trajectories incrementally to <logs>/trajectory.json.",
+    "Every tool call executes through @grantbound/core deny-by-default policy evaluation with workspace path jailing and durable SQLite receipts; OS bubblewrap sandbox is set to off because the Harbor container is the isolation boundary."
+  ],
+  "board": {
+    "command": "grantbound run --workspace \"$PWD\" --max-turns 0 --task-file <task> --reasoning-effort <effort> --context-window <context_window> --os-sandbox off --atif-trajectory <logs>/trajectory.json",
+    "wire_api": "Speaks OpenAI Chat Completions (streaming SSE) pointed at the board proxy via OPENAI_BASE_URL, replaying prior assistant reasoning_content and provider extra_content across tool turns.",
+    "deviations": "Runs headless in autonomous policy mode with no step cap (--max-turns 0), OS bubblewrap sandbox disabled (--os-sandbox off; container is the boundary), and the model's context window (--context-window). Sends no max_tokens unless --max-output-tokens is set, so the board proxy applies the model's longest reply. Uses Grantbound's 8-tool headless CLI projection as shipped; prompts, compaction, and deny-by-default workspace path jail as shipped."
+  },
+  "settings": {
+    "context_window": {
+      "given": true,
+      "path": [
+        "run"
+      ],
+      "assumes": "The model's context window in tokens (--context-window / GRANTBOUND_CONTEXT_WINDOW); compaction stays append-only (preserving KV prefix cache) until 75% of the context window.",
+      "source": "packages/engine/src/loop.ts (compactionMaxTokens); packages/engine/src/compaction.ts (compactMessages)"
+    },
+    "output_limit": {
+      "given": false,
+      "why": "Sends no max_tokens unless --max-output-tokens / GRANTBOUND_MAX_OUTPUT_TOKENS is passed, so the board proxy supplies the model's longest reply.",
+      "source": "packages/engine/src/provider.ts (OpenAiCompatibleModel.stream, resolveModelConfig)"
+    },
+    "input_modalities": {
+      "given": false,
+      "assumes": "Text only in headless CLI mode.",
+      "source": "packages/engine/src/provider.ts (OpenAiCompatibleModel)"
+    },
+    "compaction": {
+      "behavior": "Append-only fast path keeps raw tool observations intact below 75% of context_window (48,000 tokens default when unset) so provider KV prompt caches stay warm; above the ceiling, Stage-1 observation masking and Stage-2 deterministic middle-turn folding preserve system + initial goal head and recent tail with strict role/tool-call pairing.",
+      "source": "packages/engine/src/compaction.ts (compactMessages); packages/engine/src/context.ts (maskObservations)"
+    },
+    "effort": {
+      "path": [
+        "run"
+      ],
+      "sends": "Passes --reasoning-effort <effort>; normalizeReasoningEffort omits default/auto/none/off on the wire and sends reasoning_effort for explicit levels while capturing and replaying reasoning_content across tool turns.",
+      "source": "packages/engine/src/provider.ts (normalizeReasoningEffort, OpenAiCompatibleModel.stream)"
+    },
+    "sampling": {
+      "sends": "No temperature, top_p, or top_k is sent on the wire.",
+      "source": "packages/engine/src/provider.ts (OpenAiCompatibleModel.stream)"
+    },
+    "disabled": [
+      {
+        "feature": "Outer bubblewrap OS sandbox",
+        "path": [
+          "env",
+          "GRANTBOUND_OS_SANDBOX"
+        ],
+        "value": "off",
+        "why": "The Harbor task container is already the isolation boundary and unprivileged containers typically disallow nested user namespaces for bwrap.",
+        "source": "packages/engine/src/cli.ts (osSandbox); packages/engine/src/sandbox.ts (runSandboxedCommand)"
+      }
+    ],
+    "tools": {
+      "default": "8 core tools projected in fresh headless CLI workspaces (workspace.read, workspace.write, workspace.edit, workspace.revert, workspace.glob, workspace.grep, workspace.bash, harness.artifact.read), with read-only tool calls executed concurrently; additional harness.* capabilities activate dynamically when skills, subagents, feature lists, or persisted memory exist (or with --all-tools).",
+      "source": "packages/engine/src/cli.ts (filterCapabilities); packages/engine/src/tools.ts (codingCapabilities)"
+    },
+    "instructions": {
+      "files": "Lean system prompt with workspace root, tool-batching rules, and optional AGENTS.md / skills / memory sections omitted when empty.",
+      "source": "packages/engine/src/context.ts (buildSystemPrompt)"
+    },
+    "permissions": {
+      "mode": "Autonomous @grantbound/core deny-by-default policy in headless CLI with workspace path jail, .harness/ write protection, ambient credential scrubbing, and SQLite audit receipts.",
+      "source": "packages/engine/src/host.ts (createHarnessCup); packages/engine/src/grants.ts (applyApprovalMode)"
+    },
+    "loop": {
+      "limits": "No step cap (--max-turns 0); exits on model_halt (final answer with no tool calls) or after 5 identical consecutive failing tool calls (loop_circuit_breaker); retries transient HTTP 408/429/5xx errors automatically.",
+      "source": "packages/engine/src/loop.ts (runAgentLoop); packages/engine/src/provider.ts (MAX_ATTEMPTS)"
+    }
+  }
+}

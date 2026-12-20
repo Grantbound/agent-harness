@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
@@ -23,19 +23,9 @@ import {
 import { HarnessSessionController, startHarnessServer } from '@grantbound/harness-server';
 import { runHarnessTui } from '@grantbound/harness-tui';
 
-const CLI_VERSION = '0.3.6';
-const QUIET_FLAG = '--no-warnings=ExperimentalWarning';
+const CLI_VERSION = '1.0.0';
+process.env.GRANTBOUND_CLI_VERSION = CLI_VERSION;
 const isSeaRuntime = process.env.GRANTBOUND_SEA === '1';
-const hasQuietFlag = isSeaRuntime || process.execArgv.includes(QUIET_FLAG);
-
-if (!hasQuietFlag) {
-  const result = spawnSync(
-    process.execPath,
-    [...process.execArgv, QUIET_FLAG, ...process.argv.slice(1)],
-    { stdio: 'inherit' },
-  );
-  process.exit(result.status ?? 1);
-}
 
 const args = process.argv.slice(2);
 const verb = args[0];

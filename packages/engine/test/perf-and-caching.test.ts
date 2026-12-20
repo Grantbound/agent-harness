@@ -183,3 +183,22 @@ test('grepWorkspace skips binary files and oversized files and respects pathPref
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('compactMessages keeps tool observations intact below maxTokens for KV prefix cache hits', async () => {
+  const { compactMessages } = await import('../src/compaction.js');
+  const msgs = [
+    { role: 'system' as const, content: 'sys' },
+    { role: 'user' as const, content: 'goal' },
+    ...Array.from({ length: 8 }, (_, i) => ([
+      { role: 'assistant' as const, content: '', toolCalls: [{ id: `c${i}`, name: 'workspace.read', arguments: '{}' }] },
+      { role: 'tool' as const, toolCallId: `c${i}`, content: `file-body-${i}` },
+    ])).flat(),
+  ];
+  const res = await compactMessages(msgs, { maxTokens: 48_000 });
+  assert.equal(res.compacted, false);
+  // First tool observation must NOT be rewritten to "Old tool output" while under budget
+  const toolMsgs = res.messages.filter(m => m.role === 'tool');
+  assert.equal(toolMsgs[0]?.content, 'file-body-0');
+  assert.equal(toolMsgs.at(-1)?.content, 'file-body-7');
+});
+

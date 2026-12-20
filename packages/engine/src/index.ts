@@ -49,6 +49,14 @@ export {
 export { Workspace, getSensitiveHostDirs, isSensitiveHostPath } from './workspace.js';
 export { createUnimplementedRlm } from './repl.js';
 export { buildSystemPrompt, maskObservations, type ChatMessage, type ToolCall } from './context.js';
+export {
+  AtifTrajectoryWriter,
+  type AtifTrajectory,
+  type AtifStep,
+  type AtifToolCall,
+  type AtifObservationResult,
+  type AtifMetrics,
+} from './atif.js';
 export { openGrantboundStore, type GrantboundStore, type SessionMeta, type SessionSummary } from './grantbound-store.js';
 export { SessionLog, nowIso, type SessionEvent } from './session.js';
 export { ensureHarnessLayout, loadHarnessState, skillCatalogText, type HarnessState, type SkillIndexEntry } from './harness-state.js';

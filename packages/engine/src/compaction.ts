@@ -45,7 +45,14 @@ export async function compactMessages(
   const maxTokens = options.maxTokens ?? 48_000;
   const keepRecent = options.keepRecentMessages ?? 10;
 
-  // Stage 1: observation masking
+  // Fast path: keep the raw conversation prefix 100% append-only while under
+  // maxTokens so provider implicit KV prompt caches stay warm across turns.
+  const estRaw = estimateTokens(messages);
+  if (estRaw <= maxTokens) {
+    return { messages, compacted: false, estimatedTokens: estRaw, droppedCount: 0 };
+  }
+
+  // Stage 1: observation masking (only when over maxTokens)
   const masked = maskObservations(messages);
   const est1 = estimateTokens(masked);
   if (est1 <= maxTokens || masked.length <= keepRecent + 2) {
