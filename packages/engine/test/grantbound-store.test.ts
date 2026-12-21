@@ -121,3 +121,46 @@ test('access model: coder may read a sub-agent, sub-agent may not read coder', a
     store.close();
   }
 });
+
+test('openGrantboundStore migrates legacy harness_checkpoints and harness_views without session_id', async () => {
+  const { openNodeSqlite } = await import('@grantbound/core');
+  const root = join(tmpdir(), `harness-legacy-${randomUUID()}`);
+  await mkdir(join(root, '.harness'), { recursive: true });
+  const dbPath = join(root, '.harness', 'grantbound.db');
+  const legacy = openNodeSqlite(dbPath);
+  legacy.exec(`
+    create table harness_checkpoints (
+      id text primary key,
+      receipt_id text,
+      path text not null,
+      existed integer not null,
+      previous_content text,
+      created_at text not null
+    );
+    create table harness_views (
+      id text primary key,
+      payload text not null,
+      created_at text not null
+    );
+  `);
+  legacy.close?.();
+
+  const workspace = new Workspace(root);
+  const store = openGrantboundStore(workspace);
+  try {
+    await store.saveCheckpoint({
+      id: 'cp-1',
+      receiptId: 'rec-1',
+      path: 'README.md',
+      existed: true,
+      previousContent: 'old',
+      sessionId: 'sess-1',
+      createdAt: new Date().toISOString(),
+    });
+    const list = await store.listCheckpointsBySession?.('sess-1');
+    assert.equal(list?.length, 1);
+    assert.equal(list?.[0]?.id, 'cp-1');
+  } finally {
+    store.close();
+  }
+});
