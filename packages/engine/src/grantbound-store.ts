@@ -62,15 +62,12 @@ create table if not exists harness_checkpoints (
   created_at text not null
 );
 create index if not exists harness_checkpoints_receipt on harness_checkpoints(receipt_id);
-create index if not exists harness_checkpoints_session on harness_checkpoints(session_id);
-create index if not exists harness_checkpoints_path on harness_checkpoints(path, created_at);
 create table if not exists harness_views (
   id text primary key,
   session_id text,
   payload text not null,
   created_at text not null
 );
-create index if not exists harness_views_session on harness_views(session_id, created_at);
 `;
 
 export interface SessionMeta {
@@ -191,12 +188,14 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
       'alter table harness_checkpoints add column session_id text',
       'alter table harness_checkpoints add column git_branch text',
       'alter table harness_checkpoints add column git_head text',
+      'alter table harness_views add column session_id text',
     ]) {
       try { handle.exec(ddl); } catch { /* column already exists */ }
     }
-    try { handle.exec('create index if not exists harness_checkpoints_session on harness_checkpoints(session_id);'); } catch { /* ignore */ }
-    try { handle.exec('create index if not exists harness_checkpoints_path on harness_checkpoints(path, created_at);'); } catch { /* ignore */ }
   }
+  try { handle.exec('create index if not exists harness_checkpoints_session on harness_checkpoints(session_id);'); } catch { /* ignore */ }
+  try { handle.exec('create index if not exists harness_checkpoints_path on harness_checkpoints(path, created_at);'); } catch { /* ignore */ }
+  try { handle.exec('create index if not exists harness_views_session on harness_views(session_id, created_at);'); } catch { /* ignore */ }
   const client = handle.client;
   const persistence = new SqliteGrantboundPersistence(client);
   const sink = new PersistentReceiptSink(persistence, { maxMirrorEntries: MAX_RECEIPT_MIRROR, hashChain: true });
