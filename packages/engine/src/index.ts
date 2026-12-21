@@ -169,6 +169,7 @@ export {
   loadUserConfigSync,
   saveUserConfig,
   addRecentWorkspace,
+  removeRecentWorkspace,
   redactUserConfig,
   runDoctor,
   generateDaemonSpec,

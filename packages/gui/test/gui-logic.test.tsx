@@ -326,3 +326,136 @@ test('MemoriesPage renders delete button only for .harness/skills workspace skil
   assert.match(swSource, /url\.searchParams\.has\('token'\)/);
   assert.match(swSource, /!res\.redirected/);
 });
+
+test('DeleteProjectModal and redesigned Settings tabs (General, Permissions, Policies) render clear guided controls', async () => {
+  const { DeleteProjectModal } = await import('../src/components/DeleteProjectModal');
+
+  const deleteHtml = renderToStaticMarkup(
+    React.createElement(DeleteProjectModal, {
+      projectPath: '/tmp/projects/my-demo',
+      isCurrentWorkspace: true,
+      fallbackWorkspace: '/tmp/projects/other-app',
+      onClose: () => {},
+      onRemoveProject: async () => {},
+      onOpenAnotherFolder: () => {},
+      onCreateAnotherProject: () => {},
+    }),
+  );
+  assert.match(deleteHtml, /Remove Project from Studio/);
+  assert.match(deleteHtml, /Your folder and files on disk will not be deleted/);
+  assert.doesNotMatch(deleteHtml, /Delete project folder from disk/);
+  assert.match(deleteHtml, /other-app/);
+
+  const onlyActiveHtml = renderToStaticMarkup(
+    React.createElement(DeleteProjectModal, {
+      projectPath: '/tmp/projects/only-app',
+      isCurrentWorkspace: true,
+      fallbackWorkspace: null,
+      onClose: () => {},
+      onRemoveProject: async () => {},
+      onOpenAnotherFolder: () => {},
+      onCreateAnotherProject: () => {},
+    }),
+  );
+  assert.match(onlyActiveHtml, /only open project/);
+
+  const settingsProps = {
+    onSelectTab: () => {},
+    theme: 'dark' as const,
+    onChangeTheme: () => {},
+    settings: {
+      config: { provider: 'anthropic' as const },
+      doctor: {
+        ok: true,
+        nodeVersion: '22.23.0',
+        nodeOk: true,
+        sqliteOk: true,
+        osSandbox: 'seatbelt',
+        configPath: '~/.config/grantbound/config.json',
+        configExists: true,
+        providerConfigured: true,
+        providerSource: 'vault' as const,
+        detectedClis: [
+          { id: 'claude-cli' as const, label: 'Claude Code CLI', binary: 'claude', available: true, version: '2.1.0' },
+        ],
+        secretsCount: 1,
+        varsCount: 0,
+        guiBundleFound: true,
+        warnings: [],
+      },
+      recentWorkspaces: ['/tmp/demo'],
+      activeModelConfigured: true,
+      workspace: '/tmp/demo',
+      workspaceName: 'demo',
+      defaultMode: 'ask' as const,
+      effectiveOsSandbox: 'auto' as const,
+    },
+    activeSessionId: 'sess-1',
+    coderView: null,
+    allowlistRules: [],
+    policies: [],
+    policyCatalog: [
+      {
+        id: 'agent:coder-cap-workspace.bash',
+        policy: {
+          id: 'agent:coder-cap-workspace.bash',
+          effect: 'allow',
+          principal: { id: 'agent:coder' },
+          operation: ['discover', 'inspect', 'execute'],
+          resource: { id: 'workspace.bash' },
+          priority: 10,
+        },
+        active: true,
+        builtIn: true,
+        protected: false,
+        category: 'capability' as const,
+        label: 'Tool Access: Run Shell Command',
+        description: 'Allows agent:coder to execute workspace.bash.',
+      },
+    ],
+    delegations: [],
+    resources: [
+      { id: 'artifact:file:.env', type: 'file', sensitivity: 'restricted' },
+      { id: 'artifact:file:src/index.ts', type: 'file', sensitivity: 'internal' },
+    ],
+    receipts: [],
+    secrets: [],
+    vars: [],
+    onUpdateSettings: async () => {},
+    onRefreshSettings: async () => {},
+    onCreateAllowlistRule: async () => {},
+    onUpdateAllowlistRule: async () => {},
+    onDeleteAllowlistRule: async () => {},
+    onSaveSecret: async () => {},
+    onDeleteSecret: async () => {},
+    onSaveVar: async () => {},
+    onDeleteVar: async () => {},
+    onReverseReceipt: async () => {},
+    onAddPolicy: async () => {},
+    onRemovePolicy: async () => {},
+    onRestorePolicy: async () => {},
+    onRestoreDefaultPolicies: async () => 0,
+    onRevokeDelegation: async () => {},
+  };
+
+  const generalHtml = renderToStaticMarkup(React.createElement(SettingsPage, { ...settingsProps, activeTab: 'general' }));
+  assert.match(generalHtml, /1\. AI Model &amp; Provider/);
+  assert.match(generalHtml, /2\. Workspace Defaults &amp; Safety/);
+  assert.match(generalHtml, /Claude Code CLI/);
+  assert.match(generalHtml, /Detected · 2\.1\.0/);
+
+  const permsHtml = renderToStaticMarkup(React.createElement(SettingsPage, { ...settingsProps, activeTab: 'permissions' }));
+  assert.match(permsHtml, /How Permissions Work/);
+  assert.match(permsHtml, /Step 1 — Default Approval Mode/);
+  assert.match(permsHtml, /Quick-Add Common Rules/);
+  assert.match(permsHtml, /Switch to Allowlist Mode/);
+  assert.match(permsHtml, /What the Agent Can Do Right Now/);
+
+  const advHtml = renderToStaticMarkup(React.createElement(SettingsPage, { ...settingsProps, activeTab: 'advanced' }));
+  assert.match(advHtml, /What are Policies &amp; Resources\?/);
+  assert.match(advHtml, /Quick Tool Controls/);
+  assert.match(advHtml, /Run Shell Commands/);
+  assert.match(advHtml, /Tracked Workspace Resources \(2\)/);
+  assert.match(advHtml, /Read-only/);
+});
+
