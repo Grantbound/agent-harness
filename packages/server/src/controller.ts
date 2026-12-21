@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { readdir, readFile, rm, stat } from 'node:fs/promises';
+import { readdir, readFile, realpath, rm, stat } from 'node:fs/promises';
 import { basename, join, relative } from 'node:path';
 import {
   conditions,
@@ -1040,6 +1040,15 @@ export class HarnessSessionController {
     return { name: cleanName, path: relPath, content };
   }
 
+  private async workspaceRelativePath(absPath: string): Promise<string> {
+    const rootReal = await realpath(this.workspace.root).catch(() => this.workspace.root);
+    const relFromReal = relative(rootReal, absPath).replace(/\\/g, '/');
+    if (relFromReal && !relFromReal.startsWith('..') && !relFromReal.startsWith('/')) {
+      return relFromReal;
+    }
+    return relative(this.workspace.root, absPath).replace(/\\/g, '/');
+  }
+
   async deleteSkill(name: string): Promise<boolean> {
     const cleanName = name.trim();
     if (!/^[a-zA-Z0-9._-]{1,80}$/.test(cleanName) || cleanName === '.' || cleanName === '..') {
@@ -1048,7 +1057,7 @@ export class HarnessSessionController {
     const state = await loadHarnessState(this.workspace);
     const existing = state.skills.find(s => s.name === cleanName);
     const relPath = existing
-      ? relative(this.workspace.root, existing.path).replace(/\\/g, '/')
+      ? await this.workspaceRelativePath(existing.path)
       : `.harness/skills/${cleanName}/SKILL.md`;
     if (!relPath.startsWith('.harness/skills/') || relPath.startsWith('..')) {
       throw new Error('SKILL_DELETE_FORBIDDEN: only workspace skills inside .harness/skills/ can be deleted');
@@ -1083,7 +1092,7 @@ export class HarnessSessionController {
       if (d.name === '.harness' || d.name === '.git' || d.name === 'node_modules') continue;
       if (d.isSymbolicLink()) continue;
       const abs = join(targetAbs, d.name);
-      const rel = relative(this.workspace.root, abs).replace(/\\/g, '/');
+      const rel = await this.workspaceRelativePath(abs);
       if (d.isDirectory()) {
         entries.push({ name: d.name, path: rel, kind: 'dir' });
       } else if (d.isFile()) {
@@ -1115,7 +1124,7 @@ export class HarnessSessionController {
       throw new Error('BINARY_FILE_NOT_SUPPORTED');
     }
     return {
-      path: relative(this.workspace.root, abs).replace(/\\/g, '/'),
+      path: await this.workspaceRelativePath(abs),
       content: slice.toString('utf8'),
       sizeBytes: st.size,
       truncated: raw.length > maxBytes,

@@ -184,6 +184,7 @@ test('undo hardening: Git branch mismatch blocked, worktree metadata accurate, H
     const wtDir = join(dir, 'wt-repo');
     await mkdir(mainDir, { recursive: true });
     git(mainDir, 'init', '-b', 'main');
+    git(mainDir, 'config', 'core.autocrlf', 'false');
     git(mainDir, 'config', 'user.email', 'test@example.com');
     git(mainDir, 'config', 'user.name', 'Test User');
     await writeFile(join(mainDir, 'branch.ts'), 'main-v0\n', 'utf8');

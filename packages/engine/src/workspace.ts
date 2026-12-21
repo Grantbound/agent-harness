@@ -90,11 +90,12 @@ export class Workspace {
   }
 
   assertInside(abs: string, baseRoot = this.root): void {
-    const rel = relative(baseRoot, abs);
-    if (rel === '') return;
-    if (isAbsolute(rel) || rel.split(sep)[0] === '..') {
-      throw new Error('PATH_OUTSIDE_WORKSPACE');
+    if (isInsideOrEqual(abs, baseRoot)) return;
+    if (baseRoot === this.root) {
+      const canonRoot = canonicalSync(this.root);
+      if (canonRoot !== this.root && isInsideOrEqual(abs, canonRoot)) return;
     }
+    throw new Error('PATH_OUTSIDE_WORKSPACE');
   }
 
   private async canonicalRoot(): Promise<string> {

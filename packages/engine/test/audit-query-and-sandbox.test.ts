@@ -39,8 +39,9 @@ test('sandbox blocks reads and writes to .harness/grantbound.db in bwrap, Seatbe
     try {
       // 1. Seatbelt denies BOTH file-read* and file-write* on .harness/
       const sbpl = buildSeatbeltProfile(ws.root, false);
-      assert.ok(sbpl.includes(`(deny file-read* (subpath "${join(ws.root, '.harness')}"))`), `expected file-read* deny in SBPL: ${sbpl}`);
-      assert.ok(sbpl.includes(`(deny file-write* (subpath "${join(ws.root, '.harness')}"))`), `expected file-write* deny in SBPL: ${sbpl}`);
+      const escapedHarness = join(ws.root, '.harness').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      assert.ok(sbpl.includes(`(deny file-read* (subpath "${escapedHarness}"))`), `expected file-read* deny in SBPL: ${sbpl}`);
+      assert.ok(sbpl.includes(`(deny file-write* (subpath "${escapedHarness}"))`), `expected file-write* deny in SBPL: ${sbpl}`);
 
       // 2. bwrap masks .harness/ with empty read-only tmpfs
       const bwrap = buildBwrapArgs(ws.root, 'bash', ['-c', 'true'], false);
