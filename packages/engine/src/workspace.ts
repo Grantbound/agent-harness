@@ -6,7 +6,7 @@ import { userConfigDir } from './user-config.js';
 
 function canonicalSync(p: string): string {
   try {
-    return realpathSync(p);
+    return typeof realpathSync.native === 'function' ? realpathSync.native(p) : realpathSync(p);
   } catch {
     return resolve(p);
   }
