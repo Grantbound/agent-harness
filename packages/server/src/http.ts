@@ -12,6 +12,7 @@ import { createMCPServer, type MCPRequest, type Policy } from '@grantbound/core'
 import {
   isSensitiveHostPath,
   loadUserConfig,
+  removeRecentWorkspace,
   type ApprovalMode,
   type McpServerConfig,
   type ProviderKind,
@@ -639,13 +640,15 @@ export async function startHarnessServer(
         const body = await readJsonBody(req);
         const initGit = body.initGit !== false;
         let target: string;
+        let cleanName: string;
+        let parentPath: string;
         if (typeof body.name === 'string' && body.name.trim()) {
-          const cleanName = validateProjectName(body.name);
+          cleanName = validateProjectName(body.name);
           const rawParent =
             typeof body.parentDir === 'string' && body.parentDir.trim()
               ? body.parentDir.trim()
               : dirname(controller.workspace.root);
-          const parentPath = resolve(expandHomePath(rawParent));
+          parentPath = resolve(expandHomePath(rawParent));
           if (isSensitiveHostPath(parentPath)) {
             sendJson(req, res, 403, { error: 'Refusing to create workspace inside sensitive host directory' }, allowedOrigins);
             return;
@@ -658,6 +661,8 @@ export async function startHarnessServer(
           target = join(parentPath, cleanName);
         } else if (typeof body.path === 'string' && body.path.trim()) {
           target = resolve(expandHomePath(body.path));
+          cleanName = validateProjectName(basename(target));
+          parentPath = dirname(target);
         } else {
           sendJson(req, res, 400, { error: 'Project name or path is required' }, allowedOrigins);
           return;
@@ -667,10 +672,45 @@ export async function startHarnessServer(
           return;
         }
 
-        if (existsSync(target)) {
-          sendJson(req, res, 409, { error: `Folder already exists: ${target}. Use Open Folder to open it.` }, allowedOrigins);
+        // Prevent duplicate folder name (case-insensitive) in the parent directory
+        const siblings = await readdir(parentPath).catch(() => [] as string[]);
+        const existingSibling = siblings.find(entry => entry.toLowerCase() === cleanName.toLowerCase());
+        if (existingSibling || existsSync(target)) {
+          sendJson(
+            req,
+            res,
+            409,
+            { error: `A project or folder named "${existingSibling ?? cleanName}" already exists in ${parentPath}. Choose a different name or use Open Folder.` },
+            allowedOrigins,
+          );
           return;
         }
+
+        // Prevent creating a new project with the same name as any existing Studio project (case-insensitive)
+        const userCfg = await loadUserConfig().catch(() => ({} as { recentWorkspaces?: string[] }));
+        const currentRoot = resolve(controller.workspace.root);
+        const knownPaths = [
+          currentRoot,
+          ...(Array.isArray(userCfg.recentWorkspaces) ? userCfg.recentWorkspaces.map(p => resolve(p)) : []),
+        ];
+        const seenKnown = new Set<string>();
+        for (const knownPath of knownPaths) {
+          if (seenKnown.has(knownPath)) continue;
+          seenKnown.add(knownPath);
+          if (knownPath !== currentRoot && !existsSync(knownPath)) continue;
+          const knownName = basename(knownPath);
+          if (knownName.toLowerCase() === cleanName.toLowerCase()) {
+            sendJson(
+              req,
+              res,
+              409,
+              { error: `A project named "${knownName}" already exists (${knownPath}). Choose a unique project name.` },
+              allowedOrigins,
+            );
+            return;
+          }
+        }
+
         await mkdir(target, { recursive: true });
         let gitInitialized = false;
         if (initGit) {
@@ -694,6 +734,77 @@ export async function startHarnessServer(
             mode: nextCtrl.getMode(),
             gitInitialized,
             recentWorkspaces: settings.recentWorkspaces,
+          },
+          allowedOrigins,
+        );
+        return;
+      }
+
+      if ((method === 'POST' && path === '/api/workspace/delete') || (method === 'DELETE' && path === '/api/workspace')) {
+        const body = await readJsonBody(req);
+        const rawPath =
+          typeof body.path === 'string' && body.path.trim()
+            ? body.path.trim()
+            : (urlObj.searchParams.get('path')?.trim() ?? '');
+        if (!rawPath) {
+          sendJson(req, res, 400, { error: 'Workspace path is required' }, allowedOrigins);
+          return;
+        }
+        const target = resolve(expandHomePath(rawPath));
+        if (isSensitiveHostPath(target)) {
+          sendJson(req, res, 403, { error: 'Refusing to modify a sensitive host directory' }, allowedOrigins);
+          return;
+        }
+
+        const userCfg = await loadUserConfig().catch(() => ({} as { recentWorkspaces?: string[] }));
+        const currentRoot = resolve(controller.workspace.root);
+        const recentList = Array.isArray(userCfg.recentWorkspaces) ? userCfg.recentWorkspaces.map(p => resolve(p)) : [];
+        const isActive = currentRoot === target;
+        const projectBaseName = basename(target) || target;
+
+        let switched = false;
+        if (isActive) {
+          // Find another valid recent workspace to switch to before removing the active project from Studio
+          let fallback: string | undefined;
+          for (const candidate of recentList) {
+            if (candidate === target || isSensitiveHostPath(candidate)) continue;
+            const st = await stat(candidate).catch(() => undefined);
+            if (st && st.isDirectory()) {
+              fallback = candidate;
+              break;
+            }
+          }
+          if (!fallback) {
+            sendJson(
+              req,
+              res,
+              400,
+              { error: 'Open or create another project first before removing the only active project from Studio.' },
+              allowedOrigins,
+            );
+            return;
+          }
+          await switchWorkspace(fallback, { create: false });
+          switched = true;
+        }
+
+        // Only remove from Grantbound Studio's project list — never delete project folders from disk
+        const recentWorkspaces = await removeRecentWorkspace(target);
+
+        sendJson(
+          req,
+          res,
+          200,
+          {
+            ok: true,
+            removedPath: target,
+            deletedPath: target,
+            deletedName: projectBaseName,
+            deletedFiles: false,
+            switched,
+            workspace: controller.workspace.root,
+            workspaceName: basename(controller.workspace.root) || controller.workspace.root,
+            recentWorkspaces,
           },
           allowedOrigins,
         );

@@ -1,6 +1,7 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { apiFetch, apiJson, basenamePath, eventsToFeed, extractThinkBlocks, summarizeToolAction } from './api';
 import { ChatView } from './components/ChatView';
+import { DeleteProjectModal } from './components/DeleteProjectModal';
 import { Sidebar } from './components/Sidebar';
 import { WorkspaceModal, type WorkspaceModalMode } from './components/WorkspaceModal';
 
@@ -53,6 +54,7 @@ export function App() {
   const [nav, setNav] = useState<NavSection>('chat');
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general');
   const [workspaceModal, setWorkspaceModal] = useState<WorkspaceModalMode | null>(null);
+  const [deleteProjectTarget, setDeleteProjectTarget] = useState<string | null>(null);
 
   // Auth, connection & global banners
   const [authNeeded, setAuthNeeded] = useState(false);
@@ -731,6 +733,30 @@ export function App() {
     );
   };
 
+  const handleRemoveProject = async (path: string) => {
+    setGlobalError(null);
+    const res = await apiJson<{
+      ok: boolean;
+      deletedName: string;
+      switched: boolean;
+      workspace: string;
+      workspaceName: string;
+    }>('/api/workspace/delete', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path }),
+    });
+    if (res.switched) {
+      await resetForWorkspaceSwitch(
+        `Removed "${res.deletedName}" from Studio project list and switched to ${res.workspaceName}.`,
+        res.workspace,
+      );
+    } else {
+      await refreshAll();
+      flashNotice(`Removed "${res.deletedName}" from Studio project list.`);
+    }
+  };
+
   const handleOpenFolder = () => {
     if (window.grantboundDesktop?.openWorkspace) {
       void window.grantboundDesktop.openWorkspace().then(
@@ -1354,6 +1380,7 @@ export function App() {
         onOpenFolder={handleOpenFolder}
         onNewProject={handleNewProject}
         onSwitchWorkspace={handleSwitchWorkspaceFromSidebar}
+        onRequestDeleteProject={path => setDeleteProjectTarget(path)}
       />
 
       <main className="studio-main">
@@ -1577,10 +1604,25 @@ export function App() {
         <WorkspaceModal
           mode={workspaceModal}
           currentWorkspace={workspacePath}
+          recentWorkspaces={settings?.recentWorkspaces ?? []}
           onChangeMode={setWorkspaceModal}
           onClose={() => setWorkspaceModal(null)}
           onSwitchWorkspace={handleSwitchWorkspace}
           onCreateProject={handleCreateProject}
+        />
+      )}
+
+      {deleteProjectTarget && (
+        <DeleteProjectModal
+          projectPath={deleteProjectTarget}
+          isCurrentWorkspace={deleteProjectTarget === workspacePath}
+          fallbackWorkspace={
+            (settings?.recentWorkspaces ?? []).find(p => p && p !== deleteProjectTarget) ?? null
+          }
+          onClose={() => setDeleteProjectTarget(null)}
+          onRemoveProject={handleRemoveProject}
+          onOpenAnotherFolder={handleOpenFolder}
+          onCreateAnotherProject={handleNewProject}
         />
       )}
     </div>

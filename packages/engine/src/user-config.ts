@@ -91,6 +91,15 @@ export async function addRecentWorkspace(workspaceDir: string, env: NodeJS.Proce
   return next;
 }
 
+export async function removeRecentWorkspace(workspaceDir: string, env: NodeJS.ProcessEnv = process.env): Promise<string[]> {
+  const normalized = resolve(workspaceDir);
+  const existing = await loadUserConfig(env);
+  const prev = Array.isArray(existing.recentWorkspaces) ? existing.recentWorkspaces : [];
+  const next = prev.filter(p => p && resolve(p) !== normalized);
+  await saveUserConfig({ recentWorkspaces: next }, env);
+  return next;
+}
+
 export function redactUserConfig(config: UserConfig): Record<string, unknown> {
   return {
     ...config,

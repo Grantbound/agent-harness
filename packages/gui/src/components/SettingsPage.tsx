@@ -27,9 +27,11 @@ import {
 import { AllowlistEditor } from './AllowlistEditor';
 import {
   ActivityIcon,
+  CheckIcon,
   ChevronDownIcon,
   ChevronRightIcon,
   EditIcon,
+  InfoIcon,
   KeyIcon,
   MicIcon,
   MoonIcon,
@@ -60,37 +62,114 @@ export interface SettingsUpdatePatch {
   voice?: VoiceConfigDto;
 }
 
-interface EndpointPreset {
-  id: string;
+type ProviderTileId = 'anthropic' | 'openai' | 'gemini' | 'openrouter' | 'ollama' | 'claude-cli' | 'codex-cli';
+
+interface ProviderTileDef {
+  id: ProviderTileId;
+  provider: ProviderKind;
+  group: 'api' | 'cli';
   label: string;
-  baseUrl: string;
-  model: string;
-  hint: string;
+  subtitle: string;
+  defaultBaseUrl: string;
+  defaultModel: string;
+  needsApiKey: boolean;
+  apiKeyPlaceholder?: string;
+  baseUrlPlaceholder?: string;
 }
 
-const ENDPOINT_PRESETS: EndpointPreset[] = [
+const PROVIDER_TILES: ProviderTileDef[] = [
+  {
+    id: 'anthropic',
+    provider: 'anthropic',
+    group: 'api',
+    label: 'Anthropic',
+    subtitle: 'Claude API key',
+    defaultBaseUrl: '',
+    defaultModel: 'claude-opus-5-5',
+    needsApiKey: true,
+    apiKeyPlaceholder: 'sk-ant-...',
+    baseUrlPlaceholder: 'https://api.anthropic.com (optional)',
+  },
+  {
+    id: 'openai',
+    provider: 'openai',
+    group: 'api',
+    label: 'OpenAI / Custom',
+    subtitle: 'OpenAI or compatible URL',
+    defaultBaseUrl: '',
+    defaultModel: 'gpt-6.2-sol',
+    needsApiKey: true,
+    apiKeyPlaceholder: 'sk-...',
+    baseUrlPlaceholder: 'https://api.openai.com/v1 (leave blank for OpenAI)',
+  },
   {
     id: 'gemini',
+    provider: 'openai',
+    group: 'api',
     label: 'Google Gemini',
-    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
-    model: 'gemini-3.1-pro-preview',
-    hint: 'Native Gemini OpenAI-compatible API with thought_signature support',
+    subtitle: 'Gemini OpenAI-compatible API',
+    defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    defaultModel: 'gemini-3.1-pro-preview',
+    needsApiKey: true,
+    apiKeyPlaceholder: 'AIza...',
+    baseUrlPlaceholder: 'https://generativelanguage.googleapis.com/v1beta/openai',
   },
   {
     id: 'openrouter',
+    provider: 'openai',
+    group: 'api',
     label: 'OpenRouter',
-    baseUrl: 'https://openrouter.ai/api/v1',
-    model: 'anthropic/claude-sonnet-4',
-    hint: 'Multi-provider gateway via OpenRouter',
+    subtitle: 'Multi-provider gateway',
+    defaultBaseUrl: 'https://openrouter.ai/api/v1',
+    defaultModel: 'anthropic/claude-sonnet-4',
+    needsApiKey: true,
+    apiKeyPlaceholder: 'sk-or-...',
+    baseUrlPlaceholder: 'https://openrouter.ai/api/v1',
   },
   {
     id: 'ollama',
+    provider: 'openai',
+    group: 'api',
     label: 'Local Ollama',
-    baseUrl: 'http://127.0.0.1:11434/v1',
-    model: 'qwen3-coder',
-    hint: 'Local loopback inference (no API key required)',
+    subtitle: 'On-device · no API key',
+    defaultBaseUrl: 'http://127.0.0.1:11434/v1',
+    defaultModel: 'qwen3-coder',
+    needsApiKey: false,
+    apiKeyPlaceholder: 'Optional for local servers',
+    baseUrlPlaceholder: 'http://127.0.0.1:11434/v1',
+  },
+  {
+    id: 'claude-cli',
+    provider: 'claude-cli',
+    group: 'cli',
+    label: 'Claude Code CLI',
+    subtitle: 'Local `claude` subscription',
+    defaultBaseUrl: '',
+    defaultModel: 'opus',
+    needsApiKey: false,
+  },
+  {
+    id: 'codex-cli',
+    provider: 'codex-cli',
+    group: 'cli',
+    label: 'Codex CLI',
+    subtitle: 'Local `codex` subscription',
+    defaultBaseUrl: '',
+    defaultModel: 'gpt-6.2-sol',
+    needsApiKey: false,
   },
 ];
+
+function inferProviderTile(provider: ProviderKind, baseUrl: string): ProviderTileId {
+  if (provider === 'anthropic') return 'anthropic';
+  if (provider === 'claude-cli') return 'claude-cli';
+  if (provider === 'codex-cli') return 'codex-cli';
+  const url = baseUrl.trim().toLowerCase();
+  if (url.includes('generativelanguage.googleapis.com')) return 'gemini';
+  if (url.includes('openrouter.ai')) return 'openrouter';
+  if (url.includes('11434') || /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])/.test(url)) return 'ollama';
+  return 'openai';
+}
 
 interface SettingsPageProps {
   activeTab: SettingsTab;
@@ -139,7 +218,7 @@ interface ModelPreset {
   hint: string;
 }
 
-const MODEL_PRESETS: Record<ProviderKind, ModelPreset[]> = {
+const MODEL_PRESETS_BY_TILE: Record<ProviderTileId, ModelPreset[]> = {
   anthropic: [
     { id: 'claude-opus-5-5', hint: 'Claude Opus 5.5 — Recommended for agentic coding & knowledge work (1M ctx)' },
     { id: 'claude-fable-5-2', hint: 'Claude Fable 5.2 — Flagship for demanding reasoning & long-horizon tasks (1M ctx)' },
@@ -151,6 +230,21 @@ const MODEL_PRESETS: Record<ProviderKind, ModelPreset[]> = {
     { id: 'gpt-6.2-sol', hint: 'GPT-6.2 Sol — Everyday coding & agents at scale (1.05M ctx)' },
     { id: 'gpt-6.1-terra', hint: 'GPT-6.1 Terra — Fast, efficient visual reasoning & writing (1.05M ctx)' },
     { id: 'gpt-6-luna', hint: 'GPT-6 Luna — Most efficient for focused, high-volume tasks (1.05M ctx)' },
+  ],
+  gemini: [
+    { id: 'gemini-3.1-pro-preview', hint: 'Gemini 3.1 Pro — Native thought_signature support for deep coding & reasoning' },
+    { id: 'gemini-2.5-pro', hint: 'Gemini 2.5 Pro — Strong all-around coding and long-context model' },
+    { id: 'gemini-2.5-flash', hint: 'Gemini 2.5 Flash — Fast, low-latency everyday coding' },
+  ],
+  openrouter: [
+    { id: 'anthropic/claude-sonnet-4', hint: 'Claude Sonnet 4 via OpenRouter — Balanced coding & tool calling' },
+    { id: 'openai/gpt-4.1', hint: 'OpenAI GPT-4.1 via OpenRouter — Reliable multi-file edits' },
+    { id: 'google/gemini-2.5-pro', hint: 'Gemini 2.5 Pro via OpenRouter — Large context window' },
+  ],
+  ollama: [
+    { id: 'qwen3-coder', hint: 'Qwen3 Coder — Local open-weights coding model via Ollama' },
+    { id: 'deepseek-r1', hint: 'DeepSeek R1 — Local reasoning model via Ollama' },
+    { id: 'llama3.3', hint: 'Llama 3.3 — General local coding & chat via Ollama' },
   ],
   'claude-cli': [
     { id: 'opus', hint: 'Recommended coding default (resolves to Claude Opus 5.5)' },
@@ -287,8 +381,10 @@ export function SettingsPage({
 }: SettingsPageProps) {
   // General & Models form state
   const [provider, setProvider] = useState<ProviderKind>('anthropic');
+  const [selectedTile, setSelectedTile] = useState<ProviderTileId>('anthropic');
   const [model, setModel] = useState('');
   const [baseUrl, setBaseUrl] = useState('');
+  const [showCustomBaseUrl, setShowCustomBaseUrl] = useState(false);
   const [cliPath, setCliPath] = useState('');
   const [apiKey, setApiKey] = useState('');
   const [defaultMode, setDefaultMode] = useState<ApprovalMode>('ask');
@@ -300,6 +396,10 @@ export function SettingsPage({
   const [postEditCommand, setPostEditCommand] = useState('');
   const [verifyOnStopCommand, setVerifyOnStopCommand] = useState('');
   const [showEngineTuning, setShowEngineTuning] = useState(false);
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
+  const [generalDirty, setGeneralDirty] = useState(false);
+  const [savingGeneral, setSavingGeneral] = useState(false);
+  const [savingDefaults, setSavingDefaults] = useState(false);
   const [savedToast, setSavedToast] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [modelTesting, setModelTesting] = useState(false);
@@ -333,6 +433,11 @@ export function SettingsPage({
   const voiceDirtyRef = useRef(false);
   const lastWorkspaceRef = useRef<string | undefined>(undefined);
 
+  const markGeneralDirty = () => {
+    generalDirtyRef.current = true;
+    setGeneralDirty(true);
+  };
+
   // 1-Click Local Voice Model catalog & download progress
   const [voiceModels, setVoiceModels] = useState<VoiceModelStatusDto[]>([]);
   const [voiceJob, setVoiceJob] = useState<VoiceInstallProgressDto | null>(null);
@@ -341,6 +446,7 @@ export function SettingsPage({
 
   // Collapsible AuthorizedView inside Permissions tab
   const [showCapabilities, setShowCapabilities] = useState(false);
+  const [switchingModeId, setSwitchingModeId] = useState<ApprovalMode | null>(null);
 
   // Secrets & Vars form state
   const [secName, setSecName] = useState('');
@@ -362,31 +468,39 @@ export function SettingsPage({
   const [loadingMoreReceipts, setLoadingMoreReceipts] = useState(false);
   const [undoingReceiptId, setUndoingReceiptId] = useState<string | null>(null);
 
-  // Policies catalog filter & custom policy form state
+  // Policies catalog filter, custom policy form & resources filter state
   const [policyQuery, setPolicyQuery] = useState('');
   const [policyStatusFilter, setPolicyStatusFilter] = useState<'all' | 'active' | 'removed'>('all');
   const [policyCategoryFilter, setPolicyCategoryFilter] = useState<'all' | PolicyCategory>('all');
   const [busyPolicyId, setBusyPolicyId] = useState<string | null>(null);
   const [showAddPolicyForm, setShowAddPolicyForm] = useState(false);
   const [newPolId, setNewPolId] = useState('');
-  const [newPolEffect, setNewPolEffect] = useState<'allow' | 'deny'>('allow');
+  const [newPolEffect, setNewPolEffect] = useState<'allow' | 'deny'>('deny');
   const [newPolPrincipal, setNewPolPrincipal] = useState('agent:coder');
-  const [newPolOperations, setNewPolOperations] = useState('discover, inspect, execute');
-  const [newPolResourceId, setNewPolResourceId] = useState('workspace.read');
-  const [newPolPriority, setNewPolPriority] = useState('15');
+  const [newPolOperations, setNewPolOperations] = useState('execute');
+  const [newPolResourceId, setNewPolResourceId] = useState('workspace.bash');
+  const [newPolPriority, setNewPolPriority] = useState('35');
   const [newPolPersist, setNewPolPersist] = useState(true);
+  const [resourceQuery, setResourceQuery] = useState('');
+  const [resourceSensitivityFilter, setResourceSensitivityFilter] = useState<string>('all');
+  const [showAllResources, setShowAllResources] = useState(false);
 
   useEffect(() => {
     if (!settings) return;
     if (lastWorkspaceRef.current !== settings.workspace) {
       lastWorkspaceRef.current = settings.workspace;
       generalDirtyRef.current = false;
+      setGeneralDirty(false);
       voiceDirtyRef.current = false;
     }
     if (!generalDirtyRef.current) {
-      setProvider(settings.config.provider ?? 'anthropic');
+      const nextProvider = settings.config.provider ?? 'anthropic';
+      const nextBaseUrl = settings.config.baseUrl ?? '';
+      setProvider(nextProvider);
+      setSelectedTile(inferProviderTile(nextProvider, nextBaseUrl));
       setModel(settings.config.model ?? '');
-      setBaseUrl(settings.config.baseUrl ?? '');
+      setBaseUrl(nextBaseUrl);
+      setShowCustomBaseUrl(Boolean(nextBaseUrl && nextProvider === 'anthropic'));
       setCliPath(settings.config.cliPath ?? '');
       setDefaultMode(settings.defaultMode ?? settings.config.approvalMode ?? 'ask');
       setOsSandbox(settings.effectiveOsSandbox ?? settings.config.osSandbox ?? 'auto');
@@ -525,37 +639,89 @@ export function SettingsPage({
   };
 
   const isCliProvider = provider === 'claude-cli' || provider === 'codex-cli';
+  const activeTileDef = PROVIDER_TILES.find(t => t.id === selectedTile) ?? PROVIDER_TILES[0]!;
+  const tileModelPresets = MODEL_PRESETS_BY_TILE[selectedTile] ?? MODEL_PRESETS_BY_TILE.anthropic;
+  const selectedPresetMeta = tileModelPresets.find(p => p.id === model.trim());
   const detectedClis = settings?.doctor.detectedClis ?? [];
   const selectedCliInfo = isCliProvider ? detectedClis.find(c => c.id === provider) : undefined;
   const detectedVoiceBins = settings?.doctor.detectedVoiceBinaries ?? [];
 
-  const handleSaveGeneral = async (e: React.FormEvent) => {
+  const handleSelectProviderTile = (tile: ProviderTileDef) => {
+    markGeneralDirty();
+    setSelectedTile(tile.id);
+    setProvider(tile.provider);
+    setBaseUrl(tile.defaultBaseUrl);
+    setShowCustomBaseUrl(false);
+    setModelTestResult(null);
+    // Replace model automatically if blank or if it belonged to another tile's preset list
+    const currentIsPreset = Object.values(MODEL_PRESETS_BY_TILE).some(list => list.some(p => p.id === model));
+    if (!model.trim() || (currentIsPreset && !MODEL_PRESETS_BY_TILE[tile.id].some(p => p.id === model))) {
+      setModel(tile.group === 'cli' ? '' : tile.defaultModel);
+    }
+  };
+
+  const handleSaveModel = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
+    setSavingGeneral(true);
+    try {
+      await onUpdateSettings({
+        provider,
+        model: model.trim(),
+        baseUrl: isCliProvider ? '' : baseUrl.trim(),
+        cliPath: isCliProvider ? cliPath.trim() : '',
+        ...(!isCliProvider && apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+      });
+      generalDirtyRef.current = false;
+      setGeneralDirty(false);
+      setApiKey('');
+      flash(`Saved ${activeTileDef.label} model settings.`);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Failed to save model settings');
+    } finally {
+      setSavingGeneral(false);
+    }
+  };
+
+  const handleSaveWorkspaceDefaults = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFormError(null);
+    setSavingDefaults(true);
     const parsedMaxOut = maxOutputTokens.trim() ? Number(maxOutputTokens.trim()) : null;
     const parsedCtx = contextWindow.trim() ? Number(contextWindow.trim()) : null;
     const parsedMaxTurns = maxTurns.trim() ? Number(maxTurns.trim()) : null;
     try {
       await onUpdateSettings({
-        provider,
-        model,
-        baseUrl: isCliProvider ? '' : baseUrl,
-        cliPath: isCliProvider ? cliPath : '',
-        ...(!isCliProvider && apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+        approvalMode: defaultMode,
+        osSandbox,
         reasoningEffort: reasoningEffort.trim() || 'default',
         maxOutputTokens: parsedMaxOut,
         contextWindow: parsedCtx,
         maxTurns: parsedMaxTurns,
         postEditCommand: postEditCommand.trim(),
         verifyOnStopCommand: verifyOnStopCommand.trim(),
-        approvalMode: defaultMode,
-        osSandbox,
       });
       generalDirtyRef.current = false;
-      setApiKey('');
-      flash('Model & general settings saved.');
+      setGeneralDirty(false);
+      flash('Workspace defaults & runtime settings saved.');
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : 'Failed to save settings');
+      setFormError(err instanceof Error ? err.message : 'Failed to save workspace defaults');
+    } finally {
+      setSavingDefaults(false);
+    }
+  };
+
+  const handleQuickSwitchDefaultMode = async (mode: ApprovalMode) => {
+    setFormError(null);
+    setSwitchingModeId(mode);
+    setDefaultMode(mode);
+    try {
+      await onUpdateSettings({ approvalMode: mode });
+      flash(`Default mode for new chats set to "${APPROVAL_MODES.find(m => m.id === mode)?.label ?? mode}".`);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Failed to change default approval mode');
+    } finally {
+      setSwitchingModeId(null);
     }
   };
 
@@ -910,299 +1076,248 @@ export function SettingsPage({
         <div className="settings-content">
           {formError && <div className="alert-error">{formError}</div>}
 
-          {/* GENERAL & MODELS (API + Local CLIs: Claude Code & Codex) */}
+          {/* GENERAL & MODELS (Unified Provider Cards + Separated Workspace Defaults & Appearance) */}
           {activeTab === 'general' && (
             <div className="stack-list">
-              <form className="panel-card form-stack" onSubmit={e => void handleSaveGeneral(e)}>
+              {/* Card 1: AI Model & Provider */}
+              <form className="panel-card form-stack" onSubmit={e => void handleSaveModel(e)}>
                 <div className="panel-card-header">
-                  <strong>Model Provider &amp; Local CLIs</strong>
-                  <span className={`badge ${settings?.activeModelConfigured ? 'allow' : 'warn'}`}>
-                    {settings?.activeModelConfigured
-                      ? `Connected (${settings.doctor.providerSource})`
-                      : 'Not configured'}
-                  </span>
+                  <div>
+                    <strong>1. AI Model &amp; Provider</strong>
+                    <div className="muted-tiny">
+                      Choose how Studio connects to your AI model — use an API key, local Ollama, or a local coding CLI.
+                    </div>
+                  </div>
+                  <div className="row-actions">
+                    {generalDirty && <span className="badge warn">Unsaved changes</span>}
+                    <span className={`badge ${settings?.activeModelConfigured ? 'allow' : 'warn'}`}>
+                      {settings?.activeModelConfigured
+                        ? `Connected (${settings.doctor.providerSource})`
+                        : 'Setup needed'}
+                    </span>
+                  </div>
                 </div>
 
-                <div className="form-row-2">
+                {/* Provider Tile Grid — Cloud APIs & Local Servers */}
+                <div className="settings-sub-section">
+                  <div className="settings-sub-label">Cloud APIs &amp; Local Servers</div>
+                  <div className="provider-tile-grid">
+                    {PROVIDER_TILES.filter(t => t.group === 'api').map(tile => {
+                      const isSelected = selectedTile === tile.id;
+                      return (
+                        <button
+                          key={tile.id}
+                          type="button"
+                          className={`provider-tile ${isSelected ? 'selected' : ''}`}
+                          onClick={() => handleSelectProviderTile(tile)}
+                          aria-pressed={isSelected}
+                        >
+                          <div className="provider-tile-head">
+                            <strong>{tile.label}</strong>
+                            {isSelected && <span className="provider-tile-check"><CheckIcon size={12} /></span>}
+                          </div>
+                          <span className="provider-tile-sub">{tile.subtitle}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Provider Tile Grid — Local Coding CLIs */}
+                <div className="settings-sub-section">
+                  <div className="settings-sub-label">Local Coding CLIs <span className="muted-tiny">(uses your existing subscription — no API key)</span></div>
+                  <div className="provider-tile-grid cli-grid">
+                    {PROVIDER_TILES.filter(t => t.group === 'cli').map(tile => {
+                      const isSelected = selectedTile === tile.id;
+                      const cliInfo = detectedClis.find(c => c.id === tile.provider);
+                      return (
+                        <button
+                          key={tile.id}
+                          type="button"
+                          className={`provider-tile ${isSelected ? 'selected' : ''}`}
+                          onClick={() => handleSelectProviderTile(tile)}
+                          aria-pressed={isSelected}
+                        >
+                          <div className="provider-tile-head">
+                            <span className="connector-title-wrap">
+                              <span className={`status-dot ${cliInfo?.available ? 'ok' : 'off'}`} />
+                              <strong>{tile.label}</strong>
+                            </span>
+                            {isSelected && <span className="provider-tile-check"><CheckIcon size={12} /></span>}
+                          </div>
+                          <span className="provider-tile-sub mono">
+                            {cliInfo?.available
+                              ? `Detected · ${cliInfo.version ?? cliInfo.binary}`
+                              : cliInfo
+                                ? `${cliInfo.binary} not found on PATH`
+                                : tile.subtitle}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="settings-divider" />
+
+                {/* Step 2: Model Selection */}
+                <div className="form-stack">
                   <label className="field">
-                    <span>Provider</span>
-                    <select
-                      value={provider}
-                      onChange={e => {
-                        generalDirtyRef.current = true;
-                        const next = e.target.value as ProviderKind;
-                        setProvider(next);
-                        if (model && MODEL_PRESETS[provider].some(p => p.id === model) && !MODEL_PRESETS[next].some(p => p.id === model)) {
-                          setModel('');
-                        }
-                      }}
-                    >
-                      <optgroup label="LLM APIs">
-                        <option value="anthropic">Anthropic API (Claude)</option>
-                        <option value="openai">OpenAI / Compatible API (OpenRouter, Ollama, vLLM)</option>
-                      </optgroup>
-                      <optgroup label="Local Coding CLIs (No API key needed)">
-                        <option value="claude-cli">Claude Code CLI (local `claude`)</option>
-                        <option value="codex-cli">Codex CLI (local `codex`)</option>
-                      </optgroup>
-                    </select>
-                  </label>
-                  <label className="field">
-                    <span>Model ID <em className="muted">{isCliProvider ? '(optional — blank uses CLI default)' : ''}</em></span>
+                    <span>
+                      Model ID{' '}
+                      <em className="muted">
+                        {isCliProvider ? '(optional — leave blank to use your CLI default)' : `(${activeTileDef.label})`}
+                      </em>
+                    </span>
                     <input
                       value={model}
                       onChange={e => {
-                        generalDirtyRef.current = true;
+                        markGeneralDirty();
                         setModel(e.target.value);
                       }}
                       placeholder={
-                        provider === 'anthropic'
-                          ? 'claude-opus-5-5'
-                          : provider === 'openai'
-                            ? 'gpt-6.2-sol'
-                            : provider === 'claude-cli'
-                              ? 'opus (or leave blank)'
-                              : 'gpt-6.2-sol (or leave blank)'
+                        isCliProvider
+                          ? `${activeTileDef.defaultModel} (or leave blank)`
+                          : activeTileDef.defaultModel
                       }
                     />
                   </label>
-                </div>
 
-                <div className="chip-row">
-                  <span className="muted-tiny">Presets:</span>
-                  {MODEL_PRESETS[provider].map(p => (
-                    <button
-                      key={p.id}
-                      type="button"
-                      title={p.hint}
-                      className={`chip-btn ${model === p.id ? 'active' : ''}`}
-                      onClick={() => {
-                        generalDirtyRef.current = true;
-                        setModel(p.id);
-                      }}
-                    >
-                      {p.id}
-                    </button>
-                  ))}
-                </div>
-
-                {!isCliProvider && (
                   <div className="chip-row">
-                    <span className="muted-tiny">Quick providers:</span>
-                    {ENDPOINT_PRESETS.map(ep => (
+                    <span className="muted-tiny">Recommended models:</span>
+                    {tileModelPresets.map(p => (
                       <button
-                        key={ep.id}
+                        key={p.id}
                         type="button"
-                        title={ep.hint}
-                        className={`chip-btn ${provider === 'openai' && baseUrl === ep.baseUrl ? 'active' : ''}`}
+                        title={p.hint}
+                        className={`chip-btn ${model === p.id ? 'active' : ''}`}
                         onClick={() => {
-                          generalDirtyRef.current = true;
-                          setProvider('openai');
-                          setBaseUrl(ep.baseUrl);
-                          setModel(ep.model);
+                          markGeneralDirty();
+                          setModel(p.id);
                         }}
                       >
-                        {ep.label}
+                        {p.id}
                       </button>
                     ))}
                   </div>
-                )}
+                  {selectedPresetMeta && (
+                    <div className="hint-text">{selectedPresetMeta.hint}</div>
+                  )}
+                </div>
 
+                {/* Step 3: Provider-Specific Credentials / Endpoint */}
                 {isCliProvider ? (
-                  <>
+                  <div className="form-stack">
                     <div className="callout-info">
                       <TerminalIcon size={16} />
                       <div>
                         <div className="connector-title-wrap">
-                          <strong>{provider === 'claude-cli' ? 'Claude Code CLI' : 'Codex CLI'}</strong>
+                          <strong>{activeTileDef.label}</strong>
                           <span className={`badge ${selectedCliInfo?.available ? 'allow' : 'warn'}`}>
                             {selectedCliInfo?.available
-                              ? `Detected (${selectedCliInfo.version ?? selectedCliInfo.binary})`
-                              : `Not found on PATH (${provider === 'claude-cli' ? 'claude' : 'codex'})`}
+                              ? `Ready (${selectedCliInfo.version ?? selectedCliInfo.binary})`
+                              : `Not found on PATH`}
                           </span>
                         </div>
                         <p>
-                          Uses your existing local CLI subscription/auth—no API key required. Native CLI tools are
-                          disabled/read-only so <strong>Grantbound still enforces</strong> your per-chat approval mode,
-                          Allowlist, undo checkpoints, and Priority-50 guardrails on every action.
+                          Runs through your local CLI subscription—no API key needed. Studio keeps Grantbound in full
+                          control of approval prompts, allowlist rules, undo checkpoints, and safety guardrails.
                         </p>
                       </div>
                     </div>
 
                     <label className="field">
-                      <span>Custom CLI Binary Path <em className="muted">(optional — defaults to `{provider === 'claude-cli' ? 'claude' : 'codex'}` on PATH)</em></span>
+                      <span>
+                        Custom CLI Binary Path{' '}
+                        <em className="muted">(optional — leave blank to auto-detect `{provider === 'claude-cli' ? 'claude' : 'codex'}`)</em>
+                      </span>
                       <input
                         value={cliPath}
                         onChange={e => {
-                          generalDirtyRef.current = true;
+                          markGeneralDirty();
                           setCliPath(e.target.value);
                         }}
                         placeholder={provider === 'claude-cli' ? '/usr/local/bin/claude' : '/usr/local/bin/codex'}
                       />
                     </label>
-                  </>
+                  </div>
                 ) : (
-                  <div className="form-row-2">
-                    <label className="field">
-                      <span>API Key <em className="muted">(stored encrypted in vault — write-only)</em></span>
-                      <input
-                        type="password"
-                        value={apiKey}
-                        onChange={e => {
-                          generalDirtyRef.current = true;
-                          setApiKey(e.target.value);
-                        }}
-                        placeholder={settings?.activeModelConfigured ? '•••••••• (already configured — enter to replace)' : 'sk-...'}
-                      />
-                    </label>
-                    <label className="field">
-                      <span>Custom Base URL <em className="muted">(optional, e.g. Gemini / OpenRouter / Ollama)</em></span>
-                      <input
-                        value={baseUrl}
-                        onChange={e => {
-                          generalDirtyRef.current = true;
-                          setBaseUrl(e.target.value);
-                        }}
-                        placeholder="https://api.openai.com/v1 or http://localhost:11434/v1"
-                      />
-                    </label>
+                  <div className="form-stack">
+                    <div className={selectedTile === 'anthropic' && !showCustomBaseUrl ? '' : 'form-row-2'}>
+                      {selectedTile !== 'ollama' && (
+                        <label className="field">
+                          <span>
+                            {activeTileDef.label} API Key{' '}
+                            <em className="muted">
+                              {settings?.activeModelConfigured && settings.config.provider === provider
+                                ? '(already saved — leave blank to keep)'
+                                : '(encrypted in local vault)'}
+                            </em>
+                          </span>
+                          <input
+                            type="password"
+                            value={apiKey}
+                            onChange={e => {
+                              markGeneralDirty();
+                              setApiKey(e.target.value);
+                            }}
+                            placeholder={
+                              settings?.activeModelConfigured && settings.config.provider === provider
+                                ? '•••••••• (saved — enter new key to replace)'
+                                : (activeTileDef.apiKeyPlaceholder ?? 'sk-...')
+                            }
+                          />
+                        </label>
+                      )}
+
+                      {(selectedTile !== 'anthropic' || showCustomBaseUrl) && (
+                        <label className="field">
+                          <span>
+                            {selectedTile === 'ollama' ? 'Local Server URL' : 'API Base URL'}{' '}
+                            <em className="muted">
+                              {selectedTile === 'openai' ? '(leave blank for official OpenAI)' : '(pre-filled)'}
+                            </em>
+                          </span>
+                          <input
+                            value={baseUrl}
+                            onChange={e => {
+                              markGeneralDirty();
+                              setBaseUrl(e.target.value);
+                            }}
+                            placeholder={activeTileDef.baseUrlPlaceholder ?? 'https://api.openai.com/v1'}
+                          />
+                        </label>
+                      )}
+
+                      {selectedTile === 'ollama' && (
+                        <label className="field">
+                          <span>API Key <em className="muted">(optional — not needed for local Ollama)</em></span>
+                          <input
+                            type="password"
+                            value={apiKey}
+                            onChange={e => {
+                              markGeneralDirty();
+                              setApiKey(e.target.value);
+                            }}
+                            placeholder="Optional"
+                          />
+                        </label>
+                      )}
+                    </div>
+
+                    {selectedTile === 'anthropic' && (
+                      <div>
+                        <button
+                          type="button"
+                          className="link-btn"
+                          onClick={() => setShowCustomBaseUrl(v => !v)}
+                        >
+                          {showCustomBaseUrl ? 'Hide custom Anthropic proxy URL' : '+ Use a custom Anthropic proxy / base URL'}
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
-
-                <div className="form-row-2">
-                  <label className="field">
-                    <span>Default approval mode for new chats</span>
-                    <select
-                      value={defaultMode}
-                      onChange={e => {
-                        generalDirtyRef.current = true;
-                        setDefaultMode(e.target.value as ApprovalMode);
-                      }}
-                    >
-                      {APPROVAL_MODES.map(m => (
-                        <option key={m.id} value={m.id}>{m.label} — {m.tagline}</option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className="field">
-                    <span>OS Process Sandbox</span>
-                    <select
-                      value={osSandbox}
-                      onChange={e => {
-                        generalDirtyRef.current = true;
-                        setOsSandbox(e.target.value as 'auto' | 'strict' | 'off');
-                      }}
-                    >
-                      <option value="auto">Auto ({settings?.doctor.osSandbox ?? 'detect'}) — Recommended</option>
-                      <option value="strict">Strict (fail closed if OS sandbox unavailable)</option>
-                      <option value="off">Off (env scrubbing &amp; workspace jail only)</option>
-                    </select>
-                  </label>
-                </div>
-
-                <div className="field">
-                  <button
-                    type="button"
-                    className="collapse-header"
-                    onClick={() => setShowEngineTuning(v => !v)}
-                  >
-                    <div className="connector-title-wrap">
-                      {showEngineTuning ? <ChevronDownIcon size={14} /> : <ChevronRightIcon size={14} />}
-                      <strong>Engine Runtime &amp; Lifecycle Hooks</strong>
-                    </div>
-                    <span className="muted-tiny">Reasoning effort, token limits, turns, post-edit &amp; verify hooks</span>
-                  </button>
-                  {showEngineTuning && (
-                    <div className="form-stack" style={{ marginTop: '10px' }}>
-                      <div className="form-row-2">
-                        <label className="field">
-                          <span>Reasoning Effort <em className="muted">(OpenAI / Gemini reasoning models)</em></span>
-                          <select
-                            value={reasoningEffort || 'default'}
-                            onChange={e => {
-                              generalDirtyRef.current = true;
-                              setReasoningEffort(e.target.value === 'default' ? '' : e.target.value);
-                            }}
-                          >
-                            <option value="default">Default (provider automatic)</option>
-                            <option value="low">Low</option>
-                            <option value="medium">Medium</option>
-                            <option value="high">High</option>
-                            <option value="none">None / Off</option>
-                          </select>
-                        </label>
-                        <label className="field">
-                          <span>Max Turns per Message <em className="muted">(default 40; 0 = unbounded)</em></span>
-                          <input
-                            type="number"
-                            min={0}
-                            max={500}
-                            value={maxTurns}
-                            onChange={e => {
-                              generalDirtyRef.current = true;
-                              setMaxTurns(e.target.value);
-                            }}
-                            placeholder="40"
-                          />
-                        </label>
-                      </div>
-                      <div className="form-row-2">
-                        <label className="field">
-                          <span>Max Output Tokens <em className="muted">(optional)</em></span>
-                          <input
-                            type="number"
-                            min={256}
-                            max={262144}
-                            value={maxOutputTokens}
-                            onChange={e => {
-                              generalDirtyRef.current = true;
-                              setMaxOutputTokens(e.target.value);
-                            }}
-                            placeholder="Provider default"
-                          />
-                        </label>
-                        <label className="field">
-                          <span>Context Window Tokens <em className="muted">(scales compaction ceiling)</em></span>
-                          <input
-                            type="number"
-                            min={4096}
-                            max={4000000}
-                            value={contextWindow}
-                            onChange={e => {
-                              generalDirtyRef.current = true;
-                              setContextWindow(e.target.value);
-                            }}
-                            placeholder="128000"
-                          />
-                        </label>
-                      </div>
-                      <div className="form-row-2">
-                        <label className="field">
-                          <span>Post-Edit Hook Command <em className="muted">(runs through Grantbound after file edits)</em></span>
-                          <input
-                            value={postEditCommand}
-                            onChange={e => {
-                              generalDirtyRef.current = true;
-                              setPostEditCommand(e.target.value);
-                            }}
-                            placeholder="e.g. npm run check"
-                          />
-                        </label>
-                        <label className="field">
-                          <span>Verify-on-Stop Hook Command <em className="muted">(runs before agent finishes)</em></span>
-                          <input
-                            value={verifyOnStopCommand}
-                            onChange={e => {
-                              generalDirtyRef.current = true;
-                              setVerifyOnStopCommand(e.target.value);
-                            }}
-                            placeholder="e.g. npm test"
-                          />
-                        </label>
-                      </div>
-                    </div>
-                  )}
-                </div>
 
                 {modelTestResult && (
                   modelTestResult.ok ? (
@@ -1227,75 +1342,198 @@ export function SettingsPage({
                 )}
 
                 <div className="form-footer">
-                  <span className="muted-tiny">Saved to <code>{settings?.doctor.configPath ?? '~/.config/grantbound/config.json'}</code></span>
+                  <span className="muted-tiny">
+                    Saved locally in <code>{settings?.doctor.configPath ?? '~/.config/grantbound/config.json'}</code>
+                  </span>
                   <div className="row-actions">
                     <button
                       type="button"
                       className="btn subtle"
-                      disabled={modelTesting}
+                      disabled={modelTesting || savingGeneral}
                       onClick={() => void handleTestModelConnection()}
                     >
                       {modelTesting ? 'Testing…' : 'Test Connection'}
                     </button>
-                    <button type="submit" className="btn primary" disabled={modelTesting}>
-                      Save Settings
+                    <button type="submit" className="btn primary" disabled={modelTesting || savingGeneral}>
+                      {savingGeneral ? 'Saving…' : 'Save Model Settings'}
                     </button>
                   </div>
                 </div>
               </form>
 
-              {/* Detected Local CLI Quick Switcher */}
-              {detectedClis.length > 0 && (
-                <div className="panel-card">
-                  <div className="panel-card-header">
-                    <strong>Local Coding CLIs on This Machine</strong>
-                    <span className="muted-tiny">Use your local CLI directly as a model provider</span>
-                  </div>
-                  <div className="card-grid">
-                    {detectedClis.map(cli => (
-                      <div key={cli.id} className="rule-card">
-                        <div className="rule-card-body">
-                          <div className="connector-title-wrap">
-                            <span className={`status-dot ${cli.available ? 'ok' : 'off'}`} />
-                            <strong>{cli.label}</strong>
-                          </div>
-                          <div className="muted-tiny mono">
-                            {cli.available ? (cli.version ?? cli.binary) : `${cli.binary} not found on PATH`}
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          className={`btn ${provider === cli.id ? 'primary' : 'subtle'}`}
-                          onClick={async () => {
-                            const nextModel =
-                              model && MODEL_PRESETS[provider].some(p => p.id === model) && !MODEL_PRESETS[cli.id].some(p => p.id === model)
-                                ? ''
-                                : model;
-                            setProvider(cli.id);
-                            setModel(nextModel);
-                            setFormError(null);
-                            try {
-                              await onUpdateSettings({ provider: cli.id, model: nextModel, baseUrl: '' });
-                              generalDirtyRef.current = false;
-                              flash(`Switched provider to ${cli.label}.`);
-                            } catch (err) {
-                              setFormError(err instanceof Error ? err.message : `Failed to switch to ${cli.label}`);
-                            }
-                          }}
-                        >
-                          {provider === cli.id ? 'Active' : 'Use CLI'}
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              <div className="panel-card">
+              {/* Card 2: Workspace Defaults & Safety */}
+              <form className="panel-card form-stack" onSubmit={e => void handleSaveWorkspaceDefaults(e)}>
                 <div className="panel-card-header">
                   <div>
-                    <strong>Appearance</strong>
-                    <div className="muted-tiny">Choose between Grantbound Warm Dark and Warm Parchment Light.</div>
+                    <strong>2. Workspace Defaults &amp; Safety</strong>
+                    <div className="muted-tiny">
+                      Controls how new chats ask for permission and how shell commands are isolated on your machine.
+                    </div>
+                  </div>
+                </div>
+
+                <div className="form-row-2">
+                  <label className="field">
+                    <span>Default approval mode for new chats</span>
+                    <select
+                      value={defaultMode}
+                      onChange={e => {
+                        markGeneralDirty();
+                        setDefaultMode(e.target.value as ApprovalMode);
+                      }}
+                    >
+                      {APPROVAL_MODES.map(m => (
+                        <option key={m.id} value={m.id}>{m.label}</option>
+                      ))}
+                    </select>
+                    <span className="hint-text">
+                      {APPROVAL_MODES.find(m => m.id === defaultMode)?.tagline}.{' '}
+                      <button
+                        type="button"
+                        className="inline-link-btn"
+                        onClick={() => onSelectTab('permissions')}
+                      >
+                        Manage permissions &amp; allowlist →
+                      </button>
+                    </span>
+                  </label>
+                  <label className="field">
+                    <span>OS Process Sandbox</span>
+                    <select
+                      value={osSandbox}
+                      onChange={e => {
+                        markGeneralDirty();
+                        setOsSandbox(e.target.value as 'auto' | 'strict' | 'off');
+                      }}
+                    >
+                      <option value="auto">Auto ({settings?.doctor.osSandbox ?? 'detect'}) — Recommended</option>
+                      <option value="strict">Strict (fail closed if OS sandbox unavailable)</option>
+                      <option value="off">Off (env scrubbing &amp; workspace jail only)</option>
+                    </select>
+                    <span className="hint-text">
+                      Isolates shell commands from sensitive host directories like <code>~/.ssh</code> and <code>~/.aws</code>.
+                    </span>
+                  </label>
+                </div>
+
+                <div className="collapsible-box">
+                  <button
+                    type="button"
+                    className="collapse-header"
+                    onClick={() => setShowEngineTuning(v => !v)}
+                  >
+                    <div className="connector-title-wrap">
+                      {showEngineTuning ? <ChevronDownIcon size={14} /> : <ChevronRightIcon size={14} />}
+                      <strong>Engine Runtime &amp; Lifecycle Hooks</strong>
+                    </div>
+                    <span className="muted-tiny">Optional: reasoning effort, turn/token limits, post-edit &amp; verify hooks</span>
+                  </button>
+                  {showEngineTuning && (
+                    <div className="form-stack" style={{ marginTop: '12px' }}>
+                      <div className="form-row-2">
+                        <label className="field">
+                          <span>Reasoning Effort <em className="muted">(OpenAI / Gemini reasoning models)</em></span>
+                          <select
+                            value={reasoningEffort || 'default'}
+                            onChange={e => {
+                              markGeneralDirty();
+                              setReasoningEffort(e.target.value === 'default' ? '' : e.target.value);
+                            }}
+                          >
+                            <option value="default">Default (provider automatic)</option>
+                            <option value="low">Low</option>
+                            <option value="medium">Medium</option>
+                            <option value="high">High</option>
+                            <option value="none">None / Off</option>
+                          </select>
+                        </label>
+                        <label className="field">
+                          <span>Max Turns per Message <em className="muted">(default 40; 0 = unbounded)</em></span>
+                          <input
+                            type="number"
+                            min={0}
+                            max={500}
+                            value={maxTurns}
+                            onChange={e => {
+                              markGeneralDirty();
+                              setMaxTurns(e.target.value);
+                            }}
+                            placeholder="40"
+                          />
+                        </label>
+                      </div>
+                      <div className="form-row-2">
+                        <label className="field">
+                          <span>Max Output Tokens <em className="muted">(optional)</em></span>
+                          <input
+                            type="number"
+                            min={256}
+                            max={262144}
+                            value={maxOutputTokens}
+                            onChange={e => {
+                              markGeneralDirty();
+                              setMaxOutputTokens(e.target.value);
+                            }}
+                            placeholder="Provider default"
+                          />
+                        </label>
+                        <label className="field">
+                          <span>Context Window Tokens <em className="muted">(scales compaction ceiling)</em></span>
+                          <input
+                            type="number"
+                            min={4096}
+                            max={4000000}
+                            value={contextWindow}
+                            onChange={e => {
+                              markGeneralDirty();
+                              setContextWindow(e.target.value);
+                            }}
+                            placeholder="128000"
+                          />
+                        </label>
+                      </div>
+                      <div className="form-row-2">
+                        <label className="field">
+                          <span>Post-Edit Hook Command <em className="muted">(runs after file edits)</em></span>
+                          <input
+                            value={postEditCommand}
+                            onChange={e => {
+                              markGeneralDirty();
+                              setPostEditCommand(e.target.value);
+                            }}
+                            placeholder="e.g. npm run check"
+                          />
+                        </label>
+                        <label className="field">
+                          <span>Verify-on-Stop Hook Command <em className="muted">(runs before agent finishes)</em></span>
+                          <input
+                            value={verifyOnStopCommand}
+                            onChange={e => {
+                              markGeneralDirty();
+                              setVerifyOnStopCommand(e.target.value);
+                            }}
+                            placeholder="e.g. npm test"
+                          />
+                        </label>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div className="form-footer">
+                  <span className="muted-tiny">You can still override the approval mode per chat in the chat composer.</span>
+                  <button type="submit" className="btn secondary" disabled={savingDefaults}>
+                    {savingDefaults ? 'Saving…' : 'Save Workspace Defaults'}
+                  </button>
+                </div>
+              </form>
+
+              {/* Card 3: Appearance & Environment */}
+              <div className="panel-card form-stack">
+                <div className="panel-card-header">
+                  <div>
+                    <strong>3. Appearance &amp; Environment</strong>
+                    <div className="muted-tiny">Theme applies immediately across all chats and projects.</div>
                   </div>
                   <div className="segmented-control">
                     <button
@@ -1328,29 +1566,47 @@ export function SettingsPage({
                     </button>
                   </div>
                 </div>
-              </div>
 
-              {settings?.doctor && (
-                <div className="panel-card">
-                  <div className="panel-card-header">
-                    <strong>Environment Diagnostics</strong>
-                    <span className={`badge ${settings.doctor.ok ? 'allow' : 'warn'}`}>
-                      {settings.doctor.ok ? 'Healthy' : 'Needs attention'}
-                    </span>
+                {settings?.doctor && (
+                  <div className="collapsible-box">
+                    <button
+                      type="button"
+                      className="collapse-header"
+                      onClick={() => setShowDiagnostics(v => !v)}
+                    >
+                      <div className="connector-title-wrap">
+                        {showDiagnostics || settings.doctor.warnings.length > 0
+                          ? <ChevronDownIcon size={14} />
+                          : <ChevronRightIcon size={14} />}
+                        <strong>System Diagnostics</strong>
+                        <span className={`badge ${settings.doctor.ok && settings.doctor.warnings.length === 0 ? 'allow' : 'warn'}`}>
+                          {settings.doctor.ok && settings.doctor.warnings.length === 0
+                            ? 'Healthy'
+                            : `${settings.doctor.warnings.length || 1} notice(s)`}
+                        </span>
+                      </div>
+                      <span className="muted-tiny mono">
+                        Node {settings.doctor.nodeVersion} · {settings.doctor.osSandbox}
+                      </span>
+                    </button>
+                    {(showDiagnostics || settings.doctor.warnings.length > 0) && (
+                      <div className="form-stack" style={{ marginTop: '10px' }}>
+                        <div className="diag-grid">
+                          <div><span className="muted-tiny">Node.js</span><div className="mono">{settings.doctor.nodeVersion}</div></div>
+                          <div><span className="muted-tiny">SQLite</span><div>{settings.doctor.sqliteOk ? 'Built-in node:sqlite' : 'Unavailable'}</div></div>
+                          <div><span className="muted-tiny">OS Sandbox</span><div>{settings.doctor.osSandbox}</div></div>
+                          <div><span className="muted-tiny">Secrets Vault</span><div>{settings.doctor.secretsCount} secret(s), {settings.doctor.varsCount} var(s)</div></div>
+                        </div>
+                        {settings.doctor.warnings.length > 0 && (
+                          <ul className="diag-warnings">
+                            {settings.doctor.warnings.map((w, i) => <li key={i}>{w}</li>)}
+                          </ul>
+                        )}
+                      </div>
+                    )}
                   </div>
-                  <div className="diag-grid">
-                    <div><span className="muted-tiny">Node.js</span><div className="mono">{settings.doctor.nodeVersion}</div></div>
-                    <div><span className="muted-tiny">SQLite</span><div>{settings.doctor.sqliteOk ? 'Built-in node:sqlite' : 'Unavailable'}</div></div>
-                    <div><span className="muted-tiny">OS Sandbox</span><div>{settings.doctor.osSandbox}</div></div>
-                    <div><span className="muted-tiny">Secrets Vault</span><div>{settings.doctor.secretsCount} secret(s), {settings.doctor.varsCount} var(s)</div></div>
-                  </div>
-                  {settings.doctor.warnings.length > 0 && (
-                    <ul className="diag-warnings">
-                      {settings.doctor.warnings.map((w, i) => <li key={i}>{w}</li>)}
-                    </ul>
-                  )}
-                </div>
-              )}
+                )}
+              </div>
             </div>
           )}
 
@@ -1727,35 +1983,94 @@ export function SettingsPage({
           {/* PERMISSIONS & ALLOWLIST */}
           {activeTab === 'permissions' && (
             <div className="stack-list">
+              {/* Plain-English 2-Step Guide */}
+              <div className="callout-info guide-callout">
+                <ShieldIcon size={16} />
+                <div>
+                  <strong>How Permissions Work</strong>
+                  <p>
+                    Control what the AI agent can run automatically vs. what requires your click to approve:
+                  </p>
+                  <ol className="guide-steps">
+                    <li>
+                      <strong>Pick an Approval Mode</strong> below for new chats (you can also switch modes per chat in the chat bar).
+                    </li>
+                    <li>
+                      <strong>Add Allowlist Rules</strong> if you want specific safe actions (like <code>npm test</code> or editing <code>src/</code>) to run automatically while everything else still asks first.
+                    </li>
+                  </ol>
+                  <p className="muted-tiny" style={{ marginTop: '6px' }}>
+                    Read-only tools (reading and searching files) always run freely. Untrusted external inputs always trigger a safety review.
+                  </p>
+                </div>
+              </div>
+
+              {/* Step 1: Interactive Default Approval Mode Picker */}
+              <div className="panel-card form-stack">
+                <div className="panel-card-header">
+                  <div>
+                    <strong>Step 1 — Default Approval Mode for New Chats</strong>
+                    <div className="muted-tiny">Click a mode to make it your workspace default. Individual chats can still switch modes in the chat bar.</div>
+                  </div>
+                </div>
+                <div className="card-grid">
+                  {APPROVAL_MODES.map(m => {
+                    const isActive = defaultMode === m.id;
+                    const roleTag =
+                      m.id === 'ask'
+                        ? 'Safest'
+                        : m.id === 'allowlist'
+                          ? 'Recommended'
+                          : m.id === 'turbo'
+                            ? 'Fast'
+                            : 'Full auto';
+                    const isBusy = switchingModeId === m.id;
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        className={`mode-select-card ${isActive ? 'selected' : ''}`}
+                        disabled={switchingModeId !== null}
+                        aria-pressed={isActive}
+                        onClick={() => void handleQuickSwitchDefaultMode(m.id)}
+                      >
+                        <div className="panel-card-header">
+                          <div className="connector-title-wrap">
+                            <span className={`mode-dot tone-${m.tone}`} />
+                            <strong>{m.label}</strong>
+                          </div>
+                          <div className="row-actions">
+                            <span className={`badge ${isActive ? 'allow' : ''}`}>
+                              {isBusy ? 'Saving…' : isActive ? 'Active default' : roleTag}
+                            </span>
+                          </div>
+                        </div>
+                        <p className="card-desc">{m.description}</p>
+                        <div className="muted-tiny">{m.guardrailNote}</div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Step 2: Allowlist Rules */}
+              <div className="section-subhead">
+                <span>Step 2 — Allowlist Rules (Auto-Approved Actions)</span>
+                <span className="muted-tiny">Used whenever a chat is in Allowlist mode</span>
+              </div>
+
               <AllowlistEditor
                 rules={allowlistRules}
                 capabilities={coderView?.capabilities ?? []}
                 activeSessionId={activeSessionId}
+                currentDefaultMode={defaultMode}
+                onSwitchToAllowlistMode={() => handleQuickSwitchDefaultMode('allowlist')}
                 onCreateRule={onCreateAllowlistRule}
                 onUpdateRule={onUpdateAllowlistRule}
                 onDeleteRule={onDeleteAllowlistRule}
               />
 
-              <div className="section-subhead">
-                <span>Approval Mode Reference</span>
-                <span className="muted-tiny">Modes are set per chat inside the chat composer</span>
-              </div>
-              <div className="card-grid">
-                {APPROVAL_MODES.map(m => (
-                  <div key={m.id} className="panel-card">
-                    <div className="panel-card-header">
-                      <div className="connector-title-wrap">
-                        <span className={`mode-dot tone-${m.tone}`} />
-                        <strong>{m.label}</strong>
-                      </div>
-                      <span className="badge mono">{m.id}</span>
-                    </div>
-                    <p className="card-desc">{m.description}</p>
-                    <div className="muted-tiny">{m.guardrailNote}</div>
-                  </div>
-                ))}
-              </div>
-
+              {/* Step 3: Plain-English Effective Capabilities Summary */}
               <div className="panel-card">
                 <button
                   type="button"
@@ -1764,12 +2079,18 @@ export function SettingsPage({
                 >
                   <div className="connector-title-wrap">
                     {showCapabilities ? <ChevronDownIcon size={15} /> : <ChevronRightIcon size={15} />}
-                    <strong>Effective Capabilities for Current Chat ({coderView?.capabilities.length ?? 0})</strong>
+                    <strong>What the Agent Can Do Right Now ({coderView?.capabilities.length ?? 0} tools)</strong>
                   </div>
-                  <span className="badge mono">{coderView?.policyVersion ?? ''}</span>
+                  <span className="muted-tiny">
+                    {(coderView?.capabilities ?? []).filter(c => c.obligations.length === 0).length} auto-run ·{' '}
+                    {(coderView?.capabilities ?? []).filter(c => c.obligations.length > 0).length} ask first
+                  </span>
                 </button>
                 {showCapabilities && (
                   <div className="cap-list">
+                    <div className="muted-tiny">
+                      Live summary of every tool available in the current chat and whether it runs automatically or pauses for your approval.
+                    </div>
                     {(coderView?.capabilities ?? []).map(cap => (
                       <div key={cap.id} className="cap-row">
                         <div>
@@ -1780,13 +2101,11 @@ export function SettingsPage({
                           <div className="muted-tiny">{cap.description}</div>
                         </div>
                         <div className="cap-row-badges">
-                          <span className={`risk-pill risk-${cap.risk}`}>{cap.risk}</span>
+                          <span className={`risk-pill risk-${cap.risk}`}>{cap.risk} risk</span>
                           {cap.obligations.length === 0 ? (
-                            <span className="badge allow">auto</span>
+                            <span className="badge allow">Runs automatically</span>
                           ) : (
-                            cap.obligations.map((o, i) => (
-                              <span key={i} className="badge warn">{o.type.replace(/_/g, ' ')}</span>
-                            ))
+                            <span className="badge warn">Asks before running</span>
                           )}
                         </div>
                       </div>
@@ -2170,311 +2489,603 @@ export function SettingsPage({
           )}
 
           {/* ADVANCED: POLICIES CATALOG, DELEGATIONS, RESOURCES */}
-          {activeTab === 'advanced' && (
-            <div className="stack-list">
-              {delegations.length > 0 && (
-                <div className="panel-card form-stack">
-                  <strong>Active Delegations ({delegations.length})</strong>
-                  {delegations.map(g => (
-                    <div key={g.id} className="rule-card">
-                      <div className="rule-card-body">
-                        <div className="rule-card-title mono">{g.from.id} → {g.to.id}</div>
-                        <div className="muted-tiny">{g.capability} · ops: {g.operations.join(', ')}</div>
-                      </div>
-                      <button
-                        type="button"
-                        className="btn danger-outline"
-                        onClick={async () => {
-                          setFormError(null);
-                          try {
-                            await onRevokeDelegation(g.id);
-                            flash(`Revoked delegation ${g.id}.`);
-                          } catch (err) {
-                            setFormError(err instanceof Error ? err.message : 'Failed to revoke delegation');
-                          }
-                        }}
-                      >
-                        Revoke
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
+          {activeTab === 'advanced' && (() => {
+            const QUICK_TOOL_SWITCHES: Array<{ resourceId: string; title: string; subtitle: string }> = [
+              { resourceId: 'workspace.bash', title: 'Run Shell Commands', subtitle: 'Terminal commands (npm, git, tests, etc.)' },
+              { resourceId: 'workspace.exec', title: 'Execute Scripts', subtitle: 'Run workspace scripts directly' },
+              { resourceId: 'workspace.write', title: 'Write & Create Files', subtitle: 'Create new files or overwrite existing ones' },
+              { resourceId: 'workspace.edit', title: 'Edit Existing Files', subtitle: 'Apply targeted edits to project files' },
+              { resourceId: 'harness.subagent.create', title: 'Create Subagents', subtitle: 'Define new specialized helper agents' },
+              { resourceId: 'harness.subagent.run', title: 'Run Subagents', subtitle: 'Delegate tasks to helper subagents' },
+            ];
+            const quickSwitchRows = QUICK_TOOL_SWITCHES
+              .map(sw => ({
+                ...sw,
+                entry: effectiveCatalog.find(
+                  e => e.category === 'capability' && e.policy.resource.id === sw.resourceId && !e.protected,
+                ),
+              }))
+              .filter((r): r is typeof r & { entry: PolicyCatalogEntryDto } => Boolean(r.entry));
 
-              <div className="panel-card form-stack">
-                <div className="panel-card-header">
+            const CATEGORY_LABELS: Record<'all' | PolicyCategory, string> = {
+              all: 'All types',
+              capability: 'Tools',
+              guardrail: 'Safety Guardrails',
+              resource: 'Workspace Files',
+              mode: 'Chat Mode',
+              allowlist: 'Allowlist',
+              custom: 'Custom',
+            };
+
+            const filteredResources = resources.filter(res => {
+              if (resourceSensitivityFilter !== 'all' && res.sensitivity !== resourceSensitivityFilter) return false;
+              const q = resourceQuery.trim().toLowerCase();
+              if (!q) return true;
+              return (
+                res.id.toLowerCase().includes(q)
+                || res.type.toLowerCase().includes(q)
+                || res.sensitivity.toLowerCase().includes(q)
+              );
+            });
+            const visibleResources = showAllResources ? filteredResources : filteredResources.slice(0, 12);
+
+            const currentOpsSet = new Set(
+              newPolOperations.split(',').map(s => s.trim()).filter(Boolean),
+            );
+            const toggleCustomOp = (op: string) => {
+              const next = new Set(currentOpsSet);
+              if (next.has(op)) next.delete(op);
+              else next.add(op);
+              setNewPolOperations([...next].join(', '));
+            };
+
+            return (
+              <div className="stack-list">
+                {/* Plain-English Guide: What is this page & do I need it? */}
+                <div className="callout-info guide-callout">
+                  <InfoIcon size={16} />
                   <div>
-                    <strong>Grantbound Policies ({activePolicyCount} active{removedPolicyCount > 0 ? ` · ${removedPolicyCount} removed` : ''})</strong>
-                    <div className="muted-tiny">
-                      All built-in and custom policies are listed below so you can remove or add any policy back in one click.
-                    </div>
-                  </div>
-                  <div className="row-actions">
-                    {missingBuiltInCount > 0 && (
+                    <strong>What are Policies &amp; Resources? (Advanced Controls)</strong>
+                    <p>
+                      For everyday work, <strong>you don&apos;t need to change anything here</strong> — use{' '}
                       <button
                         type="button"
-                        className="btn subtle"
-                        disabled={busyPolicyId !== null}
-                        onClick={() => void handleRestoreDefaults()}
+                        className="inline-link-btn"
+                        onClick={() => onSelectTab('permissions')}
                       >
-                        <UndoIcon size={13} /> Restore Defaults ({missingBuiltInCount})
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className={`btn ${showAddPolicyForm ? 'subtle' : 'primary'}`}
-                      onClick={() => setShowAddPolicyForm(v => !v)}
-                    >
-                      <PlusIcon size={13} /> {showAddPolicyForm ? 'Cancel' : 'Add Custom Policy'}
-                    </button>
+                        Permissions &amp; Allowlist
+                      </button>{' '}
+                      to control when the agent asks before running tools.
+                    </p>
+                    <ul className="guide-bullets">
+                      <li>
+                        <strong>Policies</strong> are the underlying Grantbound firewall rules checked on every tool call. Use them to <strong>turn off a tool completely</strong> (like blocking shell commands) or write custom allow/deny rules.
+                      </li>
+                      <li>
+                        <strong>Resources</strong> are the files, memories, and chats in this project that Grantbound automatically indexes and tags by sensitivity. They are <strong>read-only inventory</strong> — no setup needed.
+                      </li>
+                    </ul>
                   </div>
                 </div>
 
-                {showAddPolicyForm && (
-                  <form className="policy-create-form form-stack" onSubmit={e => void handleCreateCustomPolicy(e)}>
-                    <div className="form-row-2">
-                      <label className="field">
-                        <span>Effect</span>
-                        <select
-                          value={newPolEffect}
-                          onChange={e => setNewPolEffect(e.target.value as 'allow' | 'deny')}
-                        >
-                          <option value="allow">allow</option>
-                          <option value="deny">deny</option>
-                        </select>
-                      </label>
-                      <label className="field">
-                        <span>Principal <em className="muted">(subject ID or <code>type:agent</code>)</em></span>
-                        <input
-                          value={newPolPrincipal}
-                          onChange={e => setNewPolPrincipal(e.target.value)}
-                          placeholder="agent:coder"
-                          required
-                        />
-                      </label>
-                    </div>
-                    <div className="form-row-2">
-                      <label className="field">
-                        <span>Resource / Capability ID</span>
-                        <input
-                          list="policy-resource-suggestions"
-                          value={newPolResourceId}
-                          onChange={e => setNewPolResourceId(e.target.value)}
-                          placeholder="workspace.bash, workspace.write, artifact:file:**"
-                          required
-                        />
-                        <datalist id="policy-resource-suggestions">
-                          {knownResourceSuggestions.map(id => (
-                            <option key={id} value={id} />
-                          ))}
-                        </datalist>
-                      </label>
-                      <label className="field">
-                        <span>Operations <em className="muted">(comma-separated)</em></span>
-                        <input
-                          value={newPolOperations}
-                          onChange={e => setNewPolOperations(e.target.value)}
-                          placeholder="discover, inspect, execute"
-                          required
-                        />
-                      </label>
-                    </div>
-                    <div className="form-row-2">
-                      <label className="field">
-                        <span>Policy ID <em className="muted">(optional — auto-generated if blank)</em></span>
-                        <input
-                          value={newPolId}
-                          onChange={e => setNewPolId(e.target.value)}
-                          placeholder="custom-deny-workspace.bash"
-                        />
-                      </label>
-                      <label className="field">
-                        <span>Priority <em className="muted">(max 40; Priority-50 guardrails are locked)</em></span>
-                        <input
-                          type="number"
-                          max={40}
-                          value={newPolPriority}
-                          onChange={e => setNewPolPriority(e.target.value)}
-                          required
-                        />
-                      </label>
-                    </div>
-                    <div className="form-footer">
-                      <label className="checkbox-row">
-                        <input
-                          type="checkbox"
-                          checked={newPolPersist}
-                          onChange={e => setNewPolPersist(e.target.checked)}
-                        />
-                        <span>Persist in workspace database (survives restarts)</span>
-                      </label>
-                      <button type="submit" className="btn primary">Save Policy</button>
-                    </div>
-                  </form>
-                )}
-
-                <div className="filter-row">
-                  <input
-                    value={policyQuery}
-                    onChange={e => setPolicyQuery(e.target.value)}
-                    placeholder="Filter policies by name, ID, resource, or principal…"
-                  />
-                  <span className="muted-tiny">{filteredCatalog.length} / {effectiveCatalog.length}</span>
-                </div>
-
-                <div className="policy-filter-bar">
-                  <div className="chip-row">
-                    <button
-                      type="button"
-                      className={`chip-btn ${policyStatusFilter === 'all' ? 'active' : ''}`}
-                      onClick={() => setPolicyStatusFilter('all')}
-                    >
-                      All ({effectiveCatalog.length})
-                    </button>
-                    <button
-                      type="button"
-                      className={`chip-btn ${policyStatusFilter === 'active' ? 'active' : ''}`}
-                      onClick={() => setPolicyStatusFilter('active')}
-                    >
-                      Active ({activePolicyCount})
-                    </button>
-                    <button
-                      type="button"
-                      className={`chip-btn ${policyStatusFilter === 'removed' ? 'active' : ''}`}
-                      onClick={() => setPolicyStatusFilter('removed')}
-                    >
-                      Removed ({removedPolicyCount})
-                    </button>
-                  </div>
-                  <div className="chip-row">
-                    {(
-                      [
-                        ['all', 'All types'],
-                        ['capability', 'Tools'],
-                        ['guardrail', 'Guardrails'],
-                        ['resource', 'Resources'],
-                        ['mode', 'Mode'],
-                        ['allowlist', 'Allowlist'],
-                        ['custom', 'Custom'],
-                      ] as Array<['all' | PolicyCategory, string]>
-                    ).map(([cat, label]) => {
-                      const count = cat === 'all'
-                        ? effectiveCatalog.length
-                        : effectiveCatalog.filter(e => e.category === cat).length;
-                      if (cat !== 'all' && count === 0) return null;
-                      return (
-                        <button
-                          key={cat}
-                          type="button"
-                          className={`chip-btn ${policyCategoryFilter === cat ? 'active' : ''}`}
-                          onClick={() => setPolicyCategoryFilter(cat)}
-                        >
-                          {label} ({count})
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              </div>
-
-              {filteredCatalog.length === 0 ? (
-                <div className="empty-card">No policies match the current filter.</div>
-              ) : (
-                filteredCatalog.map(entry => {
-                  const p = entry.policy;
-                  const ops = Array.isArray(p.operation) ? p.operation.join(', ') : p.operation;
-                  const principalText =
-                    typeof p.principal?.id === 'string'
-                      ? p.principal.id
-                      : typeof p.principal?.type === 'string'
-                        ? `type:${p.principal.type}`
-                        : 'any';
-                  const isBusy = busyPolicyId === entry.id || busyPolicyId === '__restore_defaults__';
-                  const isProtected = Boolean(
-                    entry.protected
-                    || entry.id.startsWith('external-input-guard-')
-                    || entry.id.endsWith('-owner-all'),
-                  );
-                  return (
-                    <div
-                      key={entry.id}
-                      className={`rule-card ${entry.active ? '' : 'inactive'}`}
-                    >
-                      <div className="rule-card-body">
-                        <div className="connector-title-wrap">
-                          <span className={`status-dot ${entry.active ? 'ok' : 'off'}`} />
-                          <span className="rule-card-title">{entry.label}</span>
-                          <span className={`badge ${entry.active ? 'allow' : ''}`}>
-                            {entry.active ? 'Active' : 'Removed'}
-                          </span>
-                          <span className="badge">{entry.category}</span>
-                          <span className={`badge mono ${p.effect === 'deny' ? 'danger' : ''}`}>
-                            {p.effect} · P{p.priority}
-                          </span>
-                          {isProtected && <span className="badge warn">System locked</span>}
-                        </div>
-                        <div className="muted-tiny">{entry.description}</div>
-                        <div className="rule-card-meta">
-                          <code className="policy-id-chip">{p.id}</code>
-                          <span className="muted-tiny mono">
-                            {principalText} · {ops} → {p.resource.id}
-                          </span>
-                          {(p.obligations?.length ?? 0) > 0 && (
-                            <span className="badge warn">
-                              {p.obligations!.map(o => o.type.replace(/_/g, ' ')).join(', ')}
-                            </span>
-                          )}
+                {/* Quick Tool Kill-Switches */}
+                {quickSwitchRows.length > 0 && (
+                  <div className="panel-card form-stack">
+                    <div className="panel-card-header">
+                      <div>
+                        <strong>Quick Tool Controls</strong>
+                        <div className="muted-tiny">
+                          Turn major agent capabilities completely on or off for this project. Disabling a tool blocks the agent from using it in any mode.
                         </div>
                       </div>
-                      {isProtected ? (
+                      {missingBuiltInCount > 0 && (
                         <button
                           type="button"
                           className="btn subtle"
-                          disabled
-                          title="System guardrails and owner policies are immutable and cannot be removed"
+                          disabled={busyPolicyId !== null}
+                          onClick={() => void handleRestoreDefaults()}
                         >
-                          <ShieldIcon size={13} /> Protected
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          className={`btn ${entry.active ? 'subtle' : 'primary'}`}
-                          disabled={isBusy}
-                          onClick={() => void handleTogglePolicy(entry)}
-                        >
-                          {entry.active ? (
-                            'Remove'
-                          ) : (
-                            <>
-                              <PlusIcon size={13} /> Add
-                            </>
-                          )}
+                          <UndoIcon size={13} /> Restore Defaults ({missingBuiltInCount})
                         </button>
                       )}
                     </div>
-                  );
-                })
-              )}
+                    <div className="card-grid">
+                      {quickSwitchRows.map(({ resourceId, title, subtitle, entry }) => {
+                        const isBusy = busyPolicyId === entry.id || busyPolicyId === '__restore_defaults__';
+                        return (
+                          <div key={resourceId} className={`tool-switch-card ${entry.active ? '' : 'disabled'}`}>
+                            <div className="tool-switch-info">
+                              <div className="connector-title-wrap">
+                                <span className={`status-dot ${entry.active ? 'ok' : 'err'}`} />
+                                <strong>{title}</strong>
+                              </div>
+                              <div className="muted-tiny">{subtitle}</div>
+                            </div>
+                            <button
+                              type="button"
+                              className={`btn tiny ${entry.active ? 'subtle' : 'primary'}`}
+                              disabled={isBusy}
+                              onClick={() => void handleTogglePolicy(entry)}
+                            >
+                              {isBusy ? '…' : entry.active ? 'Disable' : 'Re-enable'}
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
 
-              <div className="section-subhead">
-                <span>Registered Workspace Resources ({resources.length})</span>
-              </div>
-              {resources.map(res => (
-                <div key={res.id} className="rule-card">
-                  <div className="rule-card-body">
-                    <div className="rule-card-title mono">{res.id}</div>
-                    <div className="rule-card-meta">
-                      <span className="badge">{res.type}</span>
-                      <span className={`badge ${res.sensitivity === 'restricted' ? 'danger' : ''}`}>
-                        {res.sensitivity}
-                      </span>
-                      {res.owner && <span className="muted-tiny">owner: {res.owner}</span>}
+                {delegations.length > 0 && (
+                  <div className="panel-card form-stack">
+                    <div>
+                      <strong>Active Subagent Delegations ({delegations.length})</strong>
+                      <div className="muted-tiny">Temporary permissions handed from one agent to a helper subagent.</div>
+                    </div>
+                    {delegations.map(g => (
+                      <div key={g.id} className="rule-card">
+                        <div className="rule-card-body">
+                          <div className="rule-card-title mono">{g.from.id} → {g.to.id}</div>
+                          <div className="muted-tiny">{formatCapabilityLabel(g.capability)} ({g.capability}) · ops: {g.operations.join(', ')}</div>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn danger-outline"
+                          onClick={async () => {
+                            setFormError(null);
+                            try {
+                              await onRevokeDelegation(g.id);
+                              flash(`Revoked delegation ${g.id}.`);
+                            } catch (err) {
+                              setFormError(err instanceof Error ? err.message : 'Failed to revoke delegation');
+                            }
+                          }}
+                        >
+                          Revoke
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Policy Rule Table & Custom Rule Builder */}
+                <div className="panel-card form-stack">
+                  <div className="panel-card-header">
+                    <div>
+                      <strong>All Policy Rules ({activePolicyCount} active{removedPolicyCount > 0 ? ` · ${removedPolicyCount} disabled` : ''})</strong>
+                      <div className="muted-tiny">
+                        Inspect every active Grantbound rule, disable or restore built-in rules, or add a custom allow/deny rule.
+                      </div>
+                    </div>
+                    <div className="row-actions">
+                      {missingBuiltInCount > 0 && (
+                        <button
+                          type="button"
+                          className="btn subtle"
+                          disabled={busyPolicyId !== null}
+                          onClick={() => void handleRestoreDefaults()}
+                        >
+                          <UndoIcon size={13} /> Restore Defaults ({missingBuiltInCount})
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className={`btn ${showAddPolicyForm ? 'subtle' : 'primary'}`}
+                        onClick={() => setShowAddPolicyForm(v => !v)}
+                      >
+                        <PlusIcon size={13} /> {showAddPolicyForm ? 'Cancel' : 'Add Custom Rule'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {showAddPolicyForm && (
+                    <form className="policy-create-form form-stack" onSubmit={e => void handleCreateCustomPolicy(e)}>
+                      <div className="settings-sub-section">
+                        <div className="settings-sub-label">Start from a template</div>
+                        <div className="chip-row">
+                          <button
+                            type="button"
+                            className="chip-btn"
+                            onClick={() => {
+                              setNewPolEffect('deny');
+                              setNewPolPrincipal('agent:coder');
+                              setNewPolResourceId('workspace.bash');
+                              setNewPolOperations('execute');
+                              setNewPolPriority('35');
+                            }}
+                          >
+                            Block shell commands
+                          </button>
+                          <button
+                            type="button"
+                            className="chip-btn"
+                            onClick={() => {
+                              setNewPolEffect('deny');
+                              setNewPolPrincipal('agent:coder');
+                              setNewPolResourceId('artifact:file:**');
+                              setNewPolOperations('write');
+                              setNewPolPriority('35');
+                            }}
+                          >
+                            Make workspace read-only
+                          </button>
+                          <button
+                            type="button"
+                            className="chip-btn"
+                            onClick={() => {
+                              setNewPolEffect('allow');
+                              setNewPolPrincipal('agent:coder');
+                              setNewPolResourceId('workspace.read');
+                              setNewPolOperations('discover, inspect, execute');
+                              setNewPolPriority('15');
+                            }}
+                          >
+                            Allow a tool
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="form-row-2">
+                        <label className="field">
+                          <span>Effect (Allow or Block?)</span>
+                          <select
+                            value={newPolEffect}
+                            onChange={e => setNewPolEffect(e.target.value as 'allow' | 'deny')}
+                          >
+                            <option value="deny">Deny — Block this action</option>
+                            <option value="allow">Allow — Permit this action</option>
+                          </select>
+                        </label>
+                        <label className="field">
+                          <span>Who does this apply to?</span>
+                          <select
+                            value={
+                              newPolPrincipal === 'agent:coder' || newPolPrincipal === 'type:agent'
+                                ? newPolPrincipal
+                                : '__custom__'
+                            }
+                            onChange={e => {
+                              if (e.target.value !== '__custom__') {
+                                setNewPolPrincipal(e.target.value);
+                              }
+                            }}
+                          >
+                            <option value="agent:coder">Main Coding Agent (agent:coder)</option>
+                            <option value="type:agent">All Agents &amp; Subagents (type:agent)</option>
+                            <option value="__custom__">Custom subject ID…</option>
+                          </select>
+                          {newPolPrincipal !== 'agent:coder' && newPolPrincipal !== 'type:agent' && (
+                            <input
+                              value={newPolPrincipal}
+                              onChange={e => setNewPolPrincipal(e.target.value)}
+                              placeholder="e.g. agent:reviewer"
+                              required
+                            />
+                          )}
+                        </label>
+                      </div>
+
+                      <div className="form-row-2">
+                        <label className="field">
+                          <span>Target Tool or Resource ID</span>
+                          <input
+                            list="policy-resource-suggestions"
+                            value={newPolResourceId}
+                            onChange={e => setNewPolResourceId(e.target.value)}
+                            placeholder="workspace.bash, workspace.write, artifact:file:**"
+                            required
+                          />
+                          <datalist id="policy-resource-suggestions">
+                            {knownResourceSuggestions.map(id => (
+                              <option key={id} value={id} />
+                            ))}
+                          </datalist>
+                        </label>
+                        <div className="field">
+                          <span>Operations</span>
+                          <div className="chip-row">
+                            {['execute', 'read', 'write', 'discover', 'inspect'].map(op => (
+                              <button
+                                key={op}
+                                type="button"
+                                className={`chip-btn ${currentOpsSet.has(op) ? 'active' : ''}`}
+                                onClick={() => toggleCustomOp(op)}
+                              >
+                                {op}
+                              </button>
+                            ))}
+                          </div>
+                          <input
+                            value={newPolOperations}
+                            onChange={e => setNewPolOperations(e.target.value)}
+                            placeholder="execute"
+                            required
+                          />
+                        </div>
+                      </div>
+
+                      <div className="form-row-2">
+                        <label className="field">
+                          <span>Rule Name / ID <em className="muted">(optional — auto-generated if blank)</em></span>
+                          <input
+                            value={newPolId}
+                            onChange={e => setNewPolId(e.target.value)}
+                            placeholder="custom-deny-workspace.bash"
+                          />
+                        </label>
+                        <div className="field">
+                          <span>Priority <em className="muted">(higher wins; max 40; safety guardrails locked at 50)</em></span>
+                          <div className="input-row">
+                            <input
+                              type="number"
+                              max={40}
+                              value={newPolPriority}
+                              onChange={e => setNewPolPriority(e.target.value)}
+                              required
+                            />
+                            <div className="chip-row">
+                              {[
+                                ['15', 'Low (15)'],
+                                ['30', 'Med (30)'],
+                                ['40', 'High (40)'],
+                              ].map(([val, lbl]) => (
+                                <button
+                                  key={val}
+                                  type="button"
+                                  className={`chip-btn ${newPolPriority === val ? 'active' : ''}`}
+                                  onClick={() => setNewPolPriority(val!)}
+                                >
+                                  {lbl}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="rule-preview-box">
+                        <div className="rule-preview-text">
+                          <strong>Summary:</strong>{' '}
+                          {newPolEffect === 'deny' ? 'Block' : 'Allow'} <code>{newPolPrincipal || 'agent:coder'}</code> from{' '}
+                          <code>{newPolOperations || 'execute'}</code> on <code>{newPolResourceId || '…'}</code> (priority {newPolPriority || '35'}).
+                        </div>
+                        <div className="row-actions">
+                          <label className="checkbox-row muted-tiny">
+                            <input
+                              type="checkbox"
+                              checked={newPolPersist}
+                              onChange={e => setNewPolPersist(e.target.checked)}
+                            />
+                            <span>Save across restarts</span>
+                          </label>
+                          <button type="submit" className="btn primary">Save Rule</button>
+                        </div>
+                      </div>
+                    </form>
+                  )}
+
+                  <div className="filter-row">
+                    <input
+                      value={policyQuery}
+                      onChange={e => setPolicyQuery(e.target.value)}
+                      placeholder="Search rules by tool, description, or ID…"
+                    />
+                    <span className="muted-tiny">{filteredCatalog.length} / {effectiveCatalog.length}</span>
+                  </div>
+
+                  <div className="policy-filter-bar">
+                    <div className="chip-row">
+                      <button
+                        type="button"
+                        className={`chip-btn ${policyStatusFilter === 'all' ? 'active' : ''}`}
+                        onClick={() => setPolicyStatusFilter('all')}
+                      >
+                        All ({effectiveCatalog.length})
+                      </button>
+                      <button
+                        type="button"
+                        className={`chip-btn ${policyStatusFilter === 'active' ? 'active' : ''}`}
+                        onClick={() => setPolicyStatusFilter('active')}
+                      >
+                        Active ({activePolicyCount})
+                      </button>
+                      <button
+                        type="button"
+                        className={`chip-btn ${policyStatusFilter === 'removed' ? 'active' : ''}`}
+                        onClick={() => setPolicyStatusFilter('removed')}
+                      >
+                        Disabled ({removedPolicyCount})
+                      </button>
+                    </div>
+                    <div className="chip-row">
+                      {(['all', 'capability', 'guardrail', 'resource', 'mode', 'allowlist', 'custom'] as Array<'all' | PolicyCategory>).map(cat => {
+                        const count = cat === 'all'
+                          ? effectiveCatalog.length
+                          : effectiveCatalog.filter(e => e.category === cat).length;
+                        if (cat !== 'all' && count === 0) return null;
+                        return (
+                          <button
+                            key={cat}
+                            type="button"
+                            className={`chip-btn ${policyCategoryFilter === cat ? 'active' : ''}`}
+                            onClick={() => setPolicyCategoryFilter(cat)}
+                          >
+                            {CATEGORY_LABELS[cat]} ({count})
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
                 </div>
-              ))}
-            </div>
-          )}
+
+                {filteredCatalog.length === 0 ? (
+                  <div className="empty-card">No policy rules match the current filter.</div>
+                ) : (
+                  filteredCatalog.map(entry => {
+                    const p = entry.policy;
+                    const ops = Array.isArray(p.operation) ? p.operation.join(', ') : p.operation;
+                    const principalText =
+                      typeof p.principal?.id === 'string'
+                        ? p.principal.id
+                        : typeof p.principal?.type === 'string'
+                          ? `type:${p.principal.type}`
+                          : 'any';
+                    const isBusy = busyPolicyId === entry.id || busyPolicyId === '__restore_defaults__';
+                    const isProtected = Boolean(
+                      entry.protected
+                      || entry.id.startsWith('external-input-guard-')
+                      || entry.id.endsWith('-owner-all'),
+                    );
+                    return (
+                      <div
+                        key={entry.id}
+                        className={`rule-card ${entry.active ? '' : 'inactive'}`}
+                      >
+                        <div className="rule-card-body">
+                          <div className="connector-title-wrap">
+                            <span className={`status-dot ${entry.active ? 'ok' : 'off'}`} />
+                            <span className="rule-card-title">{entry.label}</span>
+                            <span className={`badge ${entry.active ? 'allow' : ''}`}>
+                              {entry.active ? 'Active' : 'Disabled'}
+                            </span>
+                            <span className="badge">{CATEGORY_LABELS[entry.category]}</span>
+                            <span className={`badge mono ${p.effect === 'deny' ? 'danger' : ''}`}>
+                              {p.effect} · P{p.priority}
+                            </span>
+                            {isProtected && <span className="badge warn">Safety lock</span>}
+                          </div>
+                          <div className="muted-tiny">{entry.description}</div>
+                          <div className="rule-card-meta">
+                            <code className="policy-id-chip">{p.id}</code>
+                            <span className="muted-tiny mono">
+                              {principalText} · {ops} → {p.resource.id}
+                            </span>
+                            {(p.obligations?.length ?? 0) > 0 && (
+                              <span className="badge warn">
+                                {p.obligations!.map(o => o.type.replace(/_/g, ' ')).join(', ')}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        {isProtected ? (
+                          <button
+                            type="button"
+                            className="btn subtle"
+                            disabled
+                            title="Core safety guardrails and owner policies are locked so they cannot be accidentally disabled"
+                          >
+                            <ShieldIcon size={13} /> Locked
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className={`btn ${entry.active ? 'subtle' : 'primary'}`}
+                            disabled={isBusy}
+                            onClick={() => void handleTogglePolicy(entry)}
+                          >
+                            {entry.active ? (
+                              'Disable'
+                            ) : (
+                              <>
+                                <PlusIcon size={13} /> Re-enable
+                              </>
+                            )}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+
+                {/* Explained, Filterable Read-Only Resources Inventory */}
+                <div className="panel-card form-stack">
+                  <div className="form-stack" style={{ gap: '4px' }}>
+                    <div className="connector-title-wrap">
+                      <strong>Tracked Workspace Resources ({resources.length})</strong>
+                      <span className="badge">Read-only</span>
+                    </div>
+                    <div className="muted-tiny">
+                      Read-only inventory of tools, project files, memories, and chats automatically discovered by Grantbound and tagged by sensitivity so policies can guard sensitive items.
+                    </div>
+                  </div>
+
+                  {resources.length > 0 && (
+                    <>
+                      <div className="filter-row">
+                        <input
+                          value={resourceQuery}
+                          onChange={e => setResourceQuery(e.target.value)}
+                          placeholder="Filter resources by path, type, or sensitivity…"
+                        />
+                        <span className="muted-tiny">{filteredResources.length} / {resources.length}</span>
+                      </div>
+
+                      <div className="chip-row">
+                        <button
+                          type="button"
+                          className={`chip-btn ${resourceSensitivityFilter === 'all' ? 'active' : ''}`}
+                          onClick={() => setResourceSensitivityFilter('all')}
+                        >
+                          All ({resources.length})
+                        </button>
+                        {Array.from(new Set(resources.map(r => r.sensitivity))).sort().map(sens => {
+                          const count = resources.filter(r => r.sensitivity === sens).length;
+                          return (
+                            <button
+                              key={sens}
+                              type="button"
+                              className={`chip-btn ${resourceSensitivityFilter === sens ? 'active' : ''}`}
+                              onClick={() => setResourceSensitivityFilter(sens)}
+                            >
+                              {sens.charAt(0).toUpperCase() + sens.slice(1)} ({count})
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </>
+                  )}
+
+                  {filteredResources.length === 0 ? (
+                    <div className="empty-card">
+                      {resources.length === 0
+                        ? 'No workspace resources indexed yet. Files and memories appear here automatically as you work.'
+                        : 'No tracked resources match this filter.'}
+                    </div>
+                  ) : (
+                    <div className="stack-list">
+                      {visibleResources.map(res => (
+                        <div key={res.id} className="resource-row">
+                          <div className="rule-card-body">
+                            <div className="resource-row-id mono">{res.id}</div>
+                            {res.owner && <div className="muted-tiny">owner: {res.owner}</div>}
+                          </div>
+                          <div className="row-actions">
+                            <span className="badge">{res.type}</span>
+                            <span className={`badge ${res.sensitivity === 'restricted' ? 'danger' : res.sensitivity === 'internal' ? 'warn' : ''}`}>
+                              {res.sensitivity}
+                            </span>
+                          </div>
+                        </div>
+                      ))}
+                      {filteredResources.length > 12 && (
+                        <div style={{ display: 'flex', justifyContent: 'center', paddingTop: '4px' }}>
+                          <button
+                            type="button"
+                            className="btn subtle tiny"
+                            onClick={() => setShowAllResources(v => !v)}
+                          >
+                            {showAllResources
+                              ? 'Show fewer resources'
+                              : `Show all ${filteredResources.length} tracked resources`}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
         </div>
       </div>
     </div>

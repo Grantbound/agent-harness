@@ -47,6 +47,7 @@ interface SidebarProps {
   onOpenFolder: () => void;
   onNewProject: () => void;
   onSwitchWorkspace: (path: string) => void;
+  onRequestDeleteProject?: (path: string) => void;
 }
 
 export const Sidebar = React.memo(function Sidebar({
@@ -73,6 +74,7 @@ export const Sidebar = React.memo(function Sidebar({
   onOpenFolder,
   onNewProject,
   onSwitchWorkspace,
+  onRequestDeleteProject,
 }: SidebarProps) {
   const [search, setSearch] = useState('');
   const [projectsOpen, setProjectsOpen] = useState(false);
@@ -228,12 +230,29 @@ export const Sidebar = React.memo(function Sidebar({
         {projectsOpen && (
           <div className="project-dropdown">
             <div className="project-dropdown-label">Current Project</div>
-            <div className="project-item current" title={workspacePath}>
-              <FolderIcon size={13} />
-              <div className="project-item-text">
-                <strong>{projectName}</strong>
-                <span>{workspacePath}</span>
+            <div className="project-row current">
+              <div className="project-item current" title={workspacePath}>
+                <FolderIcon size={13} />
+                <div className="project-item-text">
+                  <strong>{projectName}</strong>
+                  <span>{workspacePath}</span>
+                </div>
               </div>
+              {onRequestDeleteProject && workspacePath && (
+                <button
+                  type="button"
+                  className="mini-icon-btn danger project-delete-btn"
+                  title={`Remove ${projectName} from Studio`}
+                  aria-label={`Remove ${projectName} from Studio`}
+                  onClick={e => {
+                    e.stopPropagation();
+                    setProjectsOpen(false);
+                    onRequestDeleteProject(workspacePath);
+                  }}
+                >
+                  <TrashIcon size={13} />
+                </button>
+              )}
             </div>
 
             <div className="project-dropdown-actions">
@@ -263,22 +282,38 @@ export const Sidebar = React.memo(function Sidebar({
               <>
                 <div className="project-dropdown-label">Recent Projects</div>
                 {otherProjects.map(p => (
-                  <button
-                    key={p}
-                    type="button"
-                    className="project-item"
-                    title={`Switch to ${p}`}
-                    onClick={() => {
-                      setProjectsOpen(false);
-                      onSwitchWorkspace(p);
-                    }}
-                  >
-                    <FolderIcon size={13} />
-                    <div className="project-item-text">
-                      <strong>{basenamePath(p)}</strong>
-                      <span>{p}</span>
-                    </div>
-                  </button>
+                  <div key={p} className="project-row">
+                    <button
+                      type="button"
+                      className="project-item"
+                      title={`Switch to ${p}`}
+                      onClick={() => {
+                        setProjectsOpen(false);
+                        onSwitchWorkspace(p);
+                      }}
+                    >
+                      <FolderIcon size={13} />
+                      <div className="project-item-text">
+                        <strong>{basenamePath(p)}</strong>
+                        <span>{p}</span>
+                      </div>
+                    </button>
+                    {onRequestDeleteProject && (
+                      <button
+                        type="button"
+                        className="mini-icon-btn danger project-delete-btn"
+                        title={`Remove ${basenamePath(p)} from Studio`}
+                        aria-label={`Remove ${basenamePath(p)} from Studio`}
+                        onClick={e => {
+                          e.stopPropagation();
+                          setProjectsOpen(false);
+                          onRequestDeleteProject(p);
+                        }}
+                      >
+                        <TrashIcon size={13} />
+                      </button>
+                    )}
+                  </div>
                 ))}
               </>
             )}

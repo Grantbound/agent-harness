@@ -1246,4 +1246,119 @@ test('server undo hardening: 409 conflict on stale receipt + force override, and
   }
 });
 
+test('Studio workspace duplicate-name prevention (case-insensitive & cross-folder) and list-only project removal', async () => {
+  const { existsSync } = await import('node:fs');
+  const { rm } = await import('node:fs/promises');
+  const base = join(tmpdir(), `harness-ws-del-${randomUUID()}`);
+  const otherParent = join(base, 'other-dir');
+  const wsAlpha = join(base, 'alpha-app');
+  const wsBeta = join(base, 'beta-app');
+  const cfgDir = join(base, 'cfg');
+  await mkdir(wsAlpha, { recursive: true });
+  await mkdir(wsBeta, { recursive: true });
+  await mkdir(otherParent, { recursive: true });
+  await mkdir(cfgDir, { recursive: true });
+
+  const prevCfgDir = process.env.GRANTBOUND_CONFIG_DIR;
+  process.env.GRANTBOUND_CONFIG_DIR = cfgDir;
+
+  const controller = await HarnessSessionController.create({ workspaceDir: wsAlpha, approvalMode: 'ask' });
+  const srv = await startHarnessServer(controller, { port: 0, authToken: '' });
+
+  try {
+    // Switch to wsBeta so both wsAlpha and wsBeta are in recentWorkspaces
+    const swRes = await fetch(`${srv.url}/api/workspace/switch`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: wsBeta }),
+    });
+    assert.equal(swRes.status, 200);
+
+    // 1. Case-insensitive duplicate name in same parent dir is rejected with 409
+    const dupCaseSameDir = await fetch(`${srv.url}/api/workspace/create`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ parentDir: base, name: 'Alpha-App', initGit: false }),
+    });
+    assert.equal(dupCaseSameDir.status, 409);
+
+    // 2. Duplicate name matching an existing Studio project even in a different parent dir is rejected with 409
+    const dupOtherDir = await fetch(`${srv.url}/api/workspace/create`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ parentDir: otherParent, name: 'alpha-app', initGit: false }),
+    });
+    assert.equal(dupOtherDir.status, 409);
+
+    // 3. Create a brand new project 'gamma-app' -> succeeds (201) and becomes active
+    const createGamma = await fetch(`${srv.url}/api/workspace/create`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ parentDir: base, name: 'gamma-app', initGit: false }),
+    });
+    assert.equal(createGamma.status, 201);
+    const gammaPath = join(base, 'gamma-app');
+    assert.equal(srv.getController().workspace.root, gammaPath);
+
+    // 4. Remove non-active project (wsAlpha) from Studio list -> keeps folder intact on disk
+    const unlinkAlpha = await fetch(`${srv.url}/api/workspace/delete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: wsAlpha }),
+    });
+    assert.equal(unlinkAlpha.status, 200);
+    const unlinkBody = await unlinkAlpha.json() as { ok: boolean; deletedFiles: boolean; switched: boolean; recentWorkspaces: string[] };
+    assert.equal(unlinkBody.ok, true);
+    assert.equal(unlinkBody.deletedFiles, false);
+    assert.equal(unlinkBody.switched, false);
+    assert.equal(existsSync(wsAlpha), true);
+    assert.ok(!unlinkBody.recentWorkspaces.includes(wsAlpha));
+
+    // 5. Removing active project 'gamma-app' switches to fallback (wsBeta) and NEVER deletes files on disk (even if deleteFiles: true is passed)
+    const removeGamma = await fetch(`${srv.url}/api/workspace/delete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: gammaPath, deleteFiles: true }),
+    });
+    assert.equal(removeGamma.status, 200);
+    const removeBody = await removeGamma.json() as { ok: boolean; deletedFiles: boolean; switched: boolean; workspace: string; recentWorkspaces: string[] };
+    assert.equal(removeBody.ok, true);
+    assert.equal(removeBody.deletedFiles, false);
+    assert.equal(removeBody.switched, true);
+    assert.equal(removeBody.workspace, wsBeta);
+    assert.equal(existsSync(gammaPath), true, 'Project folder on disk must NOT be deleted');
+    assert.ok(!removeBody.recentWorkspaces.includes(gammaPath));
+
+    // 6. Cannot remove the only remaining active project without opening/creating another first (400)
+    const removeOnlyActive = await fetch(`${srv.url}/api/workspace/delete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: wsBeta }),
+    });
+    assert.equal(removeOnlyActive.status, 400);
+
+    // 7. Because gamma-app was removed from Studio's list, creating a project named gamma-app in a DIFFERENT parent dir succeeds (201), while same parent dir still blocks (409) because the folder remains on disk
+    const dupOnDisk = await fetch(`${srv.url}/api/workspace/create`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ parentDir: base, name: 'gamma-app', initGit: false }),
+    });
+    assert.equal(dupOnDisk.status, 409);
+
+    const createInOtherDir = await fetch(`${srv.url}/api/workspace/create`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ parentDir: otherParent, name: 'gamma-app', initGit: false }),
+    });
+    assert.equal(createInOtherDir.status, 201);
+  } finally {
+    await srv.close().catch(() => {});
+    srv.getController().close();
+    if (prevCfgDir === undefined) delete process.env.GRANTBOUND_CONFIG_DIR;
+    else process.env.GRANTBOUND_CONFIG_DIR = prevCfgDir;
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+
 

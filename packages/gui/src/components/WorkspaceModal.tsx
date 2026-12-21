@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { apiJson } from '../api';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { apiJson, basenamePath } from '../api';
 import type { BrowseDirResponseDto } from '../types';
 import { FolderIcon, PlusIcon } from './Icons';
 
@@ -8,6 +8,7 @@ export type WorkspaceModalMode = 'open' | 'create';
 interface WorkspaceModalProps {
   mode: WorkspaceModalMode;
   currentWorkspace: string;
+  recentWorkspaces?: string[];
   onChangeMode: (mode: WorkspaceModalMode) => void;
   onClose: () => void;
   onSwitchWorkspace: (path: string, options?: { create?: boolean }) => Promise<void>;
@@ -24,6 +25,7 @@ function parentDirOf(fullPath: string): string {
 export function WorkspaceModal({
   mode,
   currentWorkspace,
+  recentWorkspaces = [],
   onChangeMode,
   onClose,
   onSwitchWorkspace,
@@ -37,6 +39,7 @@ export function WorkspaceModal({
 
   const [projectName, setProjectName] = useState('');
   const [parentDir, setParentDir] = useState(() => parentDirOf(currentWorkspace));
+  const [parentEntries, setParentEntries] = useState<string[]>([]);
   const [initGit, setInitGit] = useState(true);
   const [pickingParent, setPickingParent] = useState(false);
 
@@ -74,6 +77,53 @@ export function WorkspaceModal({
     }
   }, [mode, pickingParent, showHidden]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Fetch existing subfolder names inside parentDir when creating a project so duplicate names are caught immediately
+  useEffect(() => {
+    if (mode !== 'create') return;
+    const trimmedParent = parentDir.trim();
+    if (!trimmedParent) {
+      setParentEntries([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      const params = new URLSearchParams({ dir: trimmedParent, showHidden: '1' });
+      void apiJson<BrowseDirResponseDto>(`/api/workspace/browse?${params.toString()}`)
+        .then(data => {
+          if (!cancelled) {
+            setParentEntries(data.entries.map(e => e.name));
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setParentEntries([]);
+        });
+    }, 180);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [mode, parentDir]);
+
+  const duplicateNameError = useMemo(() => {
+    const trimmed = projectName.trim();
+    if (!trimmed) return null;
+    const lower = trimmed.toLowerCase();
+
+    const siblingMatch = parentEntries.find(entry => entry.toLowerCase() === lower);
+    if (siblingMatch) {
+      return `A folder named "${siblingMatch}" already exists in ${parentDir.trim()}. Choose a different name or use Open Folder.`;
+    }
+
+    const allKnown = [currentWorkspace, ...recentWorkspaces].filter(Boolean);
+    for (const knownPath of allKnown) {
+      const knownName = basenamePath(knownPath);
+      if (knownName.toLowerCase() === lower) {
+        return `A project named "${knownName}" already exists (${knownPath}). Choose a unique project name.`;
+      }
+    }
+    return null;
+  }, [projectName, parentEntries, parentDir, currentWorkspace, recentWorkspaces]);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
@@ -107,6 +157,10 @@ export function WorkspaceModal({
     const parent = parentDir.trim();
     if (!name) {
       setError('Enter a project name.');
+      return;
+    }
+    if (duplicateNameError) {
+      setError(duplicateNameError);
       return;
     }
     if (!parent) {
@@ -329,9 +383,11 @@ export function WorkspaceModal({
                 value={projectName}
                 onChange={e => setProjectName(e.target.value)}
                 placeholder="e.g. my-api, grantbound-demo, website-v2"
+                aria-invalid={Boolean(duplicateNameError)}
                 autoFocus
                 required
               />
+              {duplicateNameError && <span className="inline-error">{duplicateNameError}</span>}
             </label>
 
             <div className="field">
@@ -425,7 +481,7 @@ export function WorkspaceModal({
               </div>
             )}
 
-            {previewPath && (
+            {previewPath && !duplicateNameError && (
               <div className="callout-info">
                 <FolderIcon size={15} />
                 <div>
@@ -447,7 +503,7 @@ export function WorkspaceModal({
               <button
                 type="submit"
                 className="btn primary"
-                disabled={busy || !projectName.trim() || !parentDir.trim()}
+                disabled={busy || !projectName.trim() || !parentDir.trim() || Boolean(duplicateNameError)}
               >
                 {busy ? 'Creating…' : 'Create & Open Project'}
               </button>
