@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { readdir, readFile, stat } from 'node:fs/promises';
+import { readdir, readFile, rm, stat } from 'node:fs/promises';
 import { basename, join, relative } from 'node:path';
 import {
   conditions,
@@ -40,6 +40,7 @@ import {
   openGrantboundStore,
   readMcpConfigFile,
   redactUserConfig,
+  registerViewResource,
   registerWorkspaceResources,
   resolveModelConfig,
   runAgentLoop,
@@ -171,6 +172,7 @@ export interface StudioSettingsDto {
   workspace: string;
   workspaceName: string;
   defaultMode: ApprovalMode;
+  effectiveOsSandbox: 'auto' | 'strict' | 'off';
 }
 
 export interface ModelConnectionTestDto {
@@ -370,6 +372,10 @@ export class HarnessSessionController {
   private readonly listeners = new Set<(event: HarnessStreamEvent) => void>();
   private readonly views: AgentGeneratedView[] = [];
   private readonly unsubView: () => void;
+  private postEditCommand?: string;
+  private verifyOnStopCommand?: string;
+  private defaultMaxTurns?: number;
+  private contextWindow?: number;
 
   private constructor(
     workspace: Workspace,
@@ -381,8 +387,10 @@ export class HarnessSessionController {
     approvalMode: ApprovalMode,
     model: LanguageModel | undefined,
     hasInjectedModel: boolean,
-    private readonly postEditCommand?: string,
-    private readonly verifyOnStopCommand?: string,
+    postEditCommand?: string,
+    verifyOnStopCommand?: string,
+    defaultMaxTurns?: number,
+    contextWindow?: number,
   ) {
     this.workspace = workspace;
     this.store = store;
@@ -393,9 +401,19 @@ export class HarnessSessionController {
     this.approvalMode = approvalMode;
     this.model = model;
     this.hasInjectedModel = hasInjectedModel;
+    this.postEditCommand = postEditCommand;
+    this.verifyOnStopCommand = verifyOnStopCommand;
+    this.defaultMaxTurns = defaultMaxTurns;
+    this.contextWindow = contextWindow;
     this.runtime.model = model;
     this.runtime.onViewEmitted = view => {
-      this.views.push(view);
+      const existingIdx = this.views.findIndex(v => v.id === view.id);
+      if (existingIdx >= 0) {
+        this.views[existingIdx] = view;
+      } else {
+        this.views.push(view);
+      }
+      void this.store.saveView?.(view).catch(() => {});
       this.emit({ type: 'view_emitted', view });
     };
     this.unsubView = this.grantbound.subscribeView(event => {
@@ -409,6 +427,7 @@ export class HarnessSessionController {
     await ensureHarnessLayout(workspace);
     const store = openGrantboundStore(workspace);
     await store.ready;
+    const userCfg = await loadUserConfig().catch(() => ({} as UserConfig));
     const mode = options.approvalMode ?? 'ask';
     const { grantbound, coder, human, runtime } = createHarnessCup(workspace, {
       store,
@@ -452,12 +471,21 @@ export class HarnessSessionController {
       mode,
       model,
       Boolean(options.model),
-      options.postEditCommand,
-      options.verifyOnStopCommand,
+      options.postEditCommand ?? userCfg.postEditCommand,
+      options.verifyOnStopCommand ?? userCfg.verifyOnStopCommand,
+      userCfg.maxTurns,
+      userCfg.contextWindow,
     );
 
     for (const pol of initialBuiltIns) {
       controller.builtInPolicies.set(pol.id, pol);
+    }
+
+    // Hydrate persisted generative views from SQLite
+    const savedViews = await store.listViews?.().catch(() => []) ?? [];
+    for (const view of savedViews) {
+      controller.views.push(view);
+      registerViewResource(grantbound, view, coder.id);
     }
 
     // Hydrate per-chat approval modes from SQLite so chat policies survive restarts
@@ -751,6 +779,33 @@ export class HarnessSessionController {
     return this.store.receiptSink.all();
   }
 
+  async listReceiptsBySession(sessionId: string): Promise<Receipt[]> {
+    const cleanSid = sessionId.trim();
+    if (!cleanSid) return this.listReceipts();
+    const receiptIds = new Set<string>();
+    try {
+      const { rows } = await this.store.client.query<{ event: string }>(
+        'select event from harness_sessions where run_id = ? order by seq asc',
+        [cleanSid],
+      );
+      for (const row of rows) {
+        try {
+          const ev = JSON.parse(row.event) as { receiptId?: string };
+          if (typeof ev.receiptId === 'string' && ev.receiptId) {
+            receiptIds.add(ev.receiptId);
+          }
+        } catch { /* ignore malformed row */ }
+      }
+    } catch { /* ignore */ }
+    if (this.runtime.checkpoints) {
+      const cps = await this.runtime.checkpoints.listBySession(cleanSid).catch(() => []);
+      for (const cp of cps) {
+        if (cp.receiptId) receiptIds.add(cp.receiptId);
+      }
+    }
+    return this.listReceipts().filter(r => receiptIds.has(r.id));
+  }
+
   verifyReceipts() {
     return verifyReceiptChain(this.listReceipts());
   }
@@ -766,8 +821,17 @@ export class HarnessSessionController {
     });
   }
 
+  async getReceipt(receiptId: string): Promise<Receipt | undefined> {
+    const mirrored = this.store.receiptSink.all().find(r => r.id === receiptId);
+    const persisted = await this.store.persistence.receiptById?.(receiptId).catch(() => undefined);
+    if (mirrored && persisted?.reversedAt && !mirrored.reversedAt) {
+      mirrored.reversedAt = persisted.reversedAt;
+    }
+    return mirrored ?? persisted;
+  }
+
   async reverseReceipt(receiptId: string, options?: { force?: boolean }): Promise<Receipt> {
-    return this.grantbound.reverse(receiptId, {
+    const rev = await this.grantbound.reverse(receiptId, {
       subject: this.human,
       context: {
         channel: 'gui',
@@ -775,6 +839,14 @@ export class HarnessSessionController {
         ...(options?.force ? { force: true } : {}),
       },
     });
+    if (rev.status === 'succeeded') {
+      const mirrored = this.store.receiptSink.all().find(r => r.id === receiptId);
+      if (mirrored) {
+        const persisted = await this.store.persistence.receiptById?.(receiptId).catch(() => undefined);
+        mirrored.reversedAt = persisted?.reversedAt ?? mirrored.reversedAt ?? rev.createdAt ?? new Date().toISOString();
+      }
+    }
+    return rev;
   }
 
   async reverseSession(
@@ -968,6 +1040,34 @@ export class HarnessSessionController {
     return { name: cleanName, path: relPath, content };
   }
 
+  async deleteSkill(name: string): Promise<boolean> {
+    const cleanName = name.trim();
+    if (!/^[a-zA-Z0-9._-]{1,80}$/.test(cleanName) || cleanName === '.' || cleanName === '..') {
+      throw new Error('INVALID_SKILL_NAME');
+    }
+    const state = await loadHarnessState(this.workspace);
+    const existing = state.skills.find(s => s.name === cleanName);
+    const relPath = existing
+      ? relative(this.workspace.root, existing.path).replace(/\\/g, '/')
+      : `.harness/skills/${cleanName}/SKILL.md`;
+    if (!relPath.startsWith('.harness/skills/') || relPath.startsWith('..')) {
+      throw new Error('SKILL_DELETE_FORBIDDEN: only workspace skills inside .harness/skills/ can be deleted');
+    }
+    const relParts = relPath.split('/');
+    // Either `.harness/skills/<dir>/SKILL.md` (delete folder) or `.harness/skills/<file>.md` (delete file)
+    const targetRel = relParts.length >= 4
+      ? join('.harness', 'skills', relParts[2]!)
+      : relPath;
+    let absTarget: string;
+    try {
+      absTarget = await this.workspace.resolveExisting(targetRel);
+    } catch {
+      return false;
+    }
+    await rm(absTarget, { recursive: true, force: false });
+    return true;
+  }
+
   async listWorkspaceFiles(dir = ''): Promise<{
     dir: string;
     entries: Array<{ name: string; path: string; kind: 'dir' | 'file'; sizeBytes?: number }>;
@@ -1022,14 +1122,16 @@ export class HarnessSessionController {
     };
   }
 
-  listViews(): AgentGeneratedView[] {
-    return [...this.views];
+  listViews(sessionId?: string): AgentGeneratedView[] {
+    if (!sessionId) return [...this.views];
+    return this.views.filter(v => !v.sessionId || v.sessionId === sessionId);
   }
 
   dismissView(viewId: string): boolean {
     const idx = this.views.findIndex(v => v.id === viewId);
     if (idx < 0) return false;
     this.views.splice(idx, 1);
+    void this.store.deleteView?.(viewId).catch(() => {});
     this.emit({ type: 'view_dismissed', viewId });
     return true;
   }
@@ -1309,6 +1411,7 @@ export class HarnessSessionController {
       workspace: this.workspace.root,
       workspaceName: basename(this.workspace.root) || this.workspace.root,
       defaultMode: this.approvalMode,
+      effectiveOsSandbox: this.runtime.osSandbox ?? cfg.osSandbox ?? 'auto',
     };
   }
 
@@ -1318,6 +1421,12 @@ export class HarnessSessionController {
     baseUrl?: string;
     cliPath?: string;
     apiKey?: string;
+    reasoningEffort?: string;
+    maxOutputTokens?: number | null;
+    contextWindow?: number | null;
+    maxTurns?: number | null;
+    postEditCommand?: string;
+    verifyOnStopCommand?: string;
     approvalMode?: ApprovalMode;
     osSandbox?: 'auto' | 'strict' | 'off';
     theme?: 'dark' | 'light';
@@ -1337,6 +1446,56 @@ export class HarnessSessionController {
     if (patch.cliPath !== undefined) {
       const trimmedCli = patch.cliPath.trim();
       configPatch.cliPath = trimmedCli ? validateCliBinaryPath(trimmedCli) : '';
+    }
+    if (patch.reasoningEffort !== undefined) {
+      const eff = patch.reasoningEffort.trim().toLowerCase();
+      if (eff && !['default', 'auto', 'none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh'].includes(eff)) {
+        throw new Error('Invalid reasoningEffort (expected default, low, medium, high, or none)');
+      }
+      configPatch.reasoningEffort = eff === 'default' || eff === 'auto' ? '' : eff;
+    }
+    if (patch.maxOutputTokens !== undefined) {
+      if (patch.maxOutputTokens === null || patch.maxOutputTokens === 0) {
+        configPatch.maxOutputTokens = undefined;
+      } else if (typeof patch.maxOutputTokens === 'number' && Number.isFinite(patch.maxOutputTokens) && patch.maxOutputTokens > 0) {
+        configPatch.maxOutputTokens = Math.min(262_144, Math.floor(patch.maxOutputTokens));
+      } else {
+        throw new Error('maxOutputTokens must be a positive integer');
+      }
+    }
+    if (patch.contextWindow !== undefined) {
+      if (patch.contextWindow === null || patch.contextWindow === 0) {
+        configPatch.contextWindow = undefined;
+        this.contextWindow = undefined;
+      } else if (typeof patch.contextWindow === 'number' && Number.isFinite(patch.contextWindow) && patch.contextWindow >= 4096) {
+        const cw = Math.min(4_000_000, Math.floor(patch.contextWindow));
+        configPatch.contextWindow = cw;
+        this.contextWindow = cw;
+      } else {
+        throw new Error('contextWindow must be at least 4096 tokens');
+      }
+    }
+    if (patch.maxTurns !== undefined) {
+      if (patch.maxTurns === null) {
+        configPatch.maxTurns = undefined;
+        this.defaultMaxTurns = undefined;
+      } else if (typeof patch.maxTurns === 'number' && Number.isFinite(patch.maxTurns) && patch.maxTurns >= 0) {
+        const mt = Math.min(500, Math.floor(patch.maxTurns));
+        configPatch.maxTurns = mt;
+        this.defaultMaxTurns = mt;
+      } else {
+        throw new Error('maxTurns must be 0 (unbounded) or a positive integer');
+      }
+    }
+    if (patch.postEditCommand !== undefined) {
+      const cmd = patch.postEditCommand.trim();
+      configPatch.postEditCommand = cmd;
+      this.postEditCommand = cmd || undefined;
+    }
+    if (patch.verifyOnStopCommand !== undefined) {
+      const cmd = patch.verifyOnStopCommand.trim();
+      configPatch.verifyOnStopCommand = cmd;
+      this.verifyOnStopCommand = cmd || undefined;
     }
     if (patch.approvalMode && isValidMode(patch.approvalMode)) {
       configPatch.approvalMode = patch.approvalMode;
@@ -1722,6 +1881,13 @@ export class HarnessSessionController {
     this.sessionModes.delete(sessionId);
     clearSessionApprovalMode(this.grantbound, sessionId, this.coder.id);
     this.syncBuiltInPoliciesByPrefix(`session-mode-${this.coder.id}-${sessionId}-`);
+    // Remove session-scoped views from memory
+    for (let i = this.views.length - 1; i >= 0; i--) {
+      if (this.views[i]?.sessionId === sessionId) {
+        const removed = this.views.splice(i, 1)[0];
+        if (removed) this.emit({ type: 'view_dismissed', viewId: removed.id });
+      }
+    }
     // Remove session-scoped allowlist rules belonging to this chat
     for (const rule of this.listAllowlistRules()) {
       if (rule.sessionId === sessionId) {
@@ -1950,7 +2116,8 @@ export class HarnessSessionController {
           state,
           model: this.model,
           goal: options.prompt,
-          maxTurns: options.maxTurns ?? 40,
+          maxTurns: options.maxTurns ?? this.defaultMaxTurns ?? 40,
+          contextWindow: this.contextWindow,
           session,
           secrets,
           initialMessages,

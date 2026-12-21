@@ -19,6 +19,7 @@ interface MemoriesPageProps {
   onDeleteSubagent?: (name: string) => Promise<void>;
   onReadSkill?: (name: string) => Promise<SkillContentDto>;
   onSaveSkill?: (name: string, content: string) => Promise<SkillContentDto>;
+  onDeleteSkill?: (name: string) => Promise<void>;
 }
 
 type MemoryTab = 'facts' | 'progress' | 'instructions' | 'skills';
@@ -41,6 +42,7 @@ export function MemoriesPage({
   onDeleteSubagent,
   onReadSkill,
   onSaveSkill,
+  onDeleteSkill,
 }: MemoriesPageProps) {
   const [tab, setTab] = useState<MemoryTab>('facts');
   const [rawJsonMode, setRawJsonMode] = useState(false);
@@ -70,6 +72,7 @@ export function MemoriesPage({
   const [skillIsNew, setSkillIsNew] = useState(false);
   const [skillContent, setSkillContent] = useState('');
   const [skillBusy, setSkillBusy] = useState(false);
+  const [confirmDeleteSkill, setConfirmDeleteSkill] = useState<string | null>(null);
 
   // Subagents CRUD state
   const [subagentFormOpen, setSubagentFormOpen] = useState(false);
@@ -257,6 +260,22 @@ export function MemoriesPage({
       flashStatus(`Saved skill "${skillName.trim()}".`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to save skill.');
+    } finally {
+      setSkillBusy(false);
+    }
+  };
+
+  const handleConfirmDeleteSkill = async (name: string) => {
+    if (!onDeleteSkill) return;
+    setErrorMsg(null);
+    setSkillBusy(true);
+    try {
+      await onDeleteSkill(name);
+      setConfirmDeleteSkill(null);
+      if (skillName === name) setSkillEditorOpen(false);
+      flashStatus(`Deleted skill "${name}".`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : `Failed to delete skill "${name}".`);
     } finally {
       setSkillBusy(false);
     }
@@ -674,25 +693,63 @@ export function MemoriesPage({
                 </div>
               ) : (
                 <div className="card-grid">
-                  {instructions!.skills.map(sk => (
-                    <div key={sk.name} className="panel-card">
-                      <div className="panel-card-header">
-                        <strong>{sk.name}</strong>
-                        {onReadSkill && (
-                          <button
-                            type="button"
-                            className="btn subtle tiny"
-                            disabled={skillBusy}
-                            onClick={() => void handleOpenSkill(sk.name)}
-                          >
-                            <EditIcon size={12} /> Edit
-                          </button>
-                        )}
+                  {instructions!.skills.map(sk => {
+                    const normPath = sk.path.replace(/\\/g, '/');
+                    const isWorkspaceSkill = normPath.startsWith('.harness/skills/') || normPath.includes('/.harness/skills/');
+                    return (
+                      <div key={sk.name} className="panel-card">
+                        <div className="panel-card-header">
+                          <strong>{sk.name}</strong>
+                          <div className="row-actions">
+                            {onReadSkill && (
+                              <button
+                                type="button"
+                                className="btn subtle tiny"
+                                disabled={skillBusy}
+                                onClick={() => void handleOpenSkill(sk.name)}
+                              >
+                                <EditIcon size={12} /> Edit
+                              </button>
+                            )}
+                            {onDeleteSkill && isWorkspaceSkill && (
+                              confirmDeleteSkill === sk.name ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="btn danger tiny"
+                                    disabled={skillBusy}
+                                    onClick={() => void handleConfirmDeleteSkill(sk.name)}
+                                  >
+                                    Delete
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn subtle tiny"
+                                    disabled={skillBusy}
+                                    onClick={() => setConfirmDeleteSkill(null)}
+                                  >
+                                    Cancel
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="btn danger-outline tiny"
+                                  title={`Delete skill ${sk.name}`}
+                                  disabled={skillBusy}
+                                  onClick={() => setConfirmDeleteSkill(sk.name)}
+                                >
+                                  <TrashIcon size={12} />
+                                </button>
+                              )
+                            )}
+                          </div>
+                        </div>
+                        <p className="card-desc">{sk.description || 'No description'}</p>
+                        <div className="muted-tiny mono">{sk.path}</div>
                       </div>
-                      <p className="card-desc">{sk.description || 'No description'}</p>
-                      <div className="muted-tiny mono">{sk.path}</div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
 

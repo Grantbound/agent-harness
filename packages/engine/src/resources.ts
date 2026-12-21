@@ -184,6 +184,7 @@ export function registerSubagentResource(
 
 export interface AgentGeneratedView {
   id: string;
+  sessionId?: string;
   title: string;
   kind: 'form' | 'table' | 'card' | 'diff' | 'checklist';
   description?: string;

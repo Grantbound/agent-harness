@@ -294,6 +294,10 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
             registerFileArtifact(runtime.grantbound, workspace, reverted.path, { owner: actingSubject(context), content: restoredContent });
           }
         }
+        if (store) {
+          const orig = store.receiptSink.all().find(r => r.id === receiptId);
+          if (orig && !orig.reversedAt) orig.reversedAt = new Date().toISOString();
+        }
         return reverted;
       },
     }),
@@ -588,8 +592,11 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
             }
           }
         }
+        const rawSessionId = (context as Record<string, unknown>).sessionId;
+        const sessionId = typeof rawSessionId === 'string' && rawSessionId.trim() ? rawSessionId.trim() : undefined;
         const view: AgentGeneratedView = {
           id: str(rec, 'id') || `v-${randomUUID().slice(0, 8)}`,
+          ...(sessionId ? { sessionId } : {}),
           title: str(rec, 'title'),
           kind: (str(rec, 'kind') || 'card') as AgentGeneratedView['kind'],
           description: str(rec, 'description') || undefined,

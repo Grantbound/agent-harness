@@ -15,6 +15,12 @@ export interface UserConfig {
   baseUrl?: string;
   model?: string;
   cliPath?: string;
+  reasoningEffort?: string;
+  maxOutputTokens?: number;
+  contextWindow?: number;
+  maxTurns?: number;
+  postEditCommand?: string;
+  verifyOnStopCommand?: string;
   approvalMode?: ApprovalMode;
   osSandbox?: 'auto' | 'strict' | 'off';
   defaultPort?: number;

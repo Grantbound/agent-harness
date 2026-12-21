@@ -15,7 +15,7 @@ import {
 } from '@grantbound/core';
 import type { FileCheckpoint } from './checkpoints.js';
 import type { ApprovalMode } from './grants.js';
-import { memoryResourceId, registerMemoryResource, registerSessionResource, sessionResourceId } from './resources.js';
+import { memoryResourceId, registerMemoryResource, registerSessionResource, sessionResourceId, type AgentGeneratedView } from './resources.js';
 import { userConfigDir } from './user-config.js';
 import type { Workspace } from './workspace.js';
 
@@ -64,6 +64,13 @@ create table if not exists harness_checkpoints (
 create index if not exists harness_checkpoints_receipt on harness_checkpoints(receipt_id);
 create index if not exists harness_checkpoints_session on harness_checkpoints(session_id);
 create index if not exists harness_checkpoints_path on harness_checkpoints(path, created_at);
+create table if not exists harness_views (
+  id text primary key,
+  session_id text,
+  payload text not null,
+  created_at text not null
+);
+create index if not exists harness_views_session on harness_views(session_id, created_at);
 `;
 
 export interface SessionMeta {
@@ -120,6 +127,10 @@ export interface GrantboundStore {
   listNewerCheckpointsForPath?(path: string, afterCreatedAt: string, excludeId?: string): Promise<FileCheckpoint[]>;
   listCheckpointsBySession?(sessionId: string): Promise<FileCheckpoint[]>;
   listCheckpoints?(options?: { path?: string; sessionId?: string; actorId?: string; limit?: number }): Promise<Array<Omit<FileCheckpoint, 'previousContent'>>>;
+  saveView?(view: AgentGeneratedView): Promise<void>;
+  listViews?(sessionId?: string): Promise<AgentGeneratedView[]>;
+  deleteView?(viewId: string): Promise<boolean>;
+  deleteViewsBySession?(sessionId: string): Promise<void>;
   close(): void;
 }
 
@@ -438,6 +449,7 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
       const existingMeta = await store.getSessionMeta(owner, runId);
       await client.query('delete from harness_sessions where subject = ? and run_id = ?', [owner, runId]);
       await client.query('delete from harness_session_meta where subject = ? and run_id = ?', [owner, runId]);
+      await client.query('delete from harness_views where session_id = ?', [runId]);
       return existingEvents.length > 0 || Boolean(existingMeta);
     },
 
@@ -721,6 +733,43 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
         gitHead: row.git_head ?? undefined,
         createdAt: row.created_at,
       }));
+    },
+
+    async saveView(view: AgentGeneratedView): Promise<void> {
+      await client.query(
+        `insert into harness_views(id, session_id, payload, created_at)
+         values(?, ?, ?, ?)
+         on conflict(id) do update set
+           session_id = excluded.session_id,
+           payload = excluded.payload,
+           created_at = excluded.created_at`,
+        [view.id, view.sessionId ?? null, JSON.stringify(view), view.createdAt || nowIso()],
+      );
+    },
+
+    async listViews(sessionId?: string): Promise<AgentGeneratedView[]> {
+      const sql = sessionId
+        ? 'select payload from harness_views where session_id = ? or session_id is null order by created_at asc, rowid asc'
+        : 'select payload from harness_views order by created_at asc, rowid asc';
+      const { rows } = await client.query<{ payload: string }>(sql, sessionId ? [sessionId] : []);
+      const out: AgentGeneratedView[] = [];
+      for (const row of rows) {
+        try {
+          out.push(JSON.parse(row.payload) as AgentGeneratedView);
+        } catch { /* ignore malformed row */ }
+      }
+      return out;
+    },
+
+    async deleteView(viewId: string): Promise<boolean> {
+      const { rows } = await client.query<{ id: string }>('select id from harness_views where id = ? limit 1', [viewId]);
+      if (rows.length === 0) return false;
+      await client.query('delete from harness_views where id = ?', [viewId]);
+      return true;
+    },
+
+    async deleteViewsBySession(sessionId: string): Promise<void> {
+      await client.query('delete from harness_views where session_id = ?', [sessionId]);
     },
 
     close(): void {

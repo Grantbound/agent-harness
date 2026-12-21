@@ -1,5 +1,5 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { apiJson, basenamePath, eventsToFeed, summarizeToolAction } from './api';
+import { apiFetch, apiJson, basenamePath, eventsToFeed, extractThinkBlocks, summarizeToolAction } from './api';
 import { ChatView } from './components/ChatView';
 import { Sidebar } from './components/Sidebar';
 import { WorkspaceModal, type WorkspaceModalMode } from './components/WorkspaceModal';
@@ -28,11 +28,13 @@ import type {
   ResourceDto,
   SecretMetaDto,
   SessionDetailDto,
+  SessionReverseResultDto,
   SessionSummaryDto,
   SettingsTab,
   SkillContentDto,
   StudioSettingsDto,
   SubagentDto,
+  TokenUsageDto,
   VarDto,
   WorkspaceFileContentDto,
   WorkspaceFileEntryDto,
@@ -84,6 +86,8 @@ export function App() {
   const [policyCatalog, setPolicyCatalog] = useState<PolicyCatalogEntryDto[]>([]);
   const [delegations, setDelegations] = useState<DelegationDto[]>([]);
   const [receipts, setReceipts] = useState<ReceiptDto[]>([]);
+  const [sessionReceipts, setSessionReceipts] = useState<ReceiptDto[]>([]);
+  const [sessionUsage, setSessionUsage] = useState<Record<string, TokenUsageDto>>({});
   const [receiptsTotal, setReceiptsTotal] = useState(0);
   const [receiptsHasMore, setReceiptsHasMore] = useState(false);
   const [resources, setResources] = useState<ResourceDto[]>([]);
@@ -141,7 +145,7 @@ export function App() {
   }, []);
 
   const reversibleIds = useMemo(
-    () => new Set(receipts.filter(r => r.reversibleBy && r.status === 'succeeded').map(r => r.id)),
+    () => new Set(receipts.filter(r => r.reversibleBy && r.status === 'succeeded' && !r.reversedAt).map(r => r.id)),
     [receipts],
   );
   const reversibleIdsRef = useRef<Set<string>>(reversibleIds);
@@ -189,6 +193,7 @@ export function App() {
       al,
       p,
       r,
+      sr,
       res,
       d,
       vw,
@@ -214,6 +219,9 @@ export function App() {
         total: 0,
         hasMore: false,
       }),
+      sid
+        ? safeFetch('session receipts', apiJson<{ receipts: ReceiptDto[] }>(`/api/receipts?sessionId=${encodeURIComponent(sid)}&limit=250`), { receipts: [] })
+        : Promise.resolve({ receipts: [] as ReceiptDto[] }),
       safeFetch('resources', apiJson<{ resources: ResourceDto[] }>('/api/resources'), { resources: [] }),
       safeFetch('delegations', apiJson<{ delegations: DelegationDto[] }>('/api/delegations'), { delegations: [] }),
       safeFetch('views', apiJson<{ views: AgentViewDto[] }>('/api/views'), { views: [] }),
@@ -260,6 +268,7 @@ export function App() {
       })),
     );
     setReceipts(nextReceipts.slice().reverse());
+    setSessionReceipts((sr.receipts ?? []).slice().reverse());
     setReceiptsTotal(r.total ?? nextReceipts.length);
     setReceiptsHasMore(Boolean(r.hasMore));
     setResources(res.resources ?? []);
@@ -284,10 +293,13 @@ export function App() {
   const refreshRuntimeState = useCallback(async (includePolicies = false) => {
     const sid = activeSessionRef.current;
     const viewQuery = sid ? `/api/view?sessionId=${encodeURIComponent(sid)}` : '/api/view';
-    const [sessRes, v, r, vw, ap, al] = await Promise.all([
+    const [sessRes, v, r, sr, vw, ap, al] = await Promise.all([
       apiJson<{ sessions: SessionSummaryDto[] }>('/api/sessions').catch(() => null),
       apiJson<AuthorizedViewDto>(viewQuery).catch(() => null),
       apiJson<{ receipts: ReceiptDto[]; total?: number; hasMore?: boolean }>('/api/receipts?limit=250').catch(() => null),
+      sid
+        ? apiJson<{ receipts: ReceiptDto[] }>(`/api/receipts?sessionId=${encodeURIComponent(sid)}&limit=250`).catch(() => null)
+        : Promise.resolve(null),
       apiJson<{ views: AgentViewDto[] }>('/api/views').catch(() => null),
       apiJson<{ approvals: PendingApproval[] }>('/api/approvals').catch(() => null),
       includePolicies ? apiJson<{ rules: AllowlistRuleDto[] }>('/api/allowlist').catch(() => null) : Promise.resolve(null),
@@ -298,6 +310,11 @@ export function App() {
       setReceipts((r.receipts ?? []).slice().reverse());
       setReceiptsTotal(r.total ?? (r.receipts ?? []).length);
       setReceiptsHasMore(Boolean(r.hasMore));
+    }
+    if (sr) {
+      setSessionReceipts((sr.receipts ?? []).slice().reverse());
+    } else if (!sid) {
+      setSessionReceipts([]);
     }
     if (vw) setViews(vw.views ?? []);
     if (ap) setApprovals(ap.approvals ?? []);
@@ -316,7 +333,10 @@ export function App() {
 
   const loadSession = useCallback(async (sessionId: string, knownReversible?: Set<string>) => {
     try {
-      const detail = await apiJson<SessionDetailDto>(`/api/sessions/${encodeURIComponent(sessionId)}`);
+      const [detail, sr] = await Promise.all([
+        apiJson<SessionDetailDto>(`/api/sessions/${encodeURIComponent(sessionId)}`),
+        apiJson<{ receipts: ReceiptDto[] }>(`/api/receipts?sessionId=${encodeURIComponent(sessionId)}&limit=250`).catch(() => null),
+      ]);
       activeSessionRef.current = sessionId;
       setActiveSessionId(sessionId);
       setSessionTitle(detail.title || 'New Chat');
@@ -324,6 +344,9 @@ export function App() {
       streamingTextRef.current = '';
       setStreamingText('');
       setStreamingReasoning('');
+      if (sr) {
+        setSessionReceipts((sr.receipts ?? []).slice().reverse());
+      }
       setFeed(eventsToFeed(detail.events, knownReversible ?? reversibleIdsRef.current));
       setNav('chat');
       setMobileSidebarOpen(false);
@@ -346,6 +369,8 @@ export function App() {
       setActiveSessionId(null);
       setSessionTitle('New Chat');
       setFeed([]);
+      setSessionReceipts([]);
+      setSessionUsage({});
       setStreamingText('');
       setStreamingReasoning('');
       setRunningSessions(new Set());
@@ -366,7 +391,7 @@ export function App() {
       const first = snap?.sessions[0];
       if (first) {
         const revSet = new Set(
-          (snap?.receipts ?? []).filter(r => r.reversibleBy && r.status === 'succeeded').map(r => r.id),
+          (snap?.receipts ?? []).filter(r => r.reversibleBy && r.status === 'succeeded' && !r.reversedAt).map(r => r.id),
         );
         await loadSession(first.runId, revSet);
       }
@@ -391,7 +416,7 @@ export function App() {
         const first = snap.sessions[0];
         if (first && !activeSessionRef.current) {
           const revSet = new Set(
-            snap.receipts.filter(r => r.reversibleBy && r.status === 'succeeded').map(r => r.id),
+            snap.receipts.filter(r => r.reversibleBy && r.status === 'succeeded' && !r.reversedAt).map(r => r.id),
           );
           await loadSession(first.runId, revSet);
         }
@@ -481,13 +506,18 @@ export function App() {
         } else if (msg.type === 'tool_start' && msg.sessionId === currentSid) {
           // Commit any assistant text emitted prior to this tool call so multi-turn text is preserved
           pendingTextDelta = '';
-          const pendingText = streamingTextRef.current.trim();
-          if (pendingText) {
+          const parsedPre = extractThinkBlocks(streamingTextRef.current);
+          if (parsedPre.text || parsedPre.reasoning) {
             streamingTextRef.current = '';
             setStreamingText('');
             setFeed(prev => [
               ...prev,
-              { id: `pre-tool-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, kind: 'assistant', text: pendingText },
+              {
+                id: `pre-tool-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                kind: 'assistant',
+                text: parsedPre.text,
+                ...(parsedPre.reasoning ? { reasoning: parsedPre.reasoning } : {}),
+              },
               {
                 id: `tool-${msg.callId}`,
                 kind: 'tool',
@@ -542,7 +572,7 @@ export function App() {
                       ? 'denied'
                       : 'failed',
                 receiptId: msg.receipt?.id,
-                reversible: Boolean(msg.receipt?.reversibleBy && msg.receipt?.status === 'succeeded'),
+                reversible: Boolean(msg.receipt?.reversibleBy && msg.receipt?.status === 'succeeded' && !msg.receipt?.reversedAt),
               };
               if (idx >= 0) {
                 const copy = [...prev];
@@ -561,8 +591,16 @@ export function App() {
         } else if (msg.type === 'approval_resolved') {
           setApprovals(prev => prev.filter(a => a.approval.requestId !== msg.requestId));
           scheduleRuntimeRefresh(true);
-        } else if (msg.type === 'view_emitted') {
-          setViews(prev => [...prev, msg.view]);
+        } else if (msg.type === 'view_emitted' && msg.view) {
+          setViews(prev => {
+            const idx = prev.findIndex(v => v.id === msg.view.id);
+            if (idx >= 0) {
+              const next = [...prev];
+              next[idx] = msg.view;
+              return next;
+            }
+            return [...prev, msg.view];
+          });
           scheduleRuntimeRefresh(false);
         } else if (msg.type === 'view_dismissed' && msg.viewId) {
           setViews(prev => prev.filter(v => v.id !== msg.viewId));
@@ -575,18 +613,41 @@ export function App() {
               next.delete(msg.sessionId);
               return next;
             });
+            const u = msg.result?.usage as Partial<TokenUsageDto> | undefined;
+            if (u && (typeof u.inputTokens === 'number' || typeof u.outputTokens === 'number')) {
+              setSessionUsage(prev => {
+                const cur = prev[msg.sessionId] ?? { inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
+                return {
+                  ...prev,
+                  [msg.sessionId]: {
+                    inputTokens: cur.inputTokens + (u.inputTokens ?? 0),
+                    outputTokens: cur.outputTokens + (u.outputTokens ?? 0),
+                    cachedTokens: cur.cachedTokens + (u.cachedTokens ?? 0),
+                  },
+                };
+              });
+            }
           }
           if (msg.sessionId === currentSid) {
             pendingTextDelta = '';
             pendingReasoningDelta = '';
-            const finalText = (typeof msg.result?.text === 'string' && msg.result.text.trim())
+            const rawFinal = (typeof msg.result?.text === 'string' && msg.result.text.trim())
               ? msg.result.text
-              : streamingTextRef.current.trim();
+              : streamingTextRef.current;
+            const parsedFinal = extractThinkBlocks(rawFinal);
             streamingTextRef.current = '';
             setStreamingText('');
             setStreamingReasoning('');
-            if (finalText) {
-              setFeed(prev => [...prev, { id: `fin-${Date.now()}`, kind: 'assistant', text: finalText }]);
+            if (parsedFinal.text || parsedFinal.reasoning) {
+              setFeed(prev => [
+                ...prev,
+                {
+                  id: `fin-${Date.now()}`,
+                  kind: 'assistant',
+                  text: parsedFinal.text,
+                  ...(parsedFinal.reasoning ? { reasoning: parsedFinal.reasoning } : {}),
+                },
+              ]);
             }
           }
           scheduleRuntimeRefresh(false);
@@ -704,6 +765,7 @@ export function App() {
     setDraftMode(defaultM);
     setChatMode(defaultM);
     setFeed([]);
+    setSessionReceipts([]);
     setStreamingText('');
     setStreamingReasoning('');
     setNav('chat');
@@ -867,7 +929,7 @@ export function App() {
         `/api/receipts/${encodeURIComponent(receiptId)}/reverse`,
         {
           method: 'POST',
-          ...(force ? { body: JSON.stringify({ force: true }) } : {}),
+          ...(force ? { headers: { 'content-type': 'application/json' }, body: JSON.stringify({ force: true }) } : {}),
         },
       );
       setFeed(prev =>
@@ -888,6 +950,53 @@ export function App() {
         }
       }
       reportError(err, 'Failed to undo change');
+    }
+  };
+
+  const handleReverseSession = async (sessionId: string, force = false): Promise<SessionReverseResultDto | null> => {
+    try {
+      const res = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/reverse`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ force }),
+      });
+      const data = await res.json().catch(() => ({})) as SessionReverseResultDto & { error?: string };
+      if (res.status === 409 && !force && Array.isArray(data.conflicts) && data.conflicts.length > 0) {
+        const conflictSummary = data.conflicts
+          .slice(0, 5)
+          .map(c => `• ${c.path ?? c.receiptId}: ${c.message}`)
+          .join('\n');
+        const extra = data.conflicts.length > 5 ? `\n(+${data.conflicts.length - 5} more)` : '';
+        if (window.confirm(`Session undo detected ${data.conflicts.length} conflict(s):\n\n${conflictSummary}${extra}\n\nForce undo all session file edits anyway?`)) {
+          return handleReverseSession(sessionId, true);
+        }
+        return data;
+      }
+      if (!res.ok) {
+        throw new Error(data.error ?? `Failed to undo session (${res.status})`);
+      }
+      const reversedIds = new Set((data.reversed ?? []).map(r => r.id));
+      if (reversedIds.size > 0) {
+        setFeed(prev => prev.map(item => (item.receiptId && reversedIds.has(item.receiptId) ? { ...item, reversible: false } : item)));
+      }
+      await refreshAll(sessionId);
+      const parts: string[] = [];
+      parts.push(
+        data.reversed.length > 0
+          ? `Undid ${data.reversed.length} file edit${data.reversed.length === 1 ? '' : 's'} in this chat.`
+          : 'No remaining reversible file edits in this chat.',
+      );
+      if (data.warnings?.length) {
+        parts.push('Git HEAD moved since some edits (working tree updated only).');
+      }
+      if (data.irreversibleActions?.length) {
+        parts.push(`${data.irreversibleActions.length} shell/script action${data.irreversibleActions.length === 1 ? '' : 's'} could not be automatically undone.`);
+      }
+      flashNotice(parts.join(' '));
+      return data;
+    } catch (err) {
+      reportError(err, 'Failed to undo session changes');
+      return null;
     }
   };
 
@@ -1115,6 +1224,16 @@ export function App() {
     return saved;
   };
 
+  const handleDeleteSkill = async (name: string) => {
+    try {
+      await apiJson(`/api/skills/${encodeURIComponent(name)}`, { method: 'DELETE' });
+      await refreshAll();
+    } catch (err) {
+      reportError(err, `Failed to delete skill ${name}`);
+      throw err;
+    }
+  };
+
   // Settings, Secrets, Vars
   const handleUpdateSettings = async (patch: Parameters<typeof SettingsPage>[0]['onUpdateSettings'] extends (p: infer P) => Promise<void> ? P : never) => {
     const updated = await apiJson<StudioSettingsDto>('/api/config', {
@@ -1316,15 +1435,18 @@ export function App() {
             streamingText={streamingText}
             streamingReasoning={streamingReasoning}
             approvals={approvals}
-            views={views}
+            views={views.filter(v => !v.sessionId || v.sessionId === activeSessionId)}
             humanView={humanView}
             receipts={receipts}
+            sessionReceipts={sessionReceipts}
+            sessionUsage={activeSessionId ? sessionUsage[activeSessionId] : undefined}
             onSendPrompt={handleSendPrompt}
             onCancelRun={handleCancelRun}
             onChangeChatMode={handleChangeChatMode}
             onRenameChat={title => (activeSessionId ? handleRenameSession(activeSessionId, title) : Promise.resolve())}
             onResolveApproval={handleResolveApproval}
             onReverseReceipt={handleReverseReceipt}
+            onReverseSession={handleReverseSession}
             onPrepareViewAction={handlePrepareViewAction}
             onRunViewAction={handleRunViewAction}
             onDismissView={handleDismissView}
@@ -1376,6 +1498,7 @@ export function App() {
               onDeleteSubagent={handleDeleteSubagent}
               onReadSkill={handleReadSkill}
               onSaveSkill={handleSaveSkill}
+              onDeleteSkill={handleDeleteSkill}
             />
           </Suspense>
         )}

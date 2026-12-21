@@ -21,11 +21,12 @@ self.addEventListener('fetch', event => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith('/api/') || url.pathname === '/mcp') return;
+  if (url.searchParams.has('token')) return;
 
   event.respondWith(
     fetch(req)
       .then(res => {
-        if (res.ok && res.type === 'basic') {
+        if (res.ok && res.type === 'basic' && !res.redirected) {
           const clone = res.clone();
           void caches.open(CACHE_NAME).then(cache => cache.put(req, clone));
         }

@@ -213,6 +213,23 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
         }
       }
       const parentApprovalCb = lookupActiveApprovalCallback(grantbound, ctxSessionId);
+      const emitSubProgress = (text: string, stream: 'stdout' | 'stderr' | 'status' = 'status') => {
+        if (!context.onProgress || !text) return;
+        context.onProgress({ stream, text });
+      };
+      const summarizeCallArg = (rawArgs: string): string => {
+        try {
+          const parsed = JSON.parse(rawArgs) as Record<string, unknown>;
+          if (typeof parsed.path === 'string' && parsed.path) return ` ${parsed.path}`;
+          if (typeof parsed.command === 'string' && parsed.command) {
+            const cmd = parsed.command.length > 60 ? `${parsed.command.slice(0, 60)}…` : parsed.command;
+            return `: ${cmd}`;
+          }
+          if (typeof parsed.pattern === 'string' && parsed.pattern) return ` "${parsed.pattern}"`;
+        } catch { /* ignore */ }
+        return '';
+      };
+      emitSubProgress(`[${name}] starting subagent run…\n`, 'status');
       const result = await runNamedSubagent({
         workspace,
         name,
@@ -226,9 +243,27 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
         maxTurns,
         parentSessionId: ctxSessionId ?? (typeof context.requestId === 'string' ? context.requestId : undefined),
         initialProvenance: context.provenance,
-        callbacks: parentApprovalCb ? { onApprovalRequired: parentApprovalCb } : undefined,
+        callbacks: {
+          ...(parentApprovalCb ? { onApprovalRequired: parentApprovalCb } : {}),
+          onTurnStart: turn => {
+            emitSubProgress(`[${name}] turn ${turn}\n`, 'status');
+          },
+          onToolStart: call => {
+            emitSubProgress(`[${name}] → ${call.name}${summarizeCallArg(call.arguments)}\n`, 'stdout');
+          },
+          onToolProgress: (_callId, chunk) => {
+            if (typeof chunk.text === 'string' && chunk.text.trim()) {
+              const snippet = chunk.text.length > 240 ? `${chunk.text.slice(0, 240)}…` : chunk.text;
+              emitSubProgress(`[${name}] ${snippet}${snippet.endsWith('\n') ? '' : '\n'}`, chunk.stream ?? 'stdout');
+            }
+          },
+          onToolEnd: (call, receipt) => {
+            emitSubProgress(`[${name}] ✓ ${call.name} (${receipt.status})\n`, 'stdout');
+          },
+        },
         signal: context.signal,
       });
+      emitSubProgress(`[${name}] finished in ${result.turns} turn(s) (${result.stopReason})\n`, 'status');
       return {
         name: result.name,
         subjectId: result.subjectId,

@@ -107,13 +107,57 @@ export function groupDateBucket(iso: string): string {
   return 'Earlier';
 }
 
+export function extractThinkBlocks(raw: string): { text: string; reasoning: string } {
+  if (!raw) return { text: '', reasoning: '' };
+  const thoughts: string[] = [];
+  let text = raw.replace(/<think>([\s\S]*?)<\/think>/gi, (_m, inner: string) => {
+    const clean = inner.trim();
+    if (clean) thoughts.push(clean);
+    return '';
+  });
+  // Handle unclosed <think> while streaming
+  const openIdx = text.toLowerCase().indexOf('<think>');
+  if (openIdx !== -1) {
+    const trailing = text.slice(openIdx + '<think>'.length).trim();
+    if (trailing) thoughts.push(trailing);
+    text = text.slice(0, openIdx);
+  }
+  // Handle stray closing </think> preamble
+  const closeIdx = text.toLowerCase().lastIndexOf('</think>');
+  if (closeIdx !== -1) {
+    const preamble = text.slice(0, closeIdx).trim();
+    if (preamble) thoughts.unshift(preamble);
+    text = text.slice(closeIdx + '</think>'.length);
+  }
+  return {
+    text: text.trim(),
+    reasoning: thoughts.join('\n\n').trim(),
+  };
+}
+
+export function formatTokenCount(count: number): string {
+  if (!Number.isFinite(count) || count <= 0) return '0';
+  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M`;
+  if (count >= 1_000) return `${(count / 1_000).toFixed(1)}k`;
+  return String(Math.round(count));
+}
+
 export function eventsToFeed(events: SessionEventDto[], reversibleReceiptIds: Set<string>): FeedItem[] {
   const out: FeedItem[] = [];
   events.forEach((ev, idx) => {
     if (ev.kind === 'user' && ev.text) {
       out.push({ id: `ev-u-${idx}`, kind: 'user', text: ev.text, at: ev.at });
     } else if (ev.kind === 'assistant' && ev.text) {
-      out.push({ id: `ev-a-${idx}`, kind: 'assistant', text: ev.text, at: ev.at });
+      const parsed = extractThinkBlocks(ev.text);
+      if (parsed.text || parsed.reasoning) {
+        out.push({
+          id: `ev-a-${idx}`,
+          kind: 'assistant',
+          text: parsed.text,
+          ...(parsed.reasoning ? { reasoning: parsed.reasoning } : {}),
+          at: ev.at,
+        });
+      }
     } else if (ev.kind === 'tool' && ev.name) {
       const argsStr = ev.input !== undefined ? JSON.stringify(ev.input, null, 2) : undefined;
       out.push({

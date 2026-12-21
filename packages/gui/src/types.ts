@@ -271,6 +271,12 @@ export interface StudioSettingsDto {
     baseUrl?: string;
     model?: string;
     cliPath?: string;
+    reasoningEffort?: string;
+    maxOutputTokens?: number;
+    contextWindow?: number;
+    maxTurns?: number;
+    postEditCommand?: string;
+    verifyOnStopCommand?: string;
     approvalMode?: ApprovalMode;
     osSandbox?: 'auto' | 'strict' | 'off';
     theme?: 'dark' | 'light';
@@ -282,6 +288,36 @@ export interface StudioSettingsDto {
   workspace: string;
   workspaceName: string;
   defaultMode: ApprovalMode;
+  effectiveOsSandbox?: 'auto' | 'strict' | 'off';
+}
+
+export interface TokenUsageDto {
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+}
+
+export interface SessionReverseResultDto {
+  ok: boolean;
+  sessionId: string;
+  reversed: ReceiptDto[];
+  conflicts: Array<{
+    receiptId: string;
+    path?: string;
+    code: string;
+    message: string;
+    newerReceiptIds?: string[];
+    gitBranchRecorded?: string;
+    gitBranchCurrent?: string;
+  }>;
+  warnings: Array<{
+    receiptId: string;
+    path?: string;
+    code: 'GIT_HEAD_CHANGED';
+    gitHeadBefore?: string;
+    gitHeadCurrent?: string;
+  }>;
+  irreversibleActions: Array<{ receiptId?: string; capability: string; at?: string }>;
 }
 
 export interface SecretMetaDto {
@@ -347,6 +383,7 @@ export interface ReceiptDto {
   capability: string;
   operation?: string;
   reversibleBy?: string;
+  reversedAt?: string;
   createdAt: string;
   decision: { reasonCode: string };
 }
@@ -422,6 +459,7 @@ export interface FeedItem {
   id: string;
   kind: 'user' | 'assistant' | 'tool' | 'error';
   text: string;
+  reasoning?: string;
   at?: string;
   toolName?: string;
   toolArgs?: string;

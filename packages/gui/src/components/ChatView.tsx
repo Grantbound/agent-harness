@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   apiFetch,
+  extractThinkBlocks,
   formatCapabilityLabel,
   formatRelativeTime,
+  formatTokenCount,
   suggestCommandPrefix,
 } from '../api';
 import {
@@ -23,6 +25,8 @@ import {
   type PendingApproval,
   type PreparedActionDto,
   type ReceiptDto,
+  type SessionReverseResultDto,
+  type TokenUsageDto,
   type VoiceConfigDto,
   type WorkspaceFileContentDto,
   type WorkspaceFileEntryDto,
@@ -64,6 +68,8 @@ interface ChatViewProps {
   views: AgentViewDto[];
   humanView: AuthorizedViewDto | null;
   receipts: ReceiptDto[];
+  sessionReceipts?: ReceiptDto[];
+  sessionUsage?: TokenUsageDto;
   onSendPrompt: (prompt: string) => Promise<void>;
   onCancelRun: () => Promise<void>;
   onChangeChatMode: (mode: ApprovalMode) => Promise<void>;
@@ -78,6 +84,7 @@ interface ChatViewProps {
     },
   ) => Promise<void>;
   onReverseReceipt: (receiptId: string) => Promise<void>;
+  onReverseSession?: (sessionId: string) => Promise<SessionReverseResultDto | null>;
   onPrepareViewAction?: (capability: string, input: Record<string, unknown>) => Promise<PreparedActionDto>;
   onRunViewAction: (
     capability: string,
@@ -296,6 +303,9 @@ const ToolActivityRow = React.memo(function ToolActivityRow({
   const [expanded, setExpanded] = useState(false);
   const status = item.toolStatus ?? 'succeeded';
   const toolOutBytes = expanded && item.toolOutput ? new TextEncoder().encode(item.toolOutput).length : 0;
+  const liveTail = !expanded && status === 'running' && item.toolOutput
+    ? item.toolOutput.trimEnd().split('\n').filter(Boolean).slice(-3).join('\n')
+    : '';
 
   return (
     <div className={`tool-row status-${status}`}>
@@ -318,6 +328,12 @@ const ToolActivityRow = React.memo(function ToolActivityRow({
         >
           <UndoIcon size={12} /> {undoing ? 'Undoing…' : 'Undo'}
         </button>
+      )}
+
+      {liveTail && (
+        <pre className="code tool-live-tail" style={{ margin: '6px 0 0', fontSize: '11px', opacity: 0.85 }}>
+          <code>{liveTail}</code>
+        </pre>
       )}
 
       {expanded && (
@@ -351,6 +367,33 @@ const ToolActivityRow = React.memo(function ToolActivityRow({
   );
 });
 
+const AssistantFeedBubble = React.memo(function AssistantFeedBubble({ item }: { item: FeedItem }) {
+  const [showThoughts, setShowThoughts] = useState(false);
+  return (
+    <div className="bubble-row assistant">
+      <div className="assistant-avatar">
+        <GrantboundLogo size={20} />
+      </div>
+      <div className="bubble assistant">
+        {item.reasoning && (
+          <div className="reasoning-block" style={{ marginBottom: item.text ? '8px' : 0 }}>
+            <button
+              type="button"
+              className="reasoning-toggle"
+              onClick={() => setShowThoughts(v => !v)}
+            >
+              {showThoughts ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
+              <span>Thought process</span>
+            </button>
+            {showThoughts && <pre className="reasoning-text">{item.reasoning}</pre>}
+          </div>
+        )}
+        {item.text && <MarkdownContent text={item.text} />}
+      </div>
+    </div>
+  );
+});
+
 export function ChatView({
   workspaceName,
   sessionId,
@@ -368,12 +411,15 @@ export function ChatView({
   views,
   humanView,
   receipts,
+  sessionReceipts,
+  sessionUsage,
   onSendPrompt,
   onCancelRun,
   onChangeChatMode,
   onRenameChat,
   onResolveApproval,
   onReverseReceipt,
+  onReverseSession,
   onPrepareViewAction,
   onRunViewAction,
   onDismissView,
@@ -388,10 +434,12 @@ export function ChatView({
   const [modeMenuOpen, setModeMenuOpen] = useState(false);
   const [modeInfoOpen, setModeInfoOpen] = useState(false);
   const [rightDrawer, setRightDrawer] = useState<'none' | 'activity' | 'files'>('none');
+  const [activityScope, setActivityScope] = useState<'session' | 'all'>('session');
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(sessionTitle);
   const [reasoningOpen, setReasoningOpen] = useState(false);
   const [undoingReceiptId, setUndoingReceiptId] = useState<string | null>(null);
+  const [undoingSession, setUndoingSession] = useState(false);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
 
   // Workspace Files Drawer state
@@ -741,6 +789,30 @@ export function ChatView({
     ? approvals.filter(a => a.sessionId === sessionId)
     : approvals;
 
+  const parsedStreaming = extractThinkBlocks(streamingText);
+  const combinedStreamingReasoning = [streamingReasoning, parsedStreaming.reasoning].filter(Boolean).join('\n\n');
+  const visibleStreamingText = parsedStreaming.text;
+
+  const effectiveSessionReceipts = sessionReceipts ?? [];
+  const activeDrawerReceipts = sessionId && activityScope === 'session' ? effectiveSessionReceipts : receipts;
+  const reversibleSessionCount = effectiveSessionReceipts.filter(
+    r => r.reversibleBy && r.status === 'succeeded' && !r.reversedAt,
+  ).length;
+  const usageTotal = sessionUsage ? sessionUsage.inputTokens + sessionUsage.outputTokens : 0;
+  const cachePct = sessionUsage && sessionUsage.inputTokens > 0 && sessionUsage.cachedTokens > 0
+    ? Math.round((sessionUsage.cachedTokens / sessionUsage.inputTokens) * 100)
+    : 0;
+
+  const handleUndoSessionClick = async () => {
+    if (!sessionId || !onReverseSession || undoingSession) return;
+    setUndoingSession(true);
+    try {
+      await onReverseSession(sessionId);
+    } finally {
+      setUndoingSession(false);
+    }
+  };
+
   const isEmpty = feed.length === 0 && !streamingText && !streamingReasoning && sessionApprovals.length === 0 && views.length === 0;
 
   return (
@@ -800,6 +872,18 @@ export function ChatView({
         </div>
 
         <div className="chat-header-right">
+          {usageTotal > 0 && sessionUsage && (
+            <span
+              className="header-pill mono"
+              title={`Tokens this chat: ${sessionUsage.inputTokens.toLocaleString()} input, ${sessionUsage.outputTokens.toLocaleString()} output${sessionUsage.cachedTokens ? `, ${sessionUsage.cachedTokens.toLocaleString()} cached (${cachePct}%)` : ''}`}
+            >
+              <span>
+                {formatTokenCount(sessionUsage.inputTokens)} in · {formatTokenCount(sessionUsage.outputTokens)} out
+                {cachePct > 0 ? ` · ${cachePct}% cache` : ''}
+              </span>
+            </span>
+          )}
+
           <button
             type="button"
             className={`header-pill ${modelConfigured ? '' : 'warn'}`}
@@ -830,7 +914,9 @@ export function ChatView({
           >
             <ActivityIcon size={14} />
             <span>Activity</span>
-            {receipts.length > 0 && <span className="pill-count">{receipts.length}</span>}
+            {(sessionId ? effectiveSessionReceipts.length : receipts.length) > 0 && (
+              <span className="pill-count">{sessionId ? effectiveSessionReceipts.length : receipts.length}</span>
+            )}
           </button>
         </div>
       </header>
@@ -844,7 +930,7 @@ export function ChatView({
                 <div className="setup-banner">
                   <div>
                     <strong>Connect a model to start coding</strong>
-                    <p>Add your OpenAI, Anthropic, or local Ollama/OpenRouter key in Settings. Keys are encrypted at rest in your Grantbound vault.</p>
+                    <p>Add your OpenAI, Anthropic, Gemini, OpenRouter, or local Ollama key in Settings. Keys are encrypted at rest in your Grantbound vault.</p>
                   </div>
                   <button type="button" className="btn primary" onClick={onOpenModelSettings}>
                     Configure Model
@@ -910,16 +996,7 @@ export function ChatView({
                         </div>
                       );
                     }
-                    return (
-                      <div key={item.id} className="bubble-row assistant">
-                        <div className="assistant-avatar">
-                          <GrantboundLogo size={20} />
-                        </div>
-                        <div className="bubble assistant">
-                          <MarkdownContent text={item.text} />
-                        </div>
-                      </div>
-                    );
+                    return <AssistantFeedBubble key={item.id} item={item} />;
                   })}
 
                   {views.map(v => (
@@ -941,7 +1018,7 @@ export function ChatView({
                     />
                   ))}
 
-                  {streamingReasoning && (
+                  {combinedStreamingReasoning && (
                     <div className="reasoning-block">
                       <button
                         type="button"
@@ -951,18 +1028,18 @@ export function ChatView({
                         {reasoningOpen ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
                         <span>Thinking…</span>
                       </button>
-                      {reasoningOpen && <pre className="reasoning-text">{streamingReasoning}</pre>}
+                      {reasoningOpen && <pre className="reasoning-text">{combinedStreamingReasoning}</pre>}
                     </div>
                   )}
 
-                  {(streamingText || isRunning) && (
+                  {(visibleStreamingText || isRunning) && (
                     <div className="bubble-row assistant">
                       <div className="assistant-avatar">
                         <GrantboundLogo size={20} />
                       </div>
                       <div className="bubble assistant">
-                        {streamingText ? (
-                          <MarkdownContent text={`${streamingText}▌`} />
+                        {visibleStreamingText ? (
+                          <MarkdownContent text={`${visibleStreamingText}▌`} />
                         ) : (
                           <span className="thinking-dots">Working…</span>
                         )}
@@ -1236,30 +1313,74 @@ export function ChatView({
               <strong>Activity &amp; Undo</strong>
               <button type="button" className="btn subtle" onClick={() => setRightDrawer('none')}>Close</button>
             </div>
+            <div className="drawer-toolbar" style={{ padding: '8px 12px', display: 'flex', flexDirection: 'column', gap: '8px', borderBottom: '1px solid var(--border, #2c2824)' }}>
+              {sessionId && (
+                <div className="segmented-control" role="tablist" aria-label="Activity scope">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activityScope === 'session'}
+                    className={activityScope === 'session' ? 'active' : ''}
+                    onClick={() => setActivityScope('session')}
+                  >
+                    This chat ({effectiveSessionReceipts.length})
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activityScope === 'all'}
+                    className={activityScope === 'all' ? 'active' : ''}
+                    onClick={() => setActivityScope('all')}
+                  >
+                    All workspace ({receipts.length})
+                  </button>
+                </div>
+              )}
+              {sessionId && onReverseSession && reversibleSessionCount > 0 && (
+                <button
+                  type="button"
+                  className="btn danger-outline full-w"
+                  disabled={undoingSession || Boolean(undoingReceiptId)}
+                  title="Atomically undo all file edits made in this chat in reverse order"
+                  onClick={() => void handleUndoSessionClick()}
+                >
+                  <UndoIcon size={12} />{' '}
+                  {undoingSession
+                    ? 'Undoing chat edits…'
+                    : `Undo all ${reversibleSessionCount} edit${reversibleSessionCount === 1 ? '' : 's'} in chat`}
+                </button>
+              )}
+            </div>
             <div className="drawer-scroll">
-              {receipts.length === 0 ? (
+              {activeDrawerReceipts.length === 0 ? (
                 <div className="sidebar-empty">
-                  No tool executions recorded yet. Every action leaves a signed Grantbound receipt here, and file edits can be undone with one click.
+                  {sessionId && activityScope === 'session'
+                    ? 'No tool executions recorded in this chat yet. Switch to "All workspace" to inspect earlier sessions.'
+                    : 'No tool executions recorded yet. Every action leaves a signed Grantbound receipt here, and file edits can be undone with one click.'}
                 </div>
               ) : (
-                receipts.slice(0, 40).map(rec => {
+                activeDrawerReceipts.slice(0, 40).map(rec => {
                   const busy = undoingReceiptId === rec.id;
+                  const canUndo = Boolean(rec.reversibleBy && rec.status === 'succeeded' && !rec.reversedAt);
                   return (
                     <div key={rec.id} className="activity-item">
                       <div className="activity-item-head">
                         <strong>{formatCapabilityLabel(rec.capability)}</strong>
-                        <span className={`badge ${rec.status === 'succeeded' ? 'allow' : 'danger'}`}>{rec.status}</span>
+                        <div className="row-actions">
+                          {rec.reversedAt && <span className="badge">reversed</span>}
+                          <span className={`badge ${rec.status === 'succeeded' ? 'allow' : 'danger'}`}>{rec.status}</span>
+                        </div>
                       </div>
                       <div className="activity-item-meta">
                         <span>{rec.decision.reasonCode}</span>
                         <span>·</span>
                         <span>{formatRelativeTime(rec.createdAt)}</span>
                       </div>
-                      {rec.reversibleBy && rec.status === 'succeeded' && (
+                      {canUndo && (
                         <button
                           type="button"
                           className="btn subtle full-w"
-                          disabled={Boolean(undoingReceiptId)}
+                          disabled={Boolean(undoingReceiptId) || undoingSession}
                           onClick={() => void handleUndoReceipt(rec.id)}
                         >
                           <UndoIcon size={12} /> {busy ? 'Undoing…' : 'Undo change'}

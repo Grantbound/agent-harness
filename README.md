@@ -123,6 +123,12 @@ sqlite3 .harness/grantbound.db \
 ### 6. Deny-by-Default MCP Connectors & Secret Scoping
 ![Grantbound Studio Connectors](docs/images/06-studio-connectors.png)
 
+### 7. Session-Scoped Activity & Atomic Undo All
+![Grantbound Studio Activity Drawer and Undo All](docs/images/07-studio-activity-undo.png)
+
+### 8. Skills Management & Least-Privilege Subagents
+![Grantbound Studio Skills and Subagents](docs/images/08-studio-memories-skills.png)
+
 ---
 
 ## Install & Download

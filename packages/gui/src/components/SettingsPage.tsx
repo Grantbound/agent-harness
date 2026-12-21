@@ -48,11 +48,49 @@ export interface SettingsUpdatePatch {
   baseUrl?: string;
   cliPath?: string;
   apiKey?: string;
+  reasoningEffort?: string;
+  maxOutputTokens?: number | null;
+  contextWindow?: number | null;
+  maxTurns?: number | null;
+  postEditCommand?: string;
+  verifyOnStopCommand?: string;
   approvalMode?: ApprovalMode;
   osSandbox?: 'auto' | 'strict' | 'off';
   theme?: 'dark' | 'light';
   voice?: VoiceConfigDto;
 }
+
+interface EndpointPreset {
+  id: string;
+  label: string;
+  baseUrl: string;
+  model: string;
+  hint: string;
+}
+
+const ENDPOINT_PRESETS: EndpointPreset[] = [
+  {
+    id: 'gemini',
+    label: 'Google Gemini',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    model: 'gemini-3.1-pro-preview',
+    hint: 'Native Gemini OpenAI-compatible API with thought_signature support',
+  },
+  {
+    id: 'openrouter',
+    label: 'OpenRouter',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    model: 'anthropic/claude-sonnet-4',
+    hint: 'Multi-provider gateway via OpenRouter',
+  },
+  {
+    id: 'ollama',
+    label: 'Local Ollama',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    model: 'qwen3-coder',
+    hint: 'Local loopback inference (no API key required)',
+  },
+];
 
 interface SettingsPageProps {
   activeTab: SettingsTab;
@@ -254,7 +292,14 @@ export function SettingsPage({
   const [cliPath, setCliPath] = useState('');
   const [apiKey, setApiKey] = useState('');
   const [defaultMode, setDefaultMode] = useState<ApprovalMode>('ask');
-  const [osSandbox, setOsSandbox] = useState<'auto' | 'strict' | 'off'>('off');
+  const [osSandbox, setOsSandbox] = useState<'auto' | 'strict' | 'off'>('auto');
+  const [reasoningEffort, setReasoningEffort] = useState('');
+  const [maxOutputTokens, setMaxOutputTokens] = useState('');
+  const [contextWindow, setContextWindow] = useState('');
+  const [maxTurns, setMaxTurns] = useState('');
+  const [postEditCommand, setPostEditCommand] = useState('');
+  const [verifyOnStopCommand, setVerifyOnStopCommand] = useState('');
+  const [showEngineTuning, setShowEngineTuning] = useState(false);
   const [savedToast, setSavedToast] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [modelTesting, setModelTesting] = useState(false);
@@ -344,7 +389,13 @@ export function SettingsPage({
       setBaseUrl(settings.config.baseUrl ?? '');
       setCliPath(settings.config.cliPath ?? '');
       setDefaultMode(settings.defaultMode ?? settings.config.approvalMode ?? 'ask');
-      setOsSandbox(settings.config.osSandbox ?? 'off');
+      setOsSandbox(settings.effectiveOsSandbox ?? settings.config.osSandbox ?? 'auto');
+      setReasoningEffort(settings.config.reasoningEffort ?? '');
+      setMaxOutputTokens(settings.config.maxOutputTokens ? String(settings.config.maxOutputTokens) : '');
+      setContextWindow(settings.config.contextWindow ? String(settings.config.contextWindow) : '');
+      setMaxTurns(settings.config.maxTurns !== undefined ? String(settings.config.maxTurns) : '');
+      setPostEditCommand(settings.config.postEditCommand ?? '');
+      setVerifyOnStopCommand(settings.config.verifyOnStopCommand ?? '');
     }
 
     const v = settings.config.voice;
@@ -481,6 +532,9 @@ export function SettingsPage({
   const handleSaveGeneral = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
+    const parsedMaxOut = maxOutputTokens.trim() ? Number(maxOutputTokens.trim()) : null;
+    const parsedCtx = contextWindow.trim() ? Number(contextWindow.trim()) : null;
+    const parsedMaxTurns = maxTurns.trim() ? Number(maxTurns.trim()) : null;
     try {
       await onUpdateSettings({
         provider,
@@ -488,6 +542,12 @@ export function SettingsPage({
         baseUrl: isCliProvider ? '' : baseUrl,
         cliPath: isCliProvider ? cliPath : '',
         ...(!isCliProvider && apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+        reasoningEffort: reasoningEffort.trim() || 'default',
+        maxOutputTokens: parsedMaxOut,
+        contextWindow: parsedCtx,
+        maxTurns: parsedMaxTurns,
+        postEditCommand: postEditCommand.trim(),
+        verifyOnStopCommand: verifyOnStopCommand.trim(),
         approvalMode: defaultMode,
         osSandbox,
       });
@@ -926,6 +986,28 @@ export function SettingsPage({
                   ))}
                 </div>
 
+                {!isCliProvider && (
+                  <div className="chip-row">
+                    <span className="muted-tiny">Quick providers:</span>
+                    {ENDPOINT_PRESETS.map(ep => (
+                      <button
+                        key={ep.id}
+                        type="button"
+                        title={ep.hint}
+                        className={`chip-btn ${provider === 'openai' && baseUrl === ep.baseUrl ? 'active' : ''}`}
+                        onClick={() => {
+                          generalDirtyRef.current = true;
+                          setProvider('openai');
+                          setBaseUrl(ep.baseUrl);
+                          setModel(ep.model);
+                        }}
+                      >
+                        {ep.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
                 {isCliProvider ? (
                   <>
                     <div className="callout-info">
@@ -974,7 +1056,7 @@ export function SettingsPage({
                       />
                     </label>
                     <label className="field">
-                      <span>Custom Base URL <em className="muted">(optional, e.g. Ollama / OpenRouter)</em></span>
+                      <span>Custom Base URL <em className="muted">(optional, e.g. Gemini / OpenRouter / Ollama)</em></span>
                       <input
                         value={baseUrl}
                         onChange={e => {
@@ -1011,11 +1093,115 @@ export function SettingsPage({
                         setOsSandbox(e.target.value as 'auto' | 'strict' | 'off');
                       }}
                     >
-                      <option value="off">Off (env scrubbing &amp; workspace jail only)</option>
-                      <option value="auto">Auto ({settings?.doctor.osSandbox ?? 'detect'})</option>
+                      <option value="auto">Auto ({settings?.doctor.osSandbox ?? 'detect'}) — Recommended</option>
                       <option value="strict">Strict (fail closed if OS sandbox unavailable)</option>
+                      <option value="off">Off (env scrubbing &amp; workspace jail only)</option>
                     </select>
                   </label>
+                </div>
+
+                <div className="field">
+                  <button
+                    type="button"
+                    className="collapse-header"
+                    onClick={() => setShowEngineTuning(v => !v)}
+                  >
+                    <div className="connector-title-wrap">
+                      {showEngineTuning ? <ChevronDownIcon size={14} /> : <ChevronRightIcon size={14} />}
+                      <strong>Engine Runtime &amp; Lifecycle Hooks</strong>
+                    </div>
+                    <span className="muted-tiny">Reasoning effort, token limits, turns, post-edit &amp; verify hooks</span>
+                  </button>
+                  {showEngineTuning && (
+                    <div className="form-stack" style={{ marginTop: '10px' }}>
+                      <div className="form-row-2">
+                        <label className="field">
+                          <span>Reasoning Effort <em className="muted">(OpenAI / Gemini reasoning models)</em></span>
+                          <select
+                            value={reasoningEffort || 'default'}
+                            onChange={e => {
+                              generalDirtyRef.current = true;
+                              setReasoningEffort(e.target.value === 'default' ? '' : e.target.value);
+                            }}
+                          >
+                            <option value="default">Default (provider automatic)</option>
+                            <option value="low">Low</option>
+                            <option value="medium">Medium</option>
+                            <option value="high">High</option>
+                            <option value="none">None / Off</option>
+                          </select>
+                        </label>
+                        <label className="field">
+                          <span>Max Turns per Message <em className="muted">(default 40; 0 = unbounded)</em></span>
+                          <input
+                            type="number"
+                            min={0}
+                            max={500}
+                            value={maxTurns}
+                            onChange={e => {
+                              generalDirtyRef.current = true;
+                              setMaxTurns(e.target.value);
+                            }}
+                            placeholder="40"
+                          />
+                        </label>
+                      </div>
+                      <div className="form-row-2">
+                        <label className="field">
+                          <span>Max Output Tokens <em className="muted">(optional)</em></span>
+                          <input
+                            type="number"
+                            min={256}
+                            max={262144}
+                            value={maxOutputTokens}
+                            onChange={e => {
+                              generalDirtyRef.current = true;
+                              setMaxOutputTokens(e.target.value);
+                            }}
+                            placeholder="Provider default"
+                          />
+                        </label>
+                        <label className="field">
+                          <span>Context Window Tokens <em className="muted">(scales compaction ceiling)</em></span>
+                          <input
+                            type="number"
+                            min={4096}
+                            max={4000000}
+                            value={contextWindow}
+                            onChange={e => {
+                              generalDirtyRef.current = true;
+                              setContextWindow(e.target.value);
+                            }}
+                            placeholder="128000"
+                          />
+                        </label>
+                      </div>
+                      <div className="form-row-2">
+                        <label className="field">
+                          <span>Post-Edit Hook Command <em className="muted">(runs through Grantbound after file edits)</em></span>
+                          <input
+                            value={postEditCommand}
+                            onChange={e => {
+                              generalDirtyRef.current = true;
+                              setPostEditCommand(e.target.value);
+                            }}
+                            placeholder="e.g. npm run check"
+                          />
+                        </label>
+                        <label className="field">
+                          <span>Verify-on-Stop Hook Command <em className="muted">(runs before agent finishes)</em></span>
+                          <input
+                            value={verifyOnStopCommand}
+                            onChange={e => {
+                              generalDirtyRef.current = true;
+                              setVerifyOnStopCommand(e.target.value);
+                            }}
+                            placeholder="e.g. npm test"
+                          />
+                        </label>
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 {modelTestResult && (
@@ -1931,6 +2117,7 @@ export function SettingsPage({
                         </div>
                         <div className="rule-card-meta">
                           <span className={`badge ${rec.status === 'succeeded' ? 'allow' : 'danger'}`}>{rec.status}</span>
+                          {rec.reversedAt && <span className="badge">reversed</span>}
                           <span className="badge mono">{rec.decision.reasonCode}</span>
                           <span className="muted-tiny">
                             actor={rec.actor.id}
@@ -1939,7 +2126,7 @@ export function SettingsPage({
                           </span>
                         </div>
                       </div>
-                      {rec.reversibleBy && rec.status === 'succeeded' && (
+                      {rec.reversibleBy && rec.status === 'succeeded' && !rec.reversedAt && (
                         <button
                           type="button"
                           className="btn subtle"

@@ -8,6 +8,7 @@ declare module 'electron' {
     name: string;
     isPackaged: boolean;
     dock?: { setIcon(image: string): void };
+    getVersion(): string;
     whenReady(): Promise<void>;
     quit(): void;
     exit(exitCode?: number): void;
@@ -26,7 +27,15 @@ declare module 'electron' {
     buildFromTemplate(template: MenuItemConstructorOptions[]): unknown;
     setApplicationMenu(menu: unknown): void;
   };
+  export interface Rectangle {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  }
   export interface BrowserWindowOptions {
+    x?: number;
+    y?: number;
     width?: number;
     height?: number;
     minWidth?: number;
@@ -51,6 +60,9 @@ declare module 'electron' {
     constructor(options?: BrowserWindowOptions);
     readonly webContents: WebContents;
     loadURL(url: string): Promise<void>;
+    getBounds(): Rectangle;
+    isMaximized(): boolean;
+    maximize(): void;
     isFocused(): boolean;
     isMinimized(): boolean;
     restore(): void;
@@ -58,13 +70,29 @@ declare module 'electron' {
     focus(): void;
     on(event: string, listener: (...args: unknown[]) => void): this;
     static getAllWindows(): BrowserWindow[];
+    static getFocusedWindow(): BrowserWindow | null;
   }
+  export const screen: {
+    getAllDisplays(): Array<{ workArea: Rectangle }>;
+  };
   export interface OpenDialogResult {
     canceled: boolean;
     filePaths: string[];
   }
   export const dialog: {
     showOpenDialog(window: BrowserWindow, options: { properties: string[]; title?: string }): Promise<OpenDialogResult>;
+    showMessageBox(
+      window: BrowserWindow,
+      options: {
+        type?: 'none' | 'info' | 'error' | 'question' | 'warning';
+        title?: string;
+        message: string;
+        detail?: string;
+        buttons?: string[];
+        defaultId?: number;
+        cancelId?: number;
+      },
+    ): Promise<{ response: number }>;
   };
   export interface IpcMainInvokeEvent {
     senderFrame?: { url?: string } | null;

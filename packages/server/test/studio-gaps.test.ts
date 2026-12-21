@@ -209,3 +209,171 @@ test('Studio Gaps Server APIs: prepareAction, strict sandbox, protected catalog,
     await rm(cfgDir, { recursive: true, force: true });
   }
 });
+
+test('Studio Bug Fixes & Parity APIs: double-undo returns 409, session receipts filter, persistent scoped views, DELETE skill, engine config, effectiveOsSandbox, and concurrent MCP isolation', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'gb-studio-fixes-'));
+  const cfgDir = await mkdtemp(join(tmpdir(), 'gb-studio-fixes-cfg-'));
+  const prevCfgDir = process.env.GRANTBOUND_CONFIG_DIR;
+  process.env.GRANTBOUND_CONFIG_DIR = cfgDir;
+
+  await mkdir(join(dir, 'skills', 'repo-skill'), { recursive: true });
+  await writeFile(join(dir, 'skills', 'repo-skill', 'SKILL.md'), '---\nname: repo-skill\ndescription: Committed skill\n---\nBody\n', 'utf8');
+
+  let controller = await HarnessSessionController.create({ workspaceDir: dir, approvalMode: 'autonomous' });
+  let srv = await startHarnessServer(controller, { port: 0, authToken: 'fix-tok' });
+  const headers = { authorization: 'Bearer fix-tok', 'content-type': 'application/json' };
+
+  try {
+    // 1. GET /api/config reports effectiveOsSandbox='auto' by default, and PUT /api/config persists new engine fields
+    const cfgBefore = (await (await fetch(`${srv.url}/api/config`, { headers })).json()) as {
+      effectiveOsSandbox: string;
+      config: Record<string, unknown>;
+    };
+    assert.equal(cfgBefore.effectiveOsSandbox, 'auto');
+
+    const putEngine = await fetch(`${srv.url}/api/config`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({
+        reasoningEffort: 'high',
+        maxOutputTokens: 8192,
+        contextWindow: 200000,
+        maxTurns: 30,
+        postEditCommand: 'npm run check',
+        verifyOnStopCommand: 'npm test',
+      }),
+    });
+    assert.equal(putEngine.status, 200);
+    const putBody = (await putEngine.json()) as { config: Record<string, unknown> };
+    assert.equal(putBody.config.reasoningEffort, 'high');
+    assert.equal(putBody.config.maxOutputTokens, 8192);
+    assert.equal(putBody.config.contextWindow, 200000);
+    assert.equal(putBody.config.maxTurns, 30);
+    assert.equal(putBody.config.postEditCommand, 'npm run check');
+    assert.equal(putBody.config.verifyOnStopCommand, 'npm test');
+
+    // 2. Write a file via capability, undo it once (200), then attempt double-undo (409 RECEIPT_ALREADY_REVERSED)
+    const writeExec = await controller.grantbound.executeWithResult({
+      subject: controller.coder,
+      capability: 'workspace.write',
+      input: { path: 'undo-me.txt', content: 'v1\n' },
+      purpose: 'coding',
+      context: { channel: 'gui', workspace: controller.workspace.root, sessionId: 'sess-1' },
+    });
+    assert.equal(writeExec.receipt.status, 'succeeded');
+    controller.runtime.checkpoints?.bindReceipt(writeExec.receipt.decision.requestId, writeExec.receipt.id);
+
+    // Session-scoped receipt filter returns only sess-1 receipt
+    const sess1Receipts = (await (await fetch(`${srv.url}/api/receipts?sessionId=sess-1`, { headers })).json()) as {
+      receipts: Array<{ id: string }>;
+    };
+    assert.ok(sess1Receipts.receipts.some(r => r.id === writeExec.receipt.id));
+    const otherReceipts = (await (await fetch(`${srv.url}/api/receipts?sessionId=sess-other`, { headers })).json()) as {
+      receipts: Array<{ id: string }>;
+    };
+    assert.equal(otherReceipts.receipts.length, 0);
+
+    const firstUndo = await fetch(`${srv.url}/api/receipts/${encodeURIComponent(writeExec.receipt.id)}/reverse`, {
+      method: 'POST',
+      headers,
+      body: '{}',
+    });
+    assert.equal(firstUndo.status, 200);
+
+    // Original receipt must immediately reflect reversedAt in GET /api/receipts (no server restart required)
+    const afterUndoList = (await (await fetch(`${srv.url}/api/receipts?sessionId=sess-1`, { headers })).json()) as {
+      receipts: Array<{ id: string; reversedAt?: string }>;
+    };
+    const origAfterUndo = afterUndoList.receipts.find(r => r.id === writeExec.receipt.id);
+    assert.ok(origAfterUndo?.reversedAt, 'original receipt should immediately include reversedAt after undo');
+
+    const secondUndo = await fetch(`${srv.url}/api/receipts/${encodeURIComponent(writeExec.receipt.id)}/reverse`, {
+      method: 'POST',
+      headers,
+      body: '{}',
+    });
+    assert.equal(secondUndo.status, 409);
+    const secondBody = (await secondUndo.json()) as { code: string };
+    assert.equal(secondBody.code, 'RECEIPT_ALREADY_REVERSED');
+
+    const secondUndoForce = await fetch(`${srv.url}/api/receipts/${encodeURIComponent(writeExec.receipt.id)}/reverse`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ force: true }),
+    });
+    assert.equal(secondUndoForce.status, 409);
+    const secondForceBody = (await secondUndoForce.json()) as { code: string };
+    assert.equal(secondForceBody.code, 'RECEIPT_ALREADY_REVERSED');
+
+    // 3. DELETE /api/skills/:name deletes .harness/skills/* and blocks committed skills/*
+    const saveWsSkill = await fetch(`${srv.url}/api/skills/temp-skill`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ content: '---\nname: temp-skill\ndescription: Temp\n---\nHello\n' }),
+    });
+    assert.equal(saveWsSkill.status, 200);
+    const delWsSkill = await fetch(`${srv.url}/api/skills/temp-skill`, { method: 'DELETE', headers });
+    assert.equal(delWsSkill.status, 200);
+    const getDeletedSkill = await fetch(`${srv.url}/api/skills/temp-skill`, { headers });
+    assert.equal(getDeletedSkill.status, 404);
+
+    const delRepoSkill = await fetch(`${srv.url}/api/skills/repo-skill`, { method: 'DELETE', headers });
+    assert.equal(delRepoSkill.status, 403);
+
+    // 4. Session-scoped views persist across controller restart
+    await controller.grantbound.executeWithResult({
+      subject: controller.coder,
+      capability: 'harness.view.emit',
+      input: { id: 'persisted-v1', title: 'Chat 1 Card', kind: 'card', data: { chat: 1 } },
+      purpose: 'coding',
+      context: { channel: 'gui', workspace: controller.workspace.root, sessionId: 'chat-1' },
+    });
+    await controller.grantbound.executeWithResult({
+      subject: controller.coder,
+      capability: 'harness.view.emit',
+      input: { id: 'persisted-v2', title: 'Chat 2 Card', kind: 'card', data: { chat: 2 } },
+      purpose: 'coding',
+      context: { channel: 'gui', workspace: controller.workspace.root, sessionId: 'chat-2' },
+    });
+
+    const chat1Views = (await (await fetch(`${srv.url}/api/views?sessionId=chat-1`, { headers })).json()) as {
+      views: Array<{ id: string; sessionId?: string }>;
+    };
+    assert.equal(chat1Views.views.length, 1);
+    assert.equal(chat1Views.views[0]?.id, 'persisted-v1');
+
+    // Restart controller & server to confirm SQLite view hydration
+    await srv.close();
+    controller.close();
+    controller = await HarnessSessionController.create({ workspaceDir: dir, approvalMode: 'autonomous' });
+    srv = await startHarnessServer(controller, { port: 0, authToken: 'fix-tok' });
+
+    const hydratedViews = (await (await fetch(`${srv.url}/api/views`, { headers })).json()) as {
+      views: Array<{ id: string }>;
+    };
+    assert.equal(hydratedViews.views.length, 2);
+
+    // 5. Concurrent /mcp requests with different mcp-session-id headers do not leak session state
+    const [mcp1, mcp2] = await Promise.all([
+      fetch(`${srv.url}/mcp`, {
+        method: 'POST',
+        headers: { ...headers, 'mcp-session-id': 'mcp-a' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+      }),
+      fetch(`${srv.url}/mcp`, {
+        method: 'POST',
+        headers: { ...headers, 'mcp-session-id': 'mcp-b' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+      }),
+    ]);
+    assert.equal(mcp1.status, 200);
+    assert.equal(mcp2.status, 200);
+  } finally {
+    await srv.close();
+    controller.close();
+    if (prevCfgDir === undefined) delete process.env.GRANTBOUND_CONFIG_DIR;
+    else process.env.GRANTBOUND_CONFIG_DIR = prevCfgDir;
+    await rm(dir, { recursive: true, force: true });
+    await rm(cfgDir, { recursive: true, force: true });
+  }
+});

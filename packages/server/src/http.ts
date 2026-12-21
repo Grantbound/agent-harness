@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile } from 'node:child_process';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -333,18 +334,21 @@ export async function startHarnessServer(
   let allowedHosts = new Set<string>();
 
   let controller = initialController;
-  let activeMcpSessionId: string | undefined;
+  const mcpSessionStorage = new AsyncLocalStorage<string | undefined>();
   const buildMcp = (ctrl: HarnessSessionController) =>
     createMCPServer({
       grantbound: ctrl.grantbound,
       name: 'agent-harness',
       authenticate: () => ctrl.coder,
-      resolveContext: (_req, _sub, clientCtx) => ({
-        ...clientCtx,
-        channel: 'mcp',
-        workspace: ctrl.workspace.root,
-        ...(activeMcpSessionId ? { sessionId: activeMcpSessionId } : {}),
-      }),
+      resolveContext: (_req, _sub, clientCtx) => {
+        const sid = mcpSessionStorage.getStore();
+        return {
+          ...clientCtx,
+          channel: 'mcp',
+          workspace: ctrl.workspace.root,
+          ...(sid ? { sessionId: sid } : {}),
+        };
+      },
     });
   let mcp = buildMcp(controller);
 
@@ -1106,6 +1110,12 @@ export async function startHarnessServer(
         const voice = body.voice && typeof body.voice === 'object' && !Array.isArray(body.voice)
           ? (body.voice as VoiceConfig)
           : undefined;
+        const parseOptionalNumberOrNull = (val: unknown): number | null | undefined => {
+          if (val === undefined) return undefined;
+          if (val === null || val === '') return null;
+          const n = typeof val === 'number' ? val : Number(val);
+          return Number.isFinite(n) ? n : Number.NaN;
+        };
         try {
           const settings = await controller.updateSettings({
             provider,
@@ -1113,6 +1123,12 @@ export async function startHarnessServer(
             baseUrl: typeof body.baseUrl === 'string' ? body.baseUrl : undefined,
             cliPath: typeof body.cliPath === 'string' ? body.cliPath : undefined,
             apiKey: typeof body.apiKey === 'string' ? body.apiKey : undefined,
+            reasoningEffort: typeof body.reasoningEffort === 'string' ? body.reasoningEffort : undefined,
+            maxOutputTokens: parseOptionalNumberOrNull(body.maxOutputTokens),
+            contextWindow: parseOptionalNumberOrNull(body.contextWindow),
+            maxTurns: parseOptionalNumberOrNull(body.maxTurns),
+            postEditCommand: typeof body.postEditCommand === 'string' ? body.postEditCommand : undefined,
+            verifyOnStopCommand: typeof body.verifyOnStopCommand === 'string' ? body.verifyOnStopCommand : undefined,
             approvalMode: typeof body.approvalMode === 'string' ? (body.approvalMode as ApprovalMode) : undefined,
             osSandbox: body.osSandbox === 'auto' || body.osSandbox === 'strict' || body.osSandbox === 'off' ? body.osSandbox : undefined,
             theme: body.theme === 'dark' || body.theme === 'light' ? body.theme : undefined,
@@ -1274,7 +1290,10 @@ export async function startHarnessServer(
         return;
       }
       if (method === 'GET' && path === '/api/receipts') {
-        const all = controller.listReceipts();
+        const filterSessionId = urlObj.searchParams.get('sessionId')?.trim() || undefined;
+        const all = filterSessionId
+          ? await controller.listReceiptsBySession(filterSessionId)
+          : controller.listReceipts();
         const rawLimit = urlObj.searchParams.get('limit');
         const rawOffset = urlObj.searchParams.get('offset');
         if (rawLimit !== null || rawOffset !== null) {
@@ -1300,6 +1319,15 @@ export async function startHarnessServer(
         const receiptId = safeDecodeParam(reverseMatch[1]!);
         const body = await readJsonBody(req);
         const force = body.force === true;
+        const existingReceipt = await controller.getReceipt(receiptId);
+        if (existingReceipt?.reversedAt) {
+          sendJson(req, res, 409, {
+            error: 'RECEIPT_ALREADY_REVERSED',
+            code: 'RECEIPT_ALREADY_REVERSED',
+            receipt: existingReceipt,
+          }, allowedOrigins);
+          return;
+        }
         const preflight = await controller.preflightReverseReceipt(receiptId, { force });
         if (
           !preflight.ok
@@ -1314,6 +1342,20 @@ export async function startHarnessServer(
           return;
         }
         const receipt = await controller.reverseReceipt(receiptId, { force });
+        if (receipt.status !== 'succeeded') {
+          const reasonCode = receipt.decision?.reasonCode || 'REVERSE_FAILED';
+          const statusCode = reasonCode === 'RECEIPT_ALREADY_REVERSED'
+            ? 409
+            : reasonCode === 'NOT_AUTHORIZED_TO_REVERSE' || receipt.status === 'denied'
+              ? 403
+              : 400;
+          sendJson(req, res, statusCode, {
+            error: reasonCode,
+            code: reasonCode,
+            receipt,
+          }, allowedOrigins);
+          return;
+        }
         sendJson(req, res, 200, {
           receipt,
           ...(preflight.gitHeadChanged
@@ -1428,9 +1470,20 @@ export async function startHarnessServer(
           }
           return;
         }
+        if (method === 'DELETE') {
+          try {
+            const deleted = await controller.deleteSkill(name);
+            sendJson(req, res, deleted ? 200 : 404, { deleted }, allowedOrigins);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'invalid skill';
+            sendJson(req, res, msg.startsWith('SKILL_DELETE_FORBIDDEN') ? 403 : 400, { error: msg }, allowedOrigins);
+          }
+          return;
+        }
       }
       if (method === 'GET' && path === '/api/views') {
-        sendJson(req, res, 200, { views: controller.listViews() }, allowedOrigins);
+        const filterSessionId = urlObj.searchParams.get('sessionId')?.trim() || undefined;
+        sendJson(req, res, 200, { views: controller.listViews(filterSessionId) }, allowedOrigins);
         return;
       }
       const viewDelMatch = path.match(/^\/api\/views\/([^/]+)$/);
@@ -1568,14 +1621,9 @@ export async function startHarnessServer(
       if (method === 'POST' && path === '/mcp') {
         const body = await readJsonBody(req);
         const headerSid = req.headers['x-grantbound-session'] ?? req.headers['mcp-session-id'];
-        const prevSid = activeMcpSessionId;
-        activeMcpSessionId = typeof headerSid === 'string' && headerSid.trim() ? headerSid.trim() : undefined;
-        try {
-          const response = await mcp.handle(body as unknown as MCPRequest);
-          sendJson(req, res, 200, response, allowedOrigins);
-        } finally {
-          activeMcpSessionId = prevSid;
-        }
+        const sid = typeof headerSid === 'string' && headerSid.trim() ? headerSid.trim() : undefined;
+        const response = await mcpSessionStorage.run(sid, () => mcp.handle(body as unknown as MCPRequest));
+        sendJson(req, res, 200, response, allowedOrigins);
         return;
       }
 

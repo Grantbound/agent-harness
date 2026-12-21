@@ -1,11 +1,11 @@
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { app, BrowserWindow, dialog, ipcMain, Menu, Notification, session, shell, type MenuItemConstructorOptions } from 'electron';
-import { loadUserConfig, type ApprovalMode } from '@grantbound/harness-engine';
+import { app, BrowserWindow, dialog, ipcMain, Menu, Notification, screen, session, shell, type MenuItemConstructorOptions } from 'electron';
+import { loadUserConfig, userConfigDir, type ApprovalMode } from '@grantbound/harness-engine';
 import {
   HarnessSessionController,
   startHarnessServer,
@@ -13,6 +13,76 @@ import {
 } from '@grantbound/harness-server';
 
 const here = dirname(fileURLToPath(import.meta.url));
+const RELEASES_API_URL = 'https://api.github.com/repos/Grantbound/agent-harness/releases/latest';
+const RELEASES_WEB_URL = 'https://github.com/Grantbound/agent-harness/releases/latest';
+
+interface SavedWindowState {
+  x?: number;
+  y?: number;
+  width: number;
+  height: number;
+  isMaximized?: boolean;
+}
+
+function windowStatePath(): string {
+  return join(userConfigDir(), 'desktop-window.json');
+}
+
+function loadSavedWindowState(): SavedWindowState {
+  const defaults: SavedWindowState = { width: 1360, height: 880 };
+  try {
+    const raw = readFileSync(windowStatePath(), 'utf8');
+    const parsed = JSON.parse(raw) as Partial<SavedWindowState>;
+    const width = typeof parsed.width === 'number' && Number.isFinite(parsed.width) ? Math.max(960, Math.round(parsed.width)) : defaults.width;
+    const height = typeof parsed.height === 'number' && Number.isFinite(parsed.height) ? Math.max(640, Math.round(parsed.height)) : defaults.height;
+    let x = typeof parsed.x === 'number' && Number.isFinite(parsed.x) ? Math.round(parsed.x) : undefined;
+    let y = typeof parsed.y === 'number' && Number.isFinite(parsed.y) ? Math.round(parsed.y) : undefined;
+    if (x !== undefined && y !== undefined) {
+      const displays = screen.getAllDisplays();
+      const visible = displays.some(({ workArea }) =>
+        x! < workArea.x + workArea.width - 80
+        && x! + width > workArea.x + 80
+        && y! < workArea.y + workArea.height - 80
+        && y! + height > workArea.y + 80,
+      );
+      if (!visible) {
+        x = undefined;
+        y = undefined;
+      }
+    }
+    return { width, height, x, y, isMaximized: Boolean(parsed.isMaximized) };
+  } catch {
+    return defaults;
+  }
+}
+
+function saveWindowState(win: BrowserWindow): void {
+  try {
+    const bounds = win.getBounds();
+    const state: SavedWindowState = {
+      x: bounds.x,
+      y: bounds.y,
+      width: Math.max(960, bounds.width),
+      height: Math.max(640, bounds.height),
+      isMaximized: win.isMaximized(),
+    };
+    const file = windowStatePath();
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    writeFileSync(file, `${JSON.stringify(state, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+  } catch {
+    // non-fatal if config dir is unwritable
+  }
+}
+
+function compareSemver(a: string, b: string): number {
+  const pa = a.replace(/^v/i, '').split('.').map(n => Number.parseInt(n, 10) || 0);
+  const pb = b.replace(/^v/i, '').split('.').map(n => Number.parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
 
 /**
  * Packaged macOS/Linux GUI apps inherit a minimal PATH (e.g. /usr/bin:/bin).
@@ -24,9 +94,9 @@ function hydrateShellPath(): void {
   const home = homedir();
   const candidates: string[] = [];
 
-  const shell = process.env.SHELL || (process.platform === 'darwin' ? '/bin/zsh' : '/bin/sh');
+  const shellPath = process.env.SHELL || (process.platform === 'darwin' ? '/bin/zsh' : '/bin/sh');
   try {
-    const out = execFileSync(shell, ['-ilc', 'printf "%s" "$PATH"'], {
+    const out = execFileSync(shellPath, ['-ilc', 'printf "%s" "$PATH"'], {
       encoding: 'utf8',
       timeout: 1500,
       stdio: ['ignore', 'pipe', 'ignore'],
@@ -96,7 +166,12 @@ let activeServer: HarnessHttpServer | undefined;
 let activeAuthToken: string | undefined;
 let currentWorkspace: string | undefined;
 let mainWindow: BrowserWindow | undefined;
+const openWindows = new Set<BrowserWindow>();
 let unsubNotifications: (() => void) | undefined;
+
+function activeTargetWindow(): BrowserWindow | undefined {
+  return BrowserWindow.getFocusedWindow() ?? mainWindow ?? [...openWindows][0];
+}
 
 function isTrustedStudioUrl(candidateUrl: string | undefined): boolean {
   if (!candidateUrl || !activeServer) return false;
@@ -119,16 +194,18 @@ function isSafeExternalUrl(candidateUrl: string): boolean {
 function attachApprovalNotifications(controller: HarnessSessionController): void {
   unsubNotifications?.();
   unsubNotifications = controller.subscribe(event => {
-    if (event.type === 'approval_required' && mainWindow && !mainWindow.isFocused() && Notification.isSupported()) {
+    const anyFocused = [...openWindows].some(w => w.isFocused());
+    if (event.type === 'approval_required' && !anyFocused && Notification.isSupported()) {
       const note = new Notification({
         title: 'Grantbound Approval Required',
         body: `${event.approval.capability.id} (${event.approval.preview.risk} risk)`,
       });
       note.on('click', () => {
-        if (!mainWindow) return;
-        if (mainWindow.isMinimized()) mainWindow.restore();
-        mainWindow.show();
-        mainWindow.focus();
+        const target = activeTargetWindow();
+        if (!target) return;
+        if (target.isMinimized()) target.restore();
+        target.show();
+        target.focus();
       });
       note.show();
     }
@@ -169,8 +246,10 @@ async function ensureWorkspaceBackend(workspaceDir: string): Promise<string> {
   return `${server.url}/?token=${authToken}`;
 }
 
-async function createMainWindow(initialWorkspace: string): Promise<void> {
-  const launchUrl = await ensureWorkspaceBackend(initialWorkspace);
+async function createStudioWindow(initialWorkspace: string, options: { offsetFrom?: BrowserWindow } = {}): Promise<BrowserWindow> {
+  const launchUrl = activeServer && activeAuthToken && options.offsetFrom
+    ? `${activeServer.url}/?token=${activeAuthToken}`
+    : await ensureWorkspaceBackend(initialWorkspace);
   const iconPath = resolveAppIconPath();
   if (iconPath && process.platform === 'darwin') {
     try {
@@ -179,9 +258,14 @@ async function createMainWindow(initialWorkspace: string): Promise<void> {
       // ignore if dock icon cannot be overridden
     }
   }
-  mainWindow = new BrowserWindow({
-    width: 1360,
-    height: 880,
+
+  const saved = loadSavedWindowState();
+  const offsetBounds = options.offsetFrom ? options.offsetFrom.getBounds() : undefined;
+  const win = new BrowserWindow({
+    x: offsetBounds ? offsetBounds.x + 28 : saved.x,
+    y: offsetBounds ? offsetBounds.y + 28 : saved.y,
+    width: offsetBounds ? offsetBounds.width : saved.width,
+    height: offsetBounds ? offsetBounds.height : saved.height,
     minWidth: 960,
     minHeight: 640,
     title: 'Grantbound Studio',
@@ -195,8 +279,32 @@ async function createMainWindow(initialWorkspace: string): Promise<void> {
     },
   });
 
+  if (!options.offsetFrom && saved.isMaximized) {
+    win.maximize();
+  }
+
+  let saveTimer: ReturnType<typeof setTimeout> | undefined;
+  const scheduleSaveBounds = () => {
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      saveTimer = undefined;
+      saveWindowState(win);
+    }, 300);
+  };
+  win.on('resize', scheduleSaveBounds);
+  win.on('move', scheduleSaveBounds);
+  win.on('maximize', scheduleSaveBounds);
+  win.on('unmaximize', scheduleSaveBounds);
+  win.on('close', () => {
+    if (saveTimer) clearTimeout(saveTimer);
+    saveWindowState(win);
+  });
+  win.on('focus', () => {
+    mainWindow = win;
+  });
+
   // M2: Restrict webContents navigation strictly to the active local Studio server origin
-  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+  win.webContents.on('will-navigate', (event, targetUrl) => {
     if (!isTrustedStudioUrl(targetUrl)) {
       event.preventDefault();
       if (isSafeExternalUrl(targetUrl)) {
@@ -206,22 +314,84 @@ async function createMainWindow(initialWorkspace: string): Promise<void> {
   });
 
   // M2: Deny new Electron windows; open validated external http(s) links in the OS browser
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+  win.webContents.setWindowOpenHandler(({ url }) => {
     if (isSafeExternalUrl(url)) {
       void shell.openExternal(url);
     }
     return { action: 'deny' };
   });
 
-  await mainWindow.loadURL(launchUrl);
-  mainWindow.on('closed', () => {
-    mainWindow = undefined;
+  openWindows.add(win);
+  mainWindow = win;
+  await win.loadURL(launchUrl);
+  win.on('closed', () => {
+    openWindows.delete(win);
+    if (mainWindow === win) {
+      mainWindow = [...openWindows][0];
+    }
   });
+  return win;
+}
+
+async function checkForUpdates(): Promise<void> {
+  const target = activeTargetWindow();
+  if (!target) return;
+  const currentVersion = app.getVersion();
+  try {
+    const res = await fetch(RELEASES_API_URL, {
+      headers: {
+        'user-agent': `Grantbound-Studio/${currentVersion}`,
+        accept: 'application/vnd.github+json',
+      },
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!res.ok) {
+      throw new Error(`GitHub Releases returned HTTP ${res.status}`);
+    }
+    const data = (await res.json()) as { tag_name?: string; html_url?: string; name?: string };
+    const latestTag = (data.tag_name ?? '').trim();
+    const releaseUrl = data.html_url && isSafeExternalUrl(data.html_url) ? data.html_url : RELEASES_WEB_URL;
+    if (latestTag && compareSemver(latestTag, currentVersion) > 0) {
+      const choice = await dialog.showMessageBox(target, {
+        type: 'info',
+        title: 'Update Available',
+        message: `Grantbound Studio ${latestTag} is available`,
+        detail: `You are currently running v${currentVersion}. Download the latest release from GitHub.`,
+        buttons: ['Download Release', 'Later'],
+        defaultId: 0,
+        cancelId: 1,
+      });
+      if (choice.response === 0) {
+        void shell.openExternal(releaseUrl);
+      }
+    } else {
+      await dialog.showMessageBox(target, {
+        type: 'info',
+        title: 'Up to Date',
+        message: `Grantbound Studio v${currentVersion} is up to date.`,
+        buttons: ['OK'],
+      });
+    }
+  } catch (err) {
+    const choice = await dialog.showMessageBox(target, {
+      type: 'warning',
+      title: 'Update Check Failed',
+      message: 'Could not check GitHub Releases for updates.',
+      detail: err instanceof Error ? err.message : String(err),
+      buttons: ['Open Releases Page', 'Close'],
+      defaultId: 1,
+      cancelId: 1,
+    });
+    if (choice.response === 0) {
+      void shell.openExternal(RELEASES_WEB_URL);
+    }
+  }
 }
 
 ipcMain.handle('grantbound:pick-directory', async (event, title?: unknown) => {
-  if (!mainWindow || !isTrustedStudioUrl(event.senderFrame?.url)) return null;
-  const result = await dialog.showOpenDialog(mainWindow, {
+  const targetWin = activeTargetWindow();
+  if (!targetWin || !isTrustedStudioUrl(event.senderFrame?.url)) return null;
+  const result = await dialog.showOpenDialog(targetWin, {
     title: typeof title === 'string' && title.trim() ? title.trim() : 'Select Folder',
     properties: ['openDirectory', 'createDirectory'],
   });
@@ -230,8 +400,9 @@ ipcMain.handle('grantbound:pick-directory', async (event, title?: unknown) => {
 });
 
 ipcMain.handle('grantbound:open-workspace', async event => {
-  if (!mainWindow || !isTrustedStudioUrl(event.senderFrame?.url)) return { canceled: true };
-  const result = await dialog.showOpenDialog(mainWindow, {
+  const targetWin = activeTargetWindow();
+  if (!targetWin || !isTrustedStudioUrl(event.senderFrame?.url)) return { canceled: true };
+  const result = await dialog.showOpenDialog(targetWin, {
     title: 'Select Workspace Directory',
     properties: ['openDirectory', 'createDirectory'],
   });
@@ -243,12 +414,13 @@ ipcMain.handle('grantbound:open-workspace', async event => {
     return { canceled: false, workspace: ctrl.workspace.root };
   }
   const launchUrl = await ensureWorkspaceBackend(target);
-  await mainWindow.loadURL(launchUrl);
+  await targetWin.loadURL(launchUrl);
   return { canceled: false, workspace: target };
 });
 
 ipcMain.handle('grantbound:switch-workspace', async (event, workspaceDir: unknown) => {
-  if (!mainWindow || !isTrustedStudioUrl(event.senderFrame?.url)) {
+  const targetWin = activeTargetWindow();
+  if (!targetWin || !isTrustedStudioUrl(event.senderFrame?.url)) {
     throw new Error('Unauthorized IPC origin');
   }
   if (typeof workspaceDir !== 'string' || !workspaceDir.trim()) {
@@ -264,7 +436,7 @@ ipcMain.handle('grantbound:switch-workspace', async (event, workspaceDir: unknow
     return { workspace: ctrl.workspace.root };
   }
   const launchUrl = await ensureWorkspaceBackend(target);
-  await mainWindow.loadURL(launchUrl);
+  await targetWin.loadURL(launchUrl);
   return { workspace: target };
 });
 
@@ -285,11 +457,12 @@ function resolveInitialWorkspace(): string {
   return cwd;
 }
 
-function setupApplicationMenu(): void {
+function setupApplicationMenu(initialWorkspace: string): void {
   const isMac = process.platform === 'darwin';
   const openFolderAction = async () => {
-    if (!mainWindow) return;
-    const result = await dialog.showOpenDialog(mainWindow, {
+    const targetWin = activeTargetWindow();
+    if (!targetWin) return;
+    const result = await dialog.showOpenDialog(targetWin, {
       title: 'Select Workspace Directory',
       properties: ['openDirectory', 'createDirectory'],
     });
@@ -300,7 +473,7 @@ function setupApplicationMenu(): void {
       currentWorkspace = ctrl.workspace.root;
     } else {
       const launchUrl = await ensureWorkspaceBackend(target);
-      await mainWindow.loadURL(launchUrl);
+      await targetWin.loadURL(launchUrl);
     }
   };
 
@@ -310,6 +483,10 @@ function setupApplicationMenu(): void {
           label: app.name,
           submenu: [
             { role: 'about' as const },
+            {
+              label: 'Check for Updates…',
+              click: () => { void checkForUpdates(); },
+            },
             { type: 'separator' as const },
             { role: 'hide' as const },
             { role: 'hideOthers' as const },
@@ -322,6 +499,13 @@ function setupApplicationMenu(): void {
     {
       label: 'File',
       submenu: [
+        {
+          label: 'New Window',
+          accelerator: 'CmdOrCtrl+Shift+N',
+          click: () => {
+            void createStudioWindow(currentWorkspace ?? initialWorkspace, { offsetFrom: activeTargetWindow() });
+          },
+        },
         {
           label: 'Open Folder…',
           accelerator: 'CmdOrCtrl+O',
@@ -365,22 +549,35 @@ function setupApplicationMenu(): void {
         { role: 'close' },
       ],
     },
+    {
+      label: 'Help',
+      submenu: [
+        {
+          label: 'Check for Updates…',
+          click: () => { void checkForUpdates(); },
+        },
+        {
+          label: 'Grantbound Documentation',
+          click: () => { void shell.openExternal('https://github.com/Grantbound/agent-harness'); },
+        },
+      ],
+    },
   ];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
 app.whenReady().then(async () => {
   hydrateShellPath();
-  setupApplicationMenu();
+  const initialWorkspace = resolveInitialWorkspace();
+  setupApplicationMenu(initialWorkspace);
   session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
     const url = webContents.getURL();
     callback(isTrustedStudioUrl(url) && permission === 'media');
   });
-  const initialWorkspace = resolveInitialWorkspace();
-  await createMainWindow(initialWorkspace);
+  await createStudioWindow(initialWorkspace);
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
-      void createMainWindow(currentWorkspace ?? initialWorkspace);
+      void createStudioWindow(currentWorkspace ?? initialWorkspace);
     }
   });
 });

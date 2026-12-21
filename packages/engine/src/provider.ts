@@ -559,11 +559,18 @@ export function resolveModelConfig(overrides?: Partial<ModelConfig>, workspaceRo
       ?? (saved.provider === 'anthropic' ? saved.apiKey : undefined)
       ?? vaultAnthropicKey;
     if (!apiKey) return undefined;
+    const rawAnthropicMaxOut = overrides?.maxTokens
+      ?? (process.env.GRANTBOUND_MAX_OUTPUT_TOKENS ? Number(process.env.GRANTBOUND_MAX_OUTPUT_TOKENS) : undefined)
+      ?? saved.maxOutputTokens;
+    const maxTokens = typeof rawAnthropicMaxOut === 'number' && Number.isFinite(rawAnthropicMaxOut) && rawAnthropicMaxOut > 0
+      ? Math.floor(rawAnthropicMaxOut)
+      : undefined;
     return {
       provider: 'anthropic',
       apiKey,
       baseUrl: overrides?.baseUrl ?? process.env.ANTHROPIC_BASE_URL ?? (saved.provider === 'anthropic' ? saved.baseUrl : undefined) ?? 'https://api.anthropic.com',
       model: overrides?.model ?? process.env.ANTHROPIC_MODEL ?? (saved.provider === 'anthropic' ? saved.model : undefined) ?? 'claude-opus-5-5',
+      ...(maxTokens ? { maxTokens } : {}),
     };
   }
   const baseUrl = overrides?.baseUrl ?? process.env.OPENAI_BASE_URL ?? (saved.provider !== 'anthropic' ? saved.baseUrl : undefined) ?? 'https://api.openai.com/v1';
@@ -575,8 +582,10 @@ export function resolveModelConfig(overrides?: Partial<ModelConfig>, workspaceRo
     ?? vaultOpenAiKey
     ?? (isLoopback ? 'local' : undefined);
   if (!apiKey) return undefined;
-  const reasoningEffort = overrides?.reasoningEffort ?? process.env.GRANTBOUND_REASONING_EFFORT ?? process.env.OPENAI_REASONING_EFFORT;
-  const rawMaxOut = overrides?.maxTokens ?? (process.env.GRANTBOUND_MAX_OUTPUT_TOKENS ? Number(process.env.GRANTBOUND_MAX_OUTPUT_TOKENS) : undefined);
+  const reasoningEffort = overrides?.reasoningEffort ?? process.env.GRANTBOUND_REASONING_EFFORT ?? process.env.OPENAI_REASONING_EFFORT ?? saved.reasoningEffort;
+  const rawMaxOut = overrides?.maxTokens
+    ?? (process.env.GRANTBOUND_MAX_OUTPUT_TOKENS ? Number(process.env.GRANTBOUND_MAX_OUTPUT_TOKENS) : undefined)
+    ?? saved.maxOutputTokens;
   const maxTokens = typeof rawMaxOut === 'number' && Number.isFinite(rawMaxOut) && rawMaxOut > 0 ? Math.floor(rawMaxOut) : undefined;
   return {
     apiKey,
