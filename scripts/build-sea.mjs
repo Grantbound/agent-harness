@@ -15,7 +15,7 @@ if (!existsSync(bundleFile)) {
   process.exit(1);
 }
 
-const seaDir = resolve(root, 'dist', 'sea');
+const seaDir = resolve(process.env.GRANTBOUND_SEA_OUT_DIR || resolve(root, 'dist', 'sea'));
 await mkdir(seaDir, { recursive: true });
 
 const seaConfigPath = resolve(seaDir, 'sea-config.json');
@@ -23,6 +23,13 @@ const seaEntryPath = resolve(seaDir, 'sea-entry.cjs');
 const blobPath = resolve(seaDir, 'sea-prep.blob');
 const binName = process.platform === 'win32' ? 'grantbound.exe' : 'grantbound';
 const outBin = resolve(seaDir, binName);
+const targetNodeBin = process.env.GRANTBOUND_SEA_NODE_BIN
+  ? resolve(process.env.GRANTBOUND_SEA_NODE_BIN)
+  : process.execPath;
+if (!existsSync(targetNodeBin)) {
+  console.error(`Target Node binary not found: ${targetNodeBin}`);
+  process.exit(1);
+}
 
 // Node 22 SEA executes a CJS entry point; load our ESM bundle from embedded SEA assets via a data: URL.
 const seaEntrySource = `'use strict';
@@ -64,7 +71,7 @@ await writeFile(
 const prep = spawnSync(process.execPath, ['--experimental-sea-config', seaConfigPath], { stdio: 'inherit' });
 if (prep.status !== 0) process.exit(prep.status ?? 1);
 
-await copyFile(process.execPath, outBin);
+await copyFile(targetNodeBin, outBin);
 if (process.platform === 'darwin') {
   const rmSig = spawnSync('codesign', ['--remove-signature', outBin], { stdio: 'inherit' });
   if (rmSig.status !== 0) {

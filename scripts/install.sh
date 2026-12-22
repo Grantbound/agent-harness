@@ -192,7 +192,7 @@ fi
 
 echo ""
 if [ "$INSTALLED_MODE" = "native" ]; then
-  echo "Installed Grantbound v${VERSION} (native standalone binary — includes Node 22+ runtime)!"
+  echo "Installed Grantbound v${VERSION} (native standalone binary - includes Node 22+ runtime)!"
 else
   echo "Installed Grantbound v${VERSION} (JS bundle using ${NODE_BIN})!"
 fi

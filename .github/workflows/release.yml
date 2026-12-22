@@ -17,10 +17,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Note: darwin-arm64 CLI SEA is built inside build-desktop (macos-15) so each
-          # release only requires a single macOS arm64 hosted runner.
-          - os: macos-15-intel
-            target: darwin-x64
+          # Note: darwin-x64 and darwin-arm64 CLI SEAs are both built inside build-desktop
+          # (macos-15-intel) so each release needs only a single Intel macOS runner and never
+          # stalls on GitHub's macOS arm64 runner capacity queue.
           - os: ubuntu-24.04
             target: linux-x64
           - os: windows-latest
@@ -83,12 +82,15 @@ jobs:
           if-no-files-found: error
 
   build-desktop:
-    name: "${{ matrix.os == 'macos-15' && 'Studio Desktop + CLI SEA (macos-15)' || format('Studio Desktop ({0})', matrix.os) }}"
+    name: "${{ matrix.os == 'macos-15-intel' && 'Studio Desktop + CLI SEAs (macOS arm64 & x64)' || format('Studio Desktop ({0})', matrix.os) }}"
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, ubuntu-24.04, windows-latest]
+        # Use macos-15-intel (fast availability) to cross-build & notarize BOTH arm64 and x64
+        # Studio Desktop DMGs/ZIPs and BOTH darwin-x64 and darwin-arm64 CLI SEAs without ever
+        # hitting GitHub's macos-15 arm64 runner capacity timeouts.
+        os: [macos-15-intel, ubuntu-24.04, windows-latest]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -98,25 +100,52 @@ jobs:
           node-version: '22'
       - run: npm ci --allow-git=all
       - run: npm run build:all
-      - name: Run test suite (macOS arm64)
+      - name: Run test suite (macOS)
         if: runner.os == 'macOS'
         run: npm test
-      - name: Build, smoke-test & package CLI SEA (darwin-arm64)
+      - name: Build, verify & package CLI SEAs (darwin-x64 + darwin-arm64)
         if: runner.os == 'macOS'
         run: |
+          set -euo pipefail
           npm run bundle:cli
+
+          # 1. Native darwin-x64 SEA (smoke-tested directly on this macOS runner)
           npm run build:sea
           cp -r dist/bundle/gui dist/sea/gui
           ./dist/sea/grantbound --version
           ./dist/sea/grantbound doctor --json | node -e "const r=JSON.parse(require('fs').readFileSync(0,'utf8')); if(!r.ok||!r.nodeOk||!r.sqliteOk||!r.guiBundleFound){console.error(r);process.exit(1);}"
           mkdir -p dist/release
-          tar -czf dist/release/grantbound-darwin-arm64.tar.gz -C dist/sea grantbound gui
-      - name: Upload CLI SEA artifact (darwin-arm64)
+          tar -czf dist/release/grantbound-darwin-x64.tar.gz -C dist/sea grantbound gui
+
+          # 2. Cross-arch darwin-arm64 SEA (injects identical arch-independent SEA blob into SHA-256-verified official Node.js darwin-arm64 binary)
+          NODE_VER="$(node -v)"
+          NODE_TAR="node-${NODE_VER}-darwin-arm64.tar.gz"
+          TMP_NODE="$(mktemp -d)"
+          curl -fsSL "https://nodejs.org/dist/${NODE_VER}/SHASUMS256.txt" -o "${TMP_NODE}/SHASUMS256.txt"
+          curl -fsSL "https://nodejs.org/dist/${NODE_VER}/${NODE_TAR}" -o "${TMP_NODE}/${NODE_TAR}"
+          EXPECTED_SHA="$(awk -v f="${NODE_TAR}" '$2 == f { print $1; exit }' "${TMP_NODE}/SHASUMS256.txt")"
+          ACTUAL_SHA="$(shasum -a 256 "${TMP_NODE}/${NODE_TAR}" | awk '{ print $1 }')"
+          if [ -z "$EXPECTED_SHA" ] || [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
+            echo "Node.js darwin-arm64 SHA-256 verification failed: expected=${EXPECTED_SHA} actual=${ACTUAL_SHA}" >&2
+            exit 1
+          fi
+          tar -xzf "${TMP_NODE}/${NODE_TAR}" -C "${TMP_NODE}" "node-${NODE_VER}-darwin-arm64/bin/node"
+          GRANTBOUND_SEA_NODE_BIN="${TMP_NODE}/node-${NODE_VER}-darwin-arm64/bin/node" \
+            GRANTBOUND_SEA_OUT_DIR="dist/sea-arm64" \
+            npm run build:sea
+          file dist/sea-arm64/grantbound | grep -q "arm64"
+          codesign --verify --strict --verbose=2 dist/sea-arm64/grantbound
+          cp -r dist/bundle/gui dist/sea-arm64/gui
+          tar -czf dist/release/grantbound-darwin-arm64.tar.gz -C dist/sea-arm64 grantbound gui
+          rm -rf "${TMP_NODE}"
+      - name: Upload CLI SEA artifacts (darwin-x64 & darwin-arm64)
         if: runner.os == 'macOS'
         uses: actions/upload-artifact@v4
         with:
-          name: cli-darwin-arm64
-          path: dist/release/grantbound-darwin-arm64.tar.gz
+          name: cli-darwin
+          path: |
+            dist/release/grantbound-darwin-x64.tar.gz
+            dist/release/grantbound-darwin-arm64.tar.gz
           if-no-files-found: error
       - run: npm install --no-save --allow-git=all electron@35.0.0 electron-builder@26.18.0
       - name: Prepare Apple notarization API key (macOS)
