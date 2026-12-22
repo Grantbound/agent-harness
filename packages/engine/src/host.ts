@@ -1,7 +1,7 @@
 import './sqlite-warning.js';
 import { randomBytes } from 'node:crypto';
 import { denyByDefault, subject, type Grantbound, type ReceiptSink, type Subject } from '@grantbound/core';
-import { CheckpointManager } from './checkpoints.js';
+import { CheckpointManager, type CheckpointManagerOptions } from './checkpoints.js';
 import type { GrantboundStore } from './grantbound-store.js';
 import {
   allowCapabilitiesFor,
@@ -46,6 +46,7 @@ export interface CreateHarnessCupOptions {
   approvalMode?: ApprovalMode;
   confirmationKey?: string;
   osSandbox?: 'auto' | 'strict' | 'off';
+  checkpointOptions?: CheckpointManagerOptions;
 }
 
 export function createHarnessCup(
@@ -61,7 +62,7 @@ export function createHarnessCup(
   const store = opts.store ?? legacyStore;
   const receipts = opts.receipts ?? store?.receiptSink;
   const confirmationKey = opts.confirmationKey ?? store?.getOrCreateConfirmationKey?.() ?? randomBytes(32).toString('hex');
-  const checkpoints = new CheckpointManager(store);
+  const checkpoints = new CheckpointManager(store, opts.checkpointOptions);
   const secrets = opts.secrets ?? new SecretManager(workspace.root);
   const approvalMode = opts.approvalMode ?? 'autonomous';
 

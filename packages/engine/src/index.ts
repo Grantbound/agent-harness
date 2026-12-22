@@ -74,9 +74,16 @@ export {
 } from './provider.js';
 export {
   CheckpointManager,
+  DEFAULT_MAX_CHECKPOINT_TOTAL_BYTES,
+  DEFAULT_MAX_CHECKPOINT_FILE_BYTES,
+  EXPIRED_CHECKPOINT_CONTENT,
+  isNonForceablePreflightCode,
   readWorkspaceGitState,
   hashFileContent,
   type WorkspaceGitState,
+  type CheckpointManagerOptions,
+  type CheckpointSnapshotStatus,
+  type CheckpointPreflightErrorCode,
   type FileCheckpoint,
   type CheckpointCaptureMeta,
   type CheckpointPreflightResult,

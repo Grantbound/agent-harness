@@ -993,6 +993,12 @@ export function App() {
           .map(c => `• ${c.path ?? c.receiptId}: ${c.message}`)
           .join('\n');
         const extra = data.conflicts.length > 5 ? `\n(+${data.conflicts.length - 5} more)` : '';
+        const hasNonForceable = data.conflicts.some(
+          c => c.code === 'CHECKPOINT_EXPIRED' || c.code === 'CHECKPOINT_TOO_LARGE' || c.code === 'CHECKPOINT_NOT_FOUND',
+        );
+        if (hasNonForceable) {
+          throw new Error(`Session undo cannot continue because one or more snapshots are unavailable:\n${conflictSummary}${extra}`);
+        }
         if (window.confirm(`Session undo detected ${data.conflicts.length} conflict(s):\n\n${conflictSummary}${extra}\n\nForce undo all session file edits anyway?`)) {
           return handleReverseSession(sessionId, true);
         }

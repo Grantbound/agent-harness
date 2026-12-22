@@ -1,9 +1,20 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { lstat, unlink } from 'node:fs/promises';
+import { lstat, stat, unlink } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import type { GrantboundStore } from './grantbound-store.js';
 import type { Workspace } from './workspace.js';
+
+export const DEFAULT_MAX_CHECKPOINT_TOTAL_BYTES = 100 * 1024 * 1024;
+export const DEFAULT_MAX_CHECKPOINT_FILE_BYTES = 5 * 1024 * 1024;
+export const EXPIRED_CHECKPOINT_CONTENT = 'expired';
+
+export type CheckpointSnapshotStatus = 'stored' | 'none' | 'expired' | 'too_large' | 'reversed';
+
+export interface CheckpointManagerOptions {
+  maxTotalBytes?: number;
+  maxFileBytes?: number;
+}
 
 export interface WorkspaceGitState {
   isGitRepo: boolean;
@@ -17,6 +28,8 @@ export interface FileCheckpoint {
   path: string;
   existed: boolean;
   previousContent?: string;
+  snapshotStatus?: CheckpointSnapshotStatus;
+  previousBytes?: number;
   afterHash?: string;
   actorId?: string;
   sessionId?: string;
@@ -38,9 +51,30 @@ export interface CheckpointRevertOptions {
   reversedReceiptIds?: Set<string>;
 }
 
+export type CheckpointPreflightErrorCode =
+  | 'CHECKPOINT_NOT_FOUND'
+  | 'CHECKPOINT_EXPIRED'
+  | 'CHECKPOINT_TOO_LARGE'
+  | 'CHECKPOINT_GIT_BRANCH_MISMATCH'
+  | 'CHECKPOINT_STALE_CONTENT'
+  | 'REFUSE_UNLINK_SYMLINK'
+  | 'REFUSE_UNLINK_DIRECTORY';
+
+const NON_FORCEABLE_PREFLIGHT_CODES = new Set<string>([
+  'CHECKPOINT_NOT_FOUND',
+  'CHECKPOINT_EXPIRED',
+  'CHECKPOINT_TOO_LARGE',
+  'REFUSE_UNLINK_SYMLINK',
+  'REFUSE_UNLINK_DIRECTORY',
+]);
+
+export function isNonForceablePreflightCode(code: string | undefined): boolean {
+  return Boolean(code && NON_FORCEABLE_PREFLIGHT_CODES.has(code));
+}
+
 export interface CheckpointPreflightResult {
   ok: boolean;
-  code?: 'CHECKPOINT_NOT_FOUND' | 'CHECKPOINT_GIT_BRANCH_MISMATCH' | 'CHECKPOINT_STALE_CONTENT' | 'REFUSE_UNLINK_SYMLINK' | 'REFUSE_UNLINK_DIRECTORY';
+  code?: CheckpointPreflightErrorCode;
   message?: string;
   checkpoint?: FileCheckpoint;
   gitBranchRecorded?: string;
@@ -155,8 +189,13 @@ const MAX_MEMORY_CHECKPOINTS = 200;
 export class CheckpointManager {
   private readonly byKey = new Map<string, FileCheckpoint>();
   private readonly byReceipt = new Map<string, string>();
+  readonly maxTotalBytes: number;
+  readonly maxFileBytes: number;
 
-  constructor(private readonly store?: GrantboundStore) {}
+  constructor(private readonly store?: GrantboundStore, options?: CheckpointManagerOptions) {
+    this.maxTotalBytes = Math.max(0, Math.floor(options?.maxTotalBytes ?? DEFAULT_MAX_CHECKPOINT_TOTAL_BYTES));
+    this.maxFileBytes = Math.max(0, Math.floor(options?.maxFileBytes ?? DEFAULT_MAX_CHECKPOINT_FILE_BYTES));
+  }
 
   private trimMemoryCache(): void {
     // Only evict from RAM when a durable SQLite store is attached so lookup() can still hydrate from disk
@@ -171,23 +210,77 @@ export class CheckpointManager {
     }
   }
 
+  private pruneMemoryBudget(excludeId?: string): string[] {
+    let total = 0;
+    for (const cp of this.byKey.values()) {
+      if (cp.snapshotStatus === 'stored') {
+        total += cp.previousBytes ?? (cp.previousContent !== undefined ? Buffer.byteLength(cp.previousContent, 'utf8') : 0);
+      }
+    }
+    if (total <= this.maxTotalBytes) return [];
+
+    const candidates = [...this.byKey.values()]
+      .filter(cp => cp.snapshotStatus === 'stored' && cp.id !== excludeId)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+
+    const expiredIds: string[] = [];
+    for (const cp of candidates) {
+      if (total <= this.maxTotalBytes) break;
+      const bytes = cp.previousBytes ?? (cp.previousContent !== undefined ? Buffer.byteLength(cp.previousContent, 'utf8') : 0);
+      cp.previousContent = EXPIRED_CHECKPOINT_CONTENT;
+      cp.previousBytes = 0;
+      cp.snapshotStatus = 'expired';
+      expiredIds.push(cp.id);
+      total = Math.max(0, total - bytes);
+    }
+    return expiredIds;
+  }
+
   async captureBeforeWrite(
     workspace: Workspace,
     requestId: string,
     relPath: string,
     meta?: CheckpointCaptureMeta,
   ): Promise<FileCheckpoint> {
-    // Validate workspace containment BEFORE attempting readText so traversal paths immediately throw
+    // Validate workspace containment BEFORE attempting stat/readText so traversal paths immediately throw
     workspace.resolvePath(relPath);
     let existed = true;
     let previousContent: string | undefined;
+    let snapshotStatus: CheckpointSnapshotStatus = 'stored';
+    let previousBytes = 0;
     try {
-      previousContent = await workspace.readText(relPath);
+      const abs = await workspace.resolveExisting(relPath);
+      const info = await stat(abs);
+      if (!info.isFile()) {
+        existed = false;
+        snapshotStatus = 'none';
+      } else if (info.size > this.maxFileBytes) {
+        existed = true;
+        snapshotStatus = 'too_large';
+        previousContent = EXPIRED_CHECKPOINT_CONTENT;
+        previousBytes = 0;
+      } else {
+        const content = await workspace.readText(relPath);
+        const byteLen = Buffer.byteLength(content, 'utf8');
+        if (byteLen > this.maxFileBytes) {
+          existed = true;
+          snapshotStatus = 'too_large';
+          previousContent = EXPIRED_CHECKPOINT_CONTENT;
+          previousBytes = 0;
+        } else {
+          existed = true;
+          snapshotStatus = 'stored';
+          previousContent = content;
+          previousBytes = byteLen;
+        }
+      }
     } catch (err) {
       if (err instanceof Error && (err.message === 'PATH_OUTSIDE_WORKSPACE' || err.message === 'PATH_SENSITIVE_HOST_DENIED')) {
         throw err;
       }
       existed = false;
+      snapshotStatus = 'none';
+      previousBytes = 0;
     }
     const gitState = readWorkspaceGitState(workspace.root);
     const checkpoint: FileCheckpoint = {
@@ -195,6 +288,8 @@ export class CheckpointManager {
       path: relPath,
       existed,
       previousContent,
+      snapshotStatus,
+      previousBytes,
       actorId: meta?.actorId,
       sessionId: meta?.sessionId,
       gitBranch: gitState.branch,
@@ -204,7 +299,20 @@ export class CheckpointManager {
     this.byKey.set(requestId, checkpoint);
     if (this.store) {
       await this.store.saveCheckpoint(checkpoint);
+      if (snapshotStatus === 'stored' && this.store.pruneCheckpointsToBudget) {
+        const expiredIds = await this.store.pruneCheckpointsToBudget(this.maxTotalBytes, requestId);
+        for (const expiredId of expiredIds) {
+          const cached = this.byKey.get(expiredId);
+          if (cached) {
+            cached.previousContent = EXPIRED_CHECKPOINT_CONTENT;
+            cached.previousBytes = 0;
+            cached.snapshotStatus = 'expired';
+          }
+        }
+      }
       this.trimMemoryCache();
+    } else if (snapshotStatus === 'stored') {
+      this.pruneMemoryBudget(requestId);
     }
     return checkpoint;
   }
@@ -238,6 +346,28 @@ export class CheckpointManager {
     }
     if (this.store?.deleteCheckpoint) {
       await this.store.deleteCheckpoint(requestId).catch(() => {});
+    }
+  }
+
+  /** Clear stored snapshot bytes after a receipt has been reversed (double-undo is disallowed). */
+  async markReversed(receiptOrRequestId: string): Promise<void> {
+    const mapped = this.byReceipt.get(receiptOrRequestId) ?? receiptOrRequestId;
+    const mem = this.byKey.get(mapped);
+    if (mem) {
+      mem.previousContent = EXPIRED_CHECKPOINT_CONTENT;
+      mem.previousBytes = 0;
+      mem.snapshotStatus = 'reversed';
+    }
+    if (this.store?.markCheckpointReversed) {
+      const id = await this.store.markCheckpointReversed(receiptOrRequestId).catch(() => undefined);
+      if (id) {
+        const cached = this.byKey.get(id);
+        if (cached) {
+          cached.previousContent = EXPIRED_CHECKPOINT_CONTENT;
+          cached.previousBytes = 0;
+          cached.snapshotStatus = 'reversed';
+        }
+      }
     }
   }
 
@@ -293,6 +423,29 @@ export class CheckpointManager {
         ok: false,
         code: 'CHECKPOINT_NOT_FOUND',
         message: `CHECKPOINT_NOT_FOUND:${receiptOrRequestId}`,
+      };
+    }
+
+    // 0. Snapshot availability check (cannot be bypassed by force=true; missing/expired payload cannot be restored)
+    const status: CheckpointSnapshotStatus =
+      cp.snapshotStatus ?? (cp.existed ? (cp.previousContent !== undefined ? 'stored' : 'expired') : 'none');
+    if (status === 'too_large') {
+      const limitLabel = this.maxFileBytes >= 1024 * 1024
+        ? `${Number((this.maxFileBytes / (1024 * 1024)).toFixed(2))}MB`
+        : `${this.maxFileBytes}B`;
+      return {
+        ok: false,
+        code: 'CHECKPOINT_TOO_LARGE',
+        message: `CHECKPOINT_TOO_LARGE:${cp.path} exceeded the ${limitLabel} checkpoint file size limit and cannot be reverted`,
+        checkpoint: cp,
+      };
+    }
+    if (status === 'expired' || status === 'reversed' || (cp.existed && cp.previousContent === undefined)) {
+      return {
+        ok: false,
+        code: 'CHECKPOINT_EXPIRED',
+        message: `CHECKPOINT_EXPIRED:Snapshot for ${cp.path} has expired and cannot be reverted`,
+        checkpoint: cp,
       };
     }
 
@@ -408,7 +561,15 @@ export class CheckpointManager {
       : {};
 
     if (cp.existed) {
-      await workspace.writeText(cp.path, cp.previousContent ?? '');
+      if (
+        cp.snapshotStatus === 'expired'
+        || cp.snapshotStatus === 'too_large'
+        || cp.snapshotStatus === 'reversed'
+        || cp.previousContent === undefined
+      ) {
+        throw new Error(cp.snapshotStatus === 'too_large' ? 'CHECKPOINT_TOO_LARGE' : 'CHECKPOINT_EXPIRED');
+      }
+      await workspace.writeText(cp.path, cp.previousContent);
       return { reverted: true, path: cp.path, action: 'restored', ...warningMeta };
     }
     const candidate = workspace.resolvePath(cp.path);
