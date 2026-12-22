@@ -8,8 +8,8 @@ import type { ToolCall } from './context.js';
 import type { TokenUsage } from './provider.js';
 
 export type SessionEvent =
-  | { kind: 'user'; at: string; text: string }
-  | { kind: 'assistant'; at: string; text: string; toolCalls?: ToolCall[]; usage?: TokenUsage }
+  | { kind: 'user'; at: string; text: string; modelId?: string; modelLabel?: string; thinkingLevel?: string }
+  | { kind: 'assistant'; at: string; text: string; toolCalls?: ToolCall[]; usage?: TokenUsage; modelId?: string; modelLabel?: string; thinkingLevel?: string }
   | { kind: 'tool'; at: string; name: string; input: unknown; observation: string; receiptId: string; status: string; toolCallId?: string }
   | { kind: 'denied'; at: string; name: string; reason: string; toolCallId?: string }
   | { kind: 'compaction'; at: string; droppedCount: number; estimatedTokens: number; summary: string }

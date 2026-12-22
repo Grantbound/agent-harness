@@ -3,7 +3,8 @@ import { CliModel } from './cli-provider.js';
 import { DEFAULT_MODEL } from './constants.js';
 import type { ChatMessage, ToolCall } from './context.js';
 import { SecretManager } from './secrets.js';
-import { loadUserConfigSync, type ProviderKind } from './user-config.js';
+import { openAiReasoningEffort, type ThinkingLevel } from './thinking.js';
+import { isLoopbackBaseUrl, loadUserConfigSync, type ModelProfile, type ProviderKind } from './user-config.js';
 
 export interface ToolSpec {
   name: string;
@@ -171,12 +172,7 @@ function normalizeArguments(args: unknown): string {
 }
 
 function normalizeReasoningEffort(raw?: string): string | undefined {
-  if (!raw) return undefined;
-  const cleaned = raw.trim().toLowerCase();
-  if (!cleaned || cleaned === 'default' || cleaned === 'auto' || cleaned === 'automatic' || cleaned === 'none' || cleaned === 'off') {
-    return undefined;
-  }
-  return cleaned;
+  return openAiReasoningEffort(raw);
 }
 
 export class OpenAiCompatibleModel implements LanguageModel {
@@ -560,13 +556,167 @@ export interface ModelConfig {
   cliPath?: string;
   reasoningEffort?: string;
   maxTokens?: number;
+  contextWindow?: number;
+  profileId?: string;
+  label?: string;
 }
 
-export function resolveModelConfig(overrides?: Partial<ModelConfig>, workspaceRoot?: string): ModelConfig | undefined {
+export type ModelConfigOverrides = Partial<ModelConfig> & {
+  thinkingLevel?: ThinkingLevel | string;
+  apiKeySecret?: string;
+};
+
+function resolveProfileConfig(
+  profile: ModelProfile,
+  overrides: ModelConfigOverrides | undefined,
+  saved: ReturnType<typeof loadUserConfigSync>,
+  vault: SecretManager,
+  vaultAnthropicKey: string | undefined,
+  vaultOpenAiKey: string | undefined,
+): ModelConfig | undefined {
+  const provider: ProviderKind = overrides?.provider ?? profile.provider;
+  const hasExplicitBaseUrl = Boolean(
+    overrides && Object.prototype.hasOwnProperty.call(overrides, 'baseUrl') && overrides.baseUrl !== undefined,
+  );
+  const overrideModel = overrides?.model && overrides.model !== profile.id ? overrides.model : undefined;
+  const reasoningEffort =
+    overrides?.thinkingLevel
+    ?? overrides?.reasoningEffort
+    ?? process.env.GRANTBOUND_THINKING_LEVEL
+    ?? process.env.GRANTBOUND_REASONING_EFFORT
+    ?? process.env.OPENAI_REASONING_EFFORT
+    ?? profile.defaultThinking
+    ?? saved.reasoningEffort;
+  const rawMaxOut = overrides?.maxTokens
+    ?? (process.env.GRANTBOUND_MAX_OUTPUT_TOKENS ? Number(process.env.GRANTBOUND_MAX_OUTPUT_TOKENS) : undefined)
+    ?? profile.maxOutputTokens
+    ?? saved.maxOutputTokens;
+  const maxTokens = typeof rawMaxOut === 'number' && Number.isFinite(rawMaxOut) && rawMaxOut > 0
+    ? Math.floor(rawMaxOut)
+    : undefined;
+  const contextWindow = overrides?.contextWindow ?? profile.contextWindow ?? saved.contextWindow;
+
+  if (provider === 'claude-cli' || provider === 'codex-cli') {
+    return {
+      provider,
+      apiKey: '',
+      baseUrl: '',
+      model: overrideModel ?? profile.model ?? '',
+      cliPath: overrides?.cliPath ?? profile.cliPath,
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+      ...(contextWindow ? { contextWindow } : {}),
+      profileId: profile.id,
+      label: profile.label,
+    };
+  }
+
+  const secretKey =
+    (overrides?.apiKeySecret ? vault.getSecretForTarget(overrides.apiKeySecret, 'internal:provider') : undefined)
+    ?? (profile.apiKeySecret ? vault.getSecretForTarget(profile.apiKeySecret, 'internal:provider') : undefined);
+
+  if (provider === 'anthropic') {
+    const apiKey =
+      overrides?.apiKey
+      ?? secretKey
+      ?? profile.apiKey
+      ?? process.env.ANTHROPIC_API_KEY
+      ?? (saved.provider === 'anthropic' ? saved.apiKey : undefined)
+      ?? vaultAnthropicKey;
+    if (!apiKey) return undefined;
+    const baseUrl = hasExplicitBaseUrl
+      ? (overrides!.baseUrl!.trim() || 'https://api.anthropic.com')
+      : (profile.baseUrl || process.env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com');
+    return {
+      provider: 'anthropic',
+      apiKey,
+      baseUrl,
+      model: overrideModel || profile.model || process.env.ANTHROPIC_MODEL || 'claude-opus-5-5',
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+      ...(maxTokens ? { maxTokens } : {}),
+      ...(contextWindow ? { contextWindow } : {}),
+      profileId: profile.id,
+      label: profile.label,
+    };
+  }
+
+  const baseUrl = hasExplicitBaseUrl
+    ? (overrides!.baseUrl!.trim() || 'https://api.openai.com/v1')
+    : (profile.baseUrl || 'https://api.openai.com/v1');
+  const isLoopback = isLoopbackBaseUrl(baseUrl);
+  const apiKey =
+    overrides?.apiKey
+    ?? secretKey
+    ?? profile.apiKey
+    ?? process.env.OPENAI_API_KEY
+    ?? (saved.provider !== 'anthropic' ? saved.apiKey : undefined)
+    ?? vaultOpenAiKey
+    ?? (isLoopback ? 'local' : undefined);
+  if (!apiKey) return undefined;
+
+  return {
+    provider: 'openai',
+    apiKey,
+    baseUrl,
+    model: overrideModel || profile.model || DEFAULT_MODEL,
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+    ...(maxTokens ? { maxTokens } : {}),
+    ...(contextWindow ? { contextWindow } : {}),
+    profileId: profile.id,
+    label: profile.label,
+  };
+}
+
+export function resolveModelConfig(overrides?: ModelConfigOverrides, workspaceRoot?: string): ModelConfig | undefined {
   const saved = loadUserConfigSync();
   const vault = new SecretManager(workspaceRoot);
   const vaultAnthropicKey = vault.getSecretForTarget('ANTHROPIC_API_KEY', 'internal:provider');
   const vaultOpenAiKey = vault.getSecretForTarget('OPENAI_API_KEY', 'internal:provider');
+
+  const profiles = Array.isArray(saved.models) ? saved.models : [];
+  const requestedProfileId = overrides?.profileId?.trim();
+
+  // 1. Explicit profileId lookup
+  if (requestedProfileId && requestedProfileId !== 'default') {
+    const matched = profiles.find(p => p.id === requestedProfileId);
+    if (!matched) return undefined;
+    return resolveProfileConfig(matched, overrides, saved, vault, vaultAnthropicKey, vaultOpenAiKey);
+  }
+
+  // 2. Match saved profile by id when caller passes --model <profileId> without conflicting provider/endpoint overrides
+  if (
+    profiles.length > 0
+    && overrides?.model
+    && !overrides.provider
+    && !overrides.baseUrl
+    && !overrides.apiKey
+  ) {
+    const byId = profiles.find(p => p.id === overrides.model);
+    if (byId) {
+      return resolveProfileConfig(byId, overrides, saved, vault, vaultAnthropicKey, vaultOpenAiKey);
+    }
+  }
+
+  // 3. Default configured profile when user has configured models[] and no explicit provider/endpoint/model override was passed
+  const hasExplicitEndpointOrModel = Boolean(
+    overrides?.provider || overrides?.apiKey || overrides?.baseUrl || overrides?.model || overrides?.cliPath,
+  );
+  if (profiles.length > 0 && !hasExplicitEndpointOrModel) {
+    const defaultProfile =
+      (saved.defaultModelId ? profiles.find(p => p.id === saved.defaultModelId) : undefined)
+      ?? profiles[0];
+    if (defaultProfile) {
+      return resolveProfileConfig(defaultProfile, overrides, saved, vault, vaultAnthropicKey, vaultOpenAiKey);
+    }
+  }
+
+  // 4. Legacy single-provider & env fallback path
+  const reasoningEffort =
+    overrides?.thinkingLevel
+    ?? overrides?.reasoningEffort
+    ?? process.env.GRANTBOUND_THINKING_LEVEL
+    ?? process.env.GRANTBOUND_REASONING_EFFORT
+    ?? process.env.OPENAI_REASONING_EFFORT
+    ?? saved.reasoningEffort;
 
   // Respect explicit saved CLI provider even if ambient env vars exist (unless caller explicitly passed overrides.provider or overrides.apiKey)
   const savedCliProvider =
@@ -592,14 +742,19 @@ export function resolveModelConfig(overrides?: Partial<ModelConfig>, workspaceRo
       baseUrl: '',
       model: overrides?.model ?? (saved.provider === provider ? saved.model : undefined) ?? '',
       cliPath: overrides?.cliPath ?? (saved.provider === provider ? saved.cliPath : undefined),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
     };
   }
 
   const hasExplicitBaseUrl = Boolean(overrides && Object.prototype.hasOwnProperty.call(overrides, 'baseUrl') && overrides.baseUrl !== undefined);
+  const overrideSecretKey = overrides?.apiKeySecret
+    ? vault.getSecretForTarget(overrides.apiKeySecret, 'internal:provider')
+    : undefined;
 
   if (provider === 'anthropic') {
     const apiKey =
       overrides?.apiKey
+      ?? overrideSecretKey
       ?? process.env.ANTHROPIC_API_KEY
       ?? (saved.provider === 'anthropic' ? saved.apiKey : undefined)
       ?? vaultAnthropicKey;
@@ -618,21 +773,22 @@ export function resolveModelConfig(overrides?: Partial<ModelConfig>, workspaceRo
       apiKey,
       baseUrl,
       model: overrides?.model ?? process.env.ANTHROPIC_MODEL ?? (saved.provider === 'anthropic' ? saved.model : undefined) ?? 'claude-opus-5-5',
+      ...(reasoningEffort ? { reasoningEffort } : {}),
       ...(maxTokens ? { maxTokens } : {}),
     };
   }
   const baseUrl = hasExplicitBaseUrl
     ? (overrides!.baseUrl!.trim() || 'https://api.openai.com/v1')
     : (process.env.OPENAI_BASE_URL ?? (saved.provider !== 'anthropic' ? saved.baseUrl : undefined) ?? 'https://api.openai.com/v1');
-  const isLoopback = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i.test(baseUrl.trim());
+  const isLoopback = isLoopbackBaseUrl(baseUrl);
   const apiKey =
     overrides?.apiKey
+    ?? overrideSecretKey
     ?? process.env.OPENAI_API_KEY
     ?? (saved.provider !== 'anthropic' ? saved.apiKey : undefined)
     ?? vaultOpenAiKey
     ?? (isLoopback ? 'local' : undefined);
   if (!apiKey) return undefined;
-  const reasoningEffort = overrides?.reasoningEffort ?? process.env.GRANTBOUND_REASONING_EFFORT ?? process.env.OPENAI_REASONING_EFFORT ?? saved.reasoningEffort;
   const rawMaxOut = overrides?.maxTokens
     ?? (process.env.GRANTBOUND_MAX_OUTPUT_TOKENS ? Number(process.env.GRANTBOUND_MAX_OUTPUT_TOKENS) : undefined)
     ?? saved.maxOutputTokens;
@@ -646,7 +802,7 @@ export function resolveModelConfig(overrides?: Partial<ModelConfig>, workspaceRo
   };
 }
 
-export function createModel(overrides?: Partial<ModelConfig>, workspaceRoot?: string): LanguageModel | undefined {
+export function createModel(overrides?: ModelConfigOverrides, workspaceRoot?: string): LanguageModel | undefined {
   const config = resolveModelConfig(overrides, workspaceRoot);
   if (!config) return undefined;
   if (config.provider === 'claude-cli' || config.provider === 'codex-cli') {
@@ -655,6 +811,7 @@ export function createModel(overrides?: Partial<ModelConfig>, workspaceRoot?: st
       model: config.model || undefined,
       binaryPath: config.cliPath,
       cwd: workspaceRoot,
+      reasoningEffort: config.reasoningEffort,
     });
   }
   if (config.provider === 'anthropic') {

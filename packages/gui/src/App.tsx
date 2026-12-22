@@ -13,6 +13,7 @@ import type {
   AllowlistRuleDto,
   ApprovalMode,
   BeforeInstallPromptEvent,
+  ConfiguredModelDto,
   ConnectorDto,
   DelegationDto,
   FeedItem,
@@ -24,6 +25,7 @@ import type {
   PolicyCatalogEntryDto,
   PolicyDto,
   PreparedActionDto,
+  ProviderKind,
   ReceiptChainVerificationDto,
   ReceiptDto,
   ResourceDto,
@@ -35,6 +37,7 @@ import type {
   SkillContentDto,
   StudioSettingsDto,
   SubagentDto,
+  ThinkingLevel,
   TokenUsageDto,
   VarDto,
   WorkspaceFileContentDto,
@@ -42,6 +45,7 @@ import type {
 } from './types';
 
 const EMPTY_RECENT_WORKSPACES: string[] = [];
+const EMPTY_MODELS: ConfiguredModelDto[] = [];
 
 export function App() {
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
@@ -72,6 +76,8 @@ export function App() {
   // Core workspace data
   const [health, setHealth] = useState<HealthDto | null>(null);
   const [settings, setSettings] = useState<StudioSettingsDto | null>(null);
+  const [selectedModelId, setSelectedModelId] = useState<string>('');
+  const [selectedThinkingLevel, setSelectedThinkingLevel] = useState<ThinkingLevel>('default');
   const [sessions, setSessions] = useState<SessionSummaryDto[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [draftMode, setDraftMode] = useState<ApprovalMode>('ask');
@@ -788,6 +794,9 @@ export function App() {
                   kind: 'assistant',
                   text: parsedFinal.text,
                   ...(combinedReasoning ? { reasoning: combinedReasoning } : {}),
+                  ...(typeof msg.modelId === 'string' ? { modelId: msg.modelId } : {}),
+                  ...(typeof msg.modelLabel === 'string' ? { modelLabel: msg.modelLabel } : {}),
+                  ...(typeof msg.thinkingLevel === 'string' ? { thinkingLevel: msg.thinkingLevel as ThinkingLevel } : {}),
                 },
               ]);
             }
@@ -962,10 +971,16 @@ export function App() {
     setMobileSidebarOpen(false);
   }, [health?.mode, settings?.defaultMode]);
 
-  const handleSendPrompt = async (trimmed: string) => {
+  const handleSendPrompt = async (
+    trimmed: string,
+    options?: { modelId?: string; thinkingLevel?: ThinkingLevel },
+  ) => {
     userInteractedRef.current = true;
     setGlobalError(null);
     const effectiveMode: ApprovalMode = activeSessionId ? chatMode : draftMode;
+    const chosenModelId = options?.modelId ?? (selectedModelId || settings?.defaultModelId || undefined);
+    const chosenThinking: ThinkingLevel = options?.thinkingLevel ?? selectedThinkingLevel;
+    const chosenModelObj = (settings?.models ?? EMPTY_MODELS).find(m => m.id === chosenModelId);
     let targetSessionId = activeSessionId;
     let appendedUserBubble = false;
 
@@ -986,14 +1001,29 @@ export function App() {
         setChatMode(created.session.approvalMode ?? effectiveMode);
       }
 
-      setFeed(prev => [...prev, { id: `u-${Date.now()}`, kind: 'user', text: trimmed }]);
+      setFeed(prev => [
+        ...prev,
+        {
+          id: `u-${Date.now()}`,
+          kind: 'user',
+          text: trimmed,
+          ...(chosenModelId ? { modelId: chosenModelId } : {}),
+          ...(chosenModelObj?.label ? { modelLabel: chosenModelObj.label } : {}),
+          thinkingLevel: chosenThinking,
+        },
+      ]);
       appendedUserBubble = true;
       setRunningSessions(prev => new Set(prev).add(targetSessionId!));
 
       await apiJson(`/api/sessions/${encodeURIComponent(targetSessionId)}/message`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ prompt: trimmed, approvalMode: effectiveMode }),
+        body: JSON.stringify({
+          prompt: trimmed,
+          approvalMode: effectiveMode,
+          ...(chosenModelId ? { modelId: chosenModelId } : {}),
+          thinkingLevel: chosenThinking,
+        }),
       });
       void refreshRuntimeState(true, targetSessionId);
     } catch (err) {
@@ -1456,7 +1486,7 @@ export function App() {
     }
   };
 
-  // Settings, Secrets, Vars
+  // Settings, Models, Secrets, Vars
   const handleUpdateSettings = async (patch: Parameters<typeof SettingsPage>[0]['onUpdateSettings'] extends (p: infer P) => Promise<void> ? P : never) => {
     const updated = await apiJson<StudioSettingsDto>('/api/config', {
       method: 'PUT',
@@ -1472,6 +1502,89 @@ export function App() {
       await refreshPoliciesSlice();
     }
   };
+
+  const handleSaveModelProfile = async (payload: {
+    id?: string;
+    label?: string;
+    provider: ProviderKind;
+    model?: string;
+    baseUrl?: string;
+    cliPath?: string;
+    apiKey?: string;
+    apiKeySecret?: string;
+    defaultThinking?: ThinkingLevel;
+    maxOutputTokens?: number | null;
+    contextWindow?: number | null;
+    setDefault?: boolean;
+  }) => {
+    const isUpdate = Boolean(payload.id);
+    const url = isUpdate ? `/api/models/${encodeURIComponent(payload.id!)}` : '/api/models';
+    const res = await apiJson<{ settings: StudioSettingsDto; profile: { id: string; defaultThinking?: ThinkingLevel } }>(url, {
+      method: isUpdate ? 'PUT' : 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    setSettings(res.settings);
+    if (res.profile?.id && (!selectedModelId || payload.setDefault || selectedModelId === res.profile.id)) {
+      setSelectedModelId(res.profile.id);
+      if (res.profile.defaultThinking) {
+        setSelectedThinkingLevel(res.profile.defaultThinking);
+      }
+    }
+  };
+
+  const handleDeleteModelProfile = async (id: string) => {
+    const res = await apiJson<{ removed: boolean; settings: StudioSettingsDto }>(`/api/models/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+    setSettings(res.settings);
+    if (selectedModelId === id) {
+      const nextDefault = res.settings.defaultModelId ?? res.settings.models?.[0]?.id ?? '';
+      setSelectedModelId(nextDefault);
+    }
+  };
+
+  const handleSetDefaultModelProfile = async (id: string) => {
+    const updated = await apiJson<StudioSettingsDto>(`/api/models/${encodeURIComponent(id)}/default`, {
+      method: 'POST',
+    });
+    setSettings(updated);
+    setSelectedModelId(id);
+    const matched = updated.models?.find(m => m.id === id);
+    if (matched?.defaultThinking) {
+      setSelectedThinkingLevel(matched.defaultThinking);
+    }
+  };
+
+  const handleSelectChatModel = useCallback((modelId: string) => {
+    setSelectedModelId(modelId);
+    const matched = (settings?.models ?? EMPTY_MODELS).find(m => m.id === modelId);
+    if (matched?.defaultThinking) {
+      setSelectedThinkingLevel(matched.defaultThinking);
+    }
+  }, [settings?.models]);
+
+  useEffect(() => {
+    if (!settings) return;
+    const list = settings.models ?? EMPTY_MODELS;
+    if (list.length === 0) return;
+    if (!selectedModelId || !list.some(m => m.id === selectedModelId)) {
+      const def = list.find(m => m.id === settings.defaultModelId) ?? list.find(m => m.isDefault) ?? list[0];
+      if (def) {
+        setSelectedModelId(def.id);
+        if (def.defaultThinking) {
+          setSelectedThinkingLevel(def.defaultThinking);
+        } else if (settings.config.reasoningEffort) {
+          const eff = settings.config.reasoningEffort.toLowerCase();
+          if (['off', 'low', 'medium', 'high', 'max'].includes(eff)) {
+            setSelectedThinkingLevel(eff as ThinkingLevel);
+          } else if (eff === 'none') {
+            setSelectedThinkingLevel('off');
+          }
+        }
+      }
+    }
+  }, [settings, selectedModelId]);
 
   const handleSaveSecret = async (payload: { name: string; value: string; scope: 'workspace' | 'global'; allow: string[] }) => {
     await apiJson('/api/secrets', {
@@ -1522,14 +1635,25 @@ export function App() {
 
   const workspacePath = settings?.workspace ?? health?.workspace ?? '';
   const workspaceName = settings?.workspaceName ?? basenamePath(workspacePath || 'Workspace');
+  const configuredModels = settings?.models ?? EMPTY_MODELS;
+  const activeSelectedModel =
+    configuredModels.find(m => m.id === selectedModelId)
+    ?? configuredModels.find(m => m.isDefault)
+    ?? configuredModels[0];
   const providerDisplay = (p?: string) =>
     p === 'claude-cli' ? 'Claude Code CLI' : p === 'codex-cli' ? 'Codex CLI' : p ?? 'model';
-  const modelLabel = settings?.config.model
-    ? `${providerDisplay(settings.config.provider)} · ${settings.config.model}`
-    : settings?.config.provider
-      ? providerDisplay(settings.config.provider)
-      : 'Default model';
-  const modelConfigured = Boolean(settings?.activeModelConfigured ?? settings?.doctor.providerConfigured);
+  const modelLabel = activeSelectedModel
+    ? activeSelectedModel.label
+    : settings?.config.model
+      ? `${providerDisplay(settings.config.provider)} · ${settings.config.model}`
+      : settings?.config.provider
+        ? providerDisplay(settings.config.provider)
+        : 'Default model';
+  const modelConfigured = Boolean(
+    activeSelectedModel
+      ? activeSelectedModel.configured
+      : (settings?.activeModelConfigured ?? settings?.doctor.providerConfigured),
+  );
   const isRunning = Boolean(activeSessionId && runningSessions.has(activeSessionId));
 
   const pendingApprovalsBySession = useMemo(() => {
@@ -1674,6 +1798,11 @@ export function App() {
             allowlistCount={allowlistRules.length}
             modelLabel={modelLabel}
             modelConfigured={modelConfigured}
+            models={configuredModels}
+            selectedModelId={activeSelectedModel?.id}
+            selectedThinkingLevel={selectedThinkingLevel}
+            onSelectModel={handleSelectChatModel}
+            onSelectThinkingLevel={setSelectedThinkingLevel}
             voiceConfig={settings?.config.voice}
             isRunning={isRunning}
             feed={feed}
@@ -1769,6 +1898,9 @@ export function App() {
               secrets={secrets}
               vars={vars}
               onUpdateSettings={handleUpdateSettings}
+              onSaveModelProfile={handleSaveModelProfile}
+              onDeleteModelProfile={handleDeleteModelProfile}
+              onSetDefaultModelProfile={handleSetDefaultModelProfile}
               onRefreshSettings={handleRefreshSettings}
               onCreateAllowlistRule={handleCreateAllowlistRule}
               onUpdateAllowlistRule={handleUpdateAllowlistRule}

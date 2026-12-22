@@ -83,7 +83,7 @@ export function parseHarnessArgv(argv: string[]): CliOptions {
       options.taskFile = argv[++i];
       continue;
     }
-    if (token === '--reasoning-effort') {
+    if (token === '--reasoning-effort' || token === '--thinking' || token === '-t') {
       options.reasoningEffort = argv[++i];
       continue;
     }
@@ -158,27 +158,31 @@ Unknown first tokens are errors (they are not treated as a run prompt).
 Autoresearch and benchmark batteries live under research/ (node research/eval/run.mjs), not as harness verbs.
 
 Options (run):
-  --workspace <dir>   workspace root (default: cwd)
-  --max-turns <n>       turn budget (default: 40)
-  --api-key <key>       API key (overrides OPENAI_API_KEY)
-  --base-url <url>      OpenAI-compatible API root (overrides OPENAI_BASE_URL)
-  --model <id>          model id (overrides OPENAI_MODEL)
+  --workspace <dir>       workspace root (default: cwd)
+  --max-turns <n>         turn budget (default: 40)
+  --api-key <key>         API key (overrides OPENAI_API_KEY)
+  --base-url <url>        OpenAI-compatible API root (overrides OPENAI_BASE_URL)
+  --model <id>            configured model profile id or wire model id
+  --thinking <level>      thinking level: default | off | low | medium | high | max
+  --reasoning-effort <l>  alias for --thinking
 
 Options (subagent):
-  --prompt <file>       system prompt file for 'subagent create'
-  --allow a,b,c         comma-separated capability ids the subagent may use
-  --workspace <dir>     workspace root (default: cwd)
+  --prompt <file>         system prompt file for 'subagent create'
+  --allow a,b,c           comma-separated capability ids the subagent may use
+  --workspace <dir>       workspace root (default: cwd)
 
 Env (OpenAI-compatible providers, including OpenRouter):
-  OPENAI_API_KEY        default https://api.openai.com/v1 when OPENAI_BASE_URL is unset
-  OPENAI_BASE_URL       e.g. https://openrouter.ai/api/v1
-  OPENAI_MODEL          e.g. anthropic/claude-sonnet-4 on OpenRouter
+  OPENAI_API_KEY          default https://api.openai.com/v1 when OPENAI_BASE_URL is unset
+  OPENAI_BASE_URL         e.g. https://openrouter.ai/api/v1
+  OPENAI_MODEL            e.g. anthropic/claude-sonnet-4 on OpenRouter
+  GRANTBOUND_THINKING_LEVEL  default | off | low | medium | high | max
 
 Example (OpenRouter):
   harness run "fix tests" \\
     --base-url https://openrouter.ai/api/v1 \\
     --api-key "$OPENROUTER_API_KEY" \\
-    --model anthropic/claude-sonnet-4
+    --model anthropic/claude-sonnet-4 \\
+    --thinking high
 `;
 
 export async function runCli(argv: string[], write: (text: string) => void = text => { process.stdout.write(text); }): Promise<number> {
@@ -243,9 +247,9 @@ export async function runCli(argv: string[], write: (text: string) => void = tex
     maxTokens: options.maxOutputTokens,
   };
   const resolvedConfig = resolveModelConfig(modelOverrides, workspace.root);
-  const model = resolvedConfig ? createModel(resolvedConfig, workspace.root) : undefined;
+  const model = resolvedConfig ? createModel(modelOverrides, workspace.root) : undefined;
   if (!model) {
-    write('An API key is required for run (OPENAI_API_KEY, `grantbound secret set OPENAI_API_KEY`, or --api-key).\n');
+    write('An API key is required for run (OPENAI_API_KEY, `grantbound secret set OPENAI_API_KEY`, `grantbound models add`, or --api-key).\n');
     return 1;
   }
   const envOsSandbox = process.env.GRANTBOUND_OS_SANDBOX;
@@ -254,7 +258,8 @@ export async function runCli(argv: string[], write: (text: string) => void = tex
     ?? (envOsSandbox === 'auto' || envOsSandbox === 'strict' || envOsSandbox === 'off' ? envOsSandbox : 'auto');
   const envCtxWin = process.env.GRANTBOUND_CONTEXT_WINDOW ? Number(process.env.GRANTBOUND_CONTEXT_WINDOW) : undefined;
   const contextWindow = options.contextWindow
-    ?? (envCtxWin && Number.isFinite(envCtxWin) && envCtxWin > 0 ? Math.floor(envCtxWin) : undefined);
+    ?? (envCtxWin && Number.isFinite(envCtxWin) && envCtxWin > 0 ? Math.floor(envCtxWin) : undefined)
+    ?? resolvedConfig?.contextWindow;
   const atifPath = options.atifPath ?? process.env.GRANTBOUND_ATIF_PATH;
 
   await ensureHarnessLayout(workspace);
@@ -351,6 +356,11 @@ export async function runCli(argv: string[], write: (text: string) => void = tex
       filterCapabilities,
       contextWindow,
       atifWriter,
+      modelMeta: {
+        ...(resolvedConfig?.profileId ? { modelId: resolvedConfig.profileId } : {}),
+        ...(resolvedConfig?.label || resolvedConfig?.model ? { modelLabel: resolvedConfig.label ?? resolvedConfig.model } : {}),
+        ...(resolvedConfig?.reasoningEffort ? { thinkingLevel: resolvedConfig.reasoningEffort } : {}),
+      },
     });
     const u = result.usage;
     const usageStr = u ? ` in=${u.inputTokens} cached=${u.cachedTokens} out=${u.outputTokens}` : '';

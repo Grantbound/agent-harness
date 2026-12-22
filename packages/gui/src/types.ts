@@ -1,8 +1,46 @@
 export type ApprovalMode = 'ask' | 'allowlist' | 'turbo' | 'autonomous';
 export type ProviderKind = 'openai' | 'anthropic' | 'claude-cli' | 'codex-cli';
+export type ThinkingLevel = 'default' | 'off' | 'low' | 'medium' | 'high' | 'max';
 export type VoiceEngineKind = 'local-http' | 'local-cli' | 'custom-cmd' | 'browser';
 export type NavSection = 'chat' | 'connectors' | 'memories' | 'settings';
 export type SettingsTab = 'general' | 'voice' | 'permissions' | 'secrets' | 'receipts' | 'advanced';
+
+export interface ThinkingLevelMeta {
+  id: ThinkingLevel;
+  label: string;
+  shortLabel: string;
+  description: string;
+}
+
+export const THINKING_LEVEL_OPTIONS: ThinkingLevelMeta[] = [
+  { id: 'default', label: 'Auto (Default)', shortLabel: 'Auto', description: 'Use model/provider default reasoning behavior' },
+  { id: 'off', label: 'Off', shortLabel: 'Off', description: 'Fastest replies without extended thinking budget' },
+  { id: 'low', label: 'Low', shortLabel: 'Low', description: 'Light reasoning for quick edits and lookups' },
+  { id: 'medium', label: 'Medium', shortLabel: 'Med', description: 'Balanced reasoning for everyday coding tasks' },
+  { id: 'high', label: 'High', shortLabel: 'High', description: 'Deep multi-step reasoning for debugging and architecture' },
+  { id: 'max', label: 'Max', shortLabel: 'Max', description: 'Maximum thinking budget for the hardest tasks' },
+];
+
+export const THINKING_LEVEL_BY_ID: Record<ThinkingLevel, ThinkingLevelMeta> = Object.fromEntries(
+  THINKING_LEVEL_OPTIONS.map(t => [t.id, t]),
+) as Record<ThinkingLevel, ThinkingLevelMeta>;
+
+export interface ConfiguredModelDto {
+  id: string;
+  label: string;
+  provider: ProviderKind;
+  model: string;
+  baseUrl?: string;
+  cliPath?: string;
+  apiKeySecret?: string;
+  hasApiKey: boolean;
+  defaultThinking?: ThinkingLevel;
+  maxOutputTokens?: number;
+  contextWindow?: number;
+  isDefault: boolean;
+  configured: boolean;
+  source: 'profile' | 'legacy' | 'env';
+}
 
 export interface VoiceConfigDto {
   engine?: VoiceEngineKind;
@@ -190,6 +228,9 @@ export interface SessionEventDto {
   receiptId?: string;
   status?: string;
   reason?: string;
+  modelId?: string;
+  modelLabel?: string;
+  thinkingLevel?: ThinkingLevel;
 }
 
 export interface SessionDetailDto {
@@ -271,6 +312,7 @@ export interface StudioSettingsDto {
     baseUrl?: string;
     model?: string;
     cliPath?: string;
+    defaultModelId?: string;
     reasoningEffort?: string;
     maxOutputTokens?: number;
     contextWindow?: number;
@@ -282,6 +324,9 @@ export interface StudioSettingsDto {
     theme?: 'dark' | 'light';
     voice?: VoiceConfigDto;
   };
+  models?: ConfiguredModelDto[];
+  defaultModelId?: string;
+  thinkingLevels?: ThinkingLevel[];
   doctor: DoctorReportDto;
   recentWorkspaces: string[];
   activeModelConfigured: boolean;
@@ -462,6 +507,9 @@ export interface FeedItem {
   text: string;
   reasoning?: string;
   at?: string;
+  modelId?: string;
+  modelLabel?: string;
+  thinkingLevel?: ThinkingLevel;
   toolName?: string;
   toolArgs?: string;
   toolOutput?: string;

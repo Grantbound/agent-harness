@@ -3299,5 +3299,101 @@ pre.code {
   }
 }
 
+/* Multi-model profiles & per-message model/thinking composer pickers */
+.composer-controls {
+  flex-wrap: wrap;
+}
+
+.composer-picker-pill {
+  max-width: 220px;
+}
+
+.composer-picker-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-model-popover {
+  width: 360px;
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.composer-thinking-popover {
+  width: 310px;
+}
+
+.bubble-meta-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+  font-size: 11px;
+  color: var(--muted);
+  letter-spacing: 0.01em;
+}
+
+.bubble-meta-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-soft);
+  background: var(--surface-alt);
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.model-profiles-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.model-profile-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  transition: border-color 0.12s, background 0.12s;
+}
+
+.model-profile-row.editing {
+  border-color: var(--accent, var(--info));
+  background: var(--surface-hover);
+}
+
+.model-profile-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.model-profile-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.model-profile-sub {
+  font-size: 11.5px;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+
 
 

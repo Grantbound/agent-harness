@@ -173,6 +173,8 @@ export async function runAgentLoop(options: {
   contextWindow?: number;
   /** Optional ATIF-v1.6 trajectory writer for Harbor / Harness Leaderboard exports. */
   atifWriter?: AtifTrajectoryWriter;
+  /** Optional model & thinking metadata stamped onto persisted user/assistant session events. */
+  modelMeta?: { modelId?: string; modelLabel?: string; thinkingLevel?: string };
 }): Promise<LoopResult & { messages?: ChatMessage[] }> {
   const {
     grantbound,
@@ -200,6 +202,7 @@ export async function runAgentLoop(options: {
     maxToolCallsPerTurn,
     contextWindow,
     atifWriter,
+    modelMeta,
   } = options;
 
   const resolveContext = (): Record<string, unknown> => {
@@ -309,8 +312,15 @@ export async function runAgentLoop(options: {
           { role: 'system', content: buildSystemPrompt(state, workspace.root, goal, { isSubagent: coder.id.startsWith('agent:sub:') }) },
           { role: 'user', content: goal },
         ];
+    const sessionModelFields = modelMeta
+      ? {
+          ...(modelMeta.modelId ? { modelId: modelMeta.modelId } : {}),
+          ...(modelMeta.modelLabel ? { modelLabel: modelMeta.modelLabel } : {}),
+          ...(modelMeta.thinkingLevel ? { thinkingLevel: modelMeta.thinkingLevel } : {}),
+        }
+      : {};
     if (goal) {
-      await session.append({ kind: 'user', at: nowIso(), text: goal });
+      await session.append({ kind: 'user', at: nowIso(), text: goal, ...sessionModelFields });
       atifWriter?.recordUser(goal);
       if (atifWriter) await atifWriter.flush().catch(() => {});
     }
@@ -408,6 +418,7 @@ export async function runAgentLoop(options: {
         text: assistant.text,
         ...(turnToolCalls.length ? { toolCalls: turnToolCalls } : {}),
         ...(assistant.usage ? { usage: assistant.usage } : {}),
+        ...sessionModelFields,
       });
 
       if (turnToolCalls.length === 0) {
