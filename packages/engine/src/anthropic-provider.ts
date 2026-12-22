@@ -7,12 +7,14 @@ import {
   type TokenUsage,
   type ToolSpec,
 } from './provider.js';
+import { anthropicThinkingBudget } from './thinking.js';
 
 export interface AnthropicConfig {
   apiKey: string;
   baseUrl?: string;
   model?: string;
   maxTokens?: number;
+  reasoningEffort?: string;
 }
 
 const ANTHROPIC_MAX_ATTEMPTS = 3;
@@ -127,11 +129,17 @@ export class AnthropicModel implements LanguageModel {
       ...(idx === tools.length - 1 ? { cache_control: { type: 'ephemeral' } } : {}),
     }));
 
+    const thinkingBudget = anthropicThinkingBudget(this.options.reasoningEffort);
+    const effectiveMaxTokens = thinkingBudget
+      ? Math.max(this.maxTokens, thinkingBudget + 4096)
+      : this.maxTokens;
+
     return {
       codec,
       body: {
         model: this.model,
-        max_tokens: this.maxTokens,
+        max_tokens: effectiveMaxTokens,
+        ...(thinkingBudget ? { thinking: { type: 'enabled', budget_tokens: thinkingBudget } } : {}),
         ...(system ? { system } : {}),
         messages: nonSystem,
         ...(wireTools.length ? { tools: wireTools } : {}),
@@ -211,8 +219,8 @@ export class AnthropicModel implements LanguageModel {
     throw lastError instanceof Error ? lastError : new Error('ANTHROPIC_HTTP_UNKNOWN: request failed');
   }
 
-  withReasoningEffort(_effort?: string): LanguageModel {
-    return this;
+  withReasoningEffort(effort?: string): LanguageModel {
+    return new AnthropicModel({ ...this.options, reasoningEffort: effort });
   }
 
   async complete(messages: ChatMessage[], tools: ToolSpec[], signal?: AbortSignal): Promise<AssistantTurn> {

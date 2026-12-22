@@ -508,7 +508,7 @@ test('DeleteProjectModal and redesigned Settings tabs (General, Permissions, Pol
   };
 
   const generalHtml = renderToStaticMarkup(React.createElement(SettingsPage, { ...settingsProps, activeTab: 'general' }));
-  assert.match(generalHtml, /1\. AI Model &amp; Provider/);
+  assert.match(generalHtml, /1\. AI Models? &amp; Providers?/);
   assert.match(generalHtml, /2\. Workspace Defaults &amp; Safety/);
   assert.match(generalHtml, /Claude Code CLI/);
   assert.match(generalHtml, /Detected · 2\.1\.0/);
@@ -527,4 +527,159 @@ test('DeleteProjectModal and redesigned Settings tabs (General, Permissions, Pol
   assert.match(advHtml, /Tracked Workspace Resources \(2\)/);
   assert.match(advHtml, /Read-only/);
 });
+
+test('Studio GUI renders multi-model profile list in Settings and per-message model & thinking selectors in ChatView', () => {
+  const models = [
+    {
+      id: 'claude-deep',
+      label: 'Claude Opus 5.5',
+      provider: 'anthropic' as const,
+      model: 'claude-opus-5-5',
+      hasApiKey: true,
+      defaultThinking: 'high' as const,
+      isDefault: true,
+      configured: true,
+      source: 'profile' as const,
+    },
+    {
+      id: 'gpt-fast',
+      label: 'GPT Fast',
+      provider: 'openai' as const,
+      model: 'gpt-6.1-terra',
+      hasApiKey: true,
+      defaultThinking: 'low' as const,
+      isDefault: false,
+      configured: true,
+      source: 'profile' as const,
+    },
+  ];
+
+  // eventsToFeed preserves per-message modelId, modelLabel, and thinkingLevel
+  const feed = eventsToFeed(
+    [
+      { kind: 'user', at: '2026-01-01T00:00:00Z', text: 'Plan refactor', modelId: 'claude-deep', modelLabel: 'Claude Opus 5.5', thinkingLevel: 'max' },
+      { kind: 'assistant', at: '2026-01-01T00:00:01Z', text: 'Here is the plan.', modelId: 'claude-deep', modelLabel: 'Claude Opus 5.5', thinkingLevel: 'max' },
+    ],
+    new Set(),
+  );
+  assert.equal(feed[0]?.modelId, 'claude-deep');
+  assert.equal(feed[0]?.thinkingLevel, 'max');
+  assert.equal(feed[1]?.modelLabel, 'Claude Opus 5.5');
+  assert.equal(feed[1]?.thinkingLevel, 'max');
+
+  // ChatView renders composer model picker, thinking level picker, and per-message assistant badges
+  const chatHtml = renderToStaticMarkup(
+    React.createElement(ChatView, {
+      workspaceName: 'demo-repo',
+      sessionId: 'sess-multi',
+      sessionTitle: 'Multi Model Chat',
+      chatMode: 'ask',
+      allowlistCount: 0,
+      modelLabel: 'GPT Fast',
+      modelConfigured: true,
+      models,
+      selectedModelId: 'gpt-fast',
+      selectedThinkingLevel: 'high',
+      onSelectModel: () => {},
+      onSelectThinkingLevel: () => {},
+      isRunning: false,
+      feed,
+      streamingText: '',
+      streamingReasoning: '',
+      approvals: [],
+      views: [],
+      humanView: null,
+      receipts: [],
+      sessionReceipts: [],
+      onSendPrompt: async () => {},
+      onCancelRun: async () => {},
+      onChangeChatMode: async () => {},
+      onRenameChat: async () => {},
+      onResolveApproval: async () => {},
+      onReverseReceipt: async () => {},
+      onRunViewAction: async () => {},
+      onOpenAllowlistSettings: () => {},
+      onOpenModelSettings: () => {},
+      onOpenVoiceSettings: () => {},
+    }),
+  );
+  assert.match(chatHtml, /aria-label="Select model for this message"/);
+  assert.match(chatHtml, /aria-label="Select thinking level for this message"/);
+  assert.match(chatHtml, /GPT Fast/);
+  assert.match(chatHtml, /Think: High/);
+  assert.match(chatHtml, /Claude Opus 5\.5/);
+  assert.match(chatHtml, /Thinking: Max/);
+
+  // SettingsPage renders configured multi-model list with Add Model & Set Default controls
+  const settingsHtml = renderToStaticMarkup(
+    React.createElement(SettingsPage, {
+      activeTab: 'general',
+      onSelectTab: () => {},
+      theme: 'dark',
+      onChangeTheme: () => {},
+      settings: {
+        config: { provider: 'anthropic', model: 'claude-opus-5-5', defaultModelId: 'claude-deep' },
+        models,
+        defaultModelId: 'claude-deep',
+        thinkingLevels: ['default', 'off', 'low', 'medium', 'high', 'max'],
+        doctor: {
+          ok: true,
+          nodeVersion: '22.23.0',
+          nodeOk: true,
+          sqliteOk: true,
+          osSandbox: 'bwrap',
+          configPath: '~/.config/grantbound/config.json',
+          configExists: true,
+          providerConfigured: true,
+          providerSource: 'vault',
+          secretsCount: 2,
+          varsCount: 0,
+          guiBundleFound: true,
+          warnings: [],
+        },
+        recentWorkspaces: [],
+        activeModelConfigured: true,
+        workspace: '/tmp/demo',
+        workspaceName: 'demo',
+        defaultMode: 'ask',
+        effectiveOsSandbox: 'auto',
+      },
+      activeSessionId: 'sess-multi',
+      coderView: null,
+      allowlistRules: [],
+      policies: [],
+      policyCatalog: [],
+      delegations: [],
+      resources: [],
+      receipts: [],
+      secrets: [],
+      vars: [],
+      onUpdateSettings: async () => {},
+      onSaveModelProfile: async () => {},
+      onDeleteModelProfile: async () => {},
+      onSetDefaultModelProfile: async () => {},
+      onRefreshSettings: async () => {},
+      onCreateAllowlistRule: async () => {},
+      onUpdateAllowlistRule: async () => {},
+      onDeleteAllowlistRule: async () => {},
+      onSaveSecret: async () => {},
+      onDeleteSecret: async () => {},
+      onSaveVar: async () => {},
+      onDeleteVar: async () => {},
+      onReverseReceipt: async () => {},
+      onAddPolicy: async () => {},
+      onRemovePolicy: async () => {},
+      onRestorePolicy: async () => {},
+      onRestoreDefaultPolicies: async () => 0,
+      onRevokeDelegation: async () => {},
+    }),
+  );
+  assert.match(settingsHtml, /Configured Models \(2\)/);
+  assert.match(settingsHtml, /Claude Opus 5\.5/);
+  assert.match(settingsHtml, /GPT Fast/);
+  assert.match(settingsHtml, /Add Model/);
+  assert.match(settingsHtml, /Set Default/);
+  assert.match(settingsHtml, /Default Thinking Level for this Model/);
+});
+
 

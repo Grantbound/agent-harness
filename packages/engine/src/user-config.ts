@@ -3,12 +3,58 @@ import { existsSync, readFileSync } from 'node:fs';
 import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, posix, resolve } from 'node:path';
-import { detectLocalCliProviders, type CliProviderKind, type DetectedCliProvider } from './cli-provider.js';
+import {
+  detectLocalCliProviders,
+  validateCliBinaryPath,
+  type CliProviderKind,
+  type DetectedCliProvider,
+} from './cli-provider.js';
+import { DEFAULT_MODEL } from './constants.js';
 import type { ApprovalMode } from './grants.js';
 import { detectOsSandbox, type OsSandboxKind } from './sandbox.js';
+import { normalizeThinkingLevel, type ThinkingLevel } from './thinking.js';
 import { detectLocalVoiceBinaries, type DetectedVoiceBinary, type VoiceConfig } from './voice.js';
 
 export type ProviderKind = 'openai' | 'anthropic' | CliProviderKind;
+
+export interface ModelProfile {
+  /** Stable identifier slug used by CLI (`--model <id>`), TUI (`/model <id>`), and Studio (`modelId`). */
+  id: string;
+  /** Human-friendly display name shown in selectors. */
+  label: string;
+  provider: ProviderKind;
+  /** Wire model name passed to the provider (may be empty for CLI default). */
+  model: string;
+  /** Optional custom OpenAI-compatible or Anthropic base URL. */
+  baseUrl?: string;
+  /** Optional custom binary path for `claude-cli` / `codex-cli`. */
+  cliPath?: string;
+  /** Legacy/manual plaintext API key fallback (always redacted; UI & CLI store keys in encrypted vault via `apiKeySecret`). */
+  apiKey?: string;
+  /** Optional global encrypted vault secret name (e.g. `MODEL_API_KEY_GEMINI_PRO` or `OPENROUTER_API_KEY`). */
+  apiKeySecret?: string;
+  /** Default thinking level when this model profile is selected. */
+  defaultThinking?: ThinkingLevel;
+  maxOutputTokens?: number;
+  contextWindow?: number;
+}
+
+export interface ConfiguredModelSummary {
+  id: string;
+  label: string;
+  provider: ProviderKind;
+  model: string;
+  baseUrl?: string;
+  cliPath?: string;
+  apiKeySecret?: string;
+  hasApiKey: boolean;
+  defaultThinking?: ThinkingLevel;
+  maxOutputTokens?: number;
+  contextWindow?: number;
+  isDefault: boolean;
+  configured: boolean;
+  source: 'profile' | 'legacy' | 'env';
+}
 
 export interface UserConfig {
   provider?: ProviderKind;
@@ -28,6 +74,130 @@ export interface UserConfig {
   recentWorkspaces?: string[];
   theme?: 'dark' | 'light';
   voice?: VoiceConfig;
+  /** Multi-model profiles selectable per message in CLI, TUI, and Studio GUI. */
+  models?: ModelProfile[];
+  /** Default profile ID from `models`. */
+  defaultModelId?: string;
+}
+
+const VALID_PROVIDERS = new Set<ProviderKind>(['openai', 'anthropic', 'claude-cli', 'codex-cli']);
+const LOOPBACK_URL_RE = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i;
+
+export function isLoopbackBaseUrl(url?: string): boolean {
+  return Boolean(url && LOOPBACK_URL_RE.test(url.trim()));
+}
+
+export function normalizeModelProfileId(raw: string): string {
+  const slug = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+  if (!slug || !/^[a-z0-9]/.test(slug)) {
+    throw new Error('INVALID_MODEL_ID: Model profile ID must start with a letter or digit');
+  }
+  if (slug === 'default') {
+    throw new Error('INVALID_MODEL_ID: "default" is reserved; choose a descriptive ID like "claude-opus" or "gpt-fast"');
+  }
+  return slug;
+}
+
+export function modelProfileSecretName(profileId: string): string {
+  const suffix = profileId
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 48);
+  return `MODEL_API_KEY_${suffix || 'CUSTOM'}`;
+}
+
+function defaultProfileLabel(provider: ProviderKind, model: string, baseUrl?: string): string {
+  const providerTitle =
+    provider === 'anthropic'
+      ? 'Anthropic'
+      : provider === 'claude-cli'
+        ? 'Claude CLI'
+        : provider === 'codex-cli'
+          ? 'Codex CLI'
+          : baseUrl && /generativelanguage\.googleapis\.com/i.test(baseUrl)
+            ? 'Gemini'
+            : baseUrl && /openrouter\.ai/i.test(baseUrl)
+              ? 'OpenRouter'
+              : isLoopbackBaseUrl(baseUrl)
+                ? 'Local'
+                : 'OpenAI';
+  return model.trim() ? `${model.trim()} (${providerTitle})` : providerTitle;
+}
+
+function sanitizeModelProfile(input: Omit<ModelProfile, 'id'> & { id?: string }, existingIds: Set<string>): ModelProfile {
+  if (!VALID_PROVIDERS.has(input.provider)) {
+    throw new Error(`INVALID_PROVIDER: expected openai, anthropic, claude-cli, or codex-cli`);
+  }
+  const model = typeof input.model === 'string' ? input.model.trim() : '';
+  const isCli = input.provider === 'claude-cli' || input.provider === 'codex-cli';
+  const baseUrl = !isCli && typeof input.baseUrl === 'string' ? input.baseUrl.trim() : '';
+  const rawCliPath = isCli && typeof input.cliPath === 'string' ? input.cliPath.trim() : '';
+  const cliPath = rawCliPath ? validateCliBinaryPath(rawCliPath) : '';
+  const label = (typeof input.label === 'string' ? input.label.trim() : '') || defaultProfileLabel(input.provider, model, baseUrl || undefined);
+
+  let id: string;
+  if (input.id && input.id.trim()) {
+    id = normalizeModelProfileId(input.id);
+  } else {
+    const seed = `${input.provider}-${model || label}`
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 56) || input.provider;
+    let candidate = seed === 'default' ? `${input.provider}-model` : seed;
+    let n = 2;
+    while (existingIds.has(candidate)) {
+      candidate = `${seed}-${n++}`;
+    }
+    id = normalizeModelProfileId(candidate);
+  }
+
+  let defaultThinking: ThinkingLevel | undefined;
+  if (input.defaultThinking !== undefined && String(input.defaultThinking).trim() !== '') {
+    const normalized = normalizeThinkingLevel(String(input.defaultThinking));
+    if (!normalized) {
+      throw new Error(`INVALID_THINKING_LEVEL: expected default, off, low, medium, high, or max`);
+    }
+    if (normalized !== 'default') {
+      defaultThinking = normalized;
+    }
+  }
+
+  const maxOutputTokens =
+    typeof input.maxOutputTokens === 'number' && Number.isFinite(input.maxOutputTokens) && input.maxOutputTokens > 0
+      ? Math.min(262_144, Math.floor(input.maxOutputTokens))
+      : undefined;
+  const contextWindow =
+    typeof input.contextWindow === 'number' && Number.isFinite(input.contextWindow) && input.contextWindow >= 4096
+      ? Math.min(4_000_000, Math.floor(input.contextWindow))
+      : undefined;
+
+  const apiKeySecret = !isCli && typeof input.apiKeySecret === 'string' && input.apiKeySecret.trim()
+    ? input.apiKeySecret.trim()
+    : undefined;
+  const apiKey = !isCli && typeof input.apiKey === 'string' && input.apiKey.trim()
+    ? input.apiKey.trim()
+    : undefined;
+
+  return {
+    id,
+    label,
+    provider: input.provider,
+    model,
+    ...(baseUrl ? { baseUrl } : {}),
+    ...(cliPath ? { cliPath } : {}),
+    ...(apiKeySecret ? { apiKeySecret } : {}),
+    ...(apiKey ? { apiKey } : {}),
+    ...(defaultThinking ? { defaultThinking } : {}),
+    ...(maxOutputTokens ? { maxOutputTokens } : {}),
+    ...(contextWindow ? { contextWindow } : {}),
+  };
 }
 
 export function userConfigDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -97,6 +267,105 @@ export async function saveUserConfig(patch: Partial<UserConfig>, env: NodeJS.Pro
   return nextOp;
 }
 
+function legacySyncFieldsForProfile(profile: ModelProfile): Partial<UserConfig> {
+  return {
+    provider: profile.provider,
+    model: profile.model,
+    baseUrl: profile.baseUrl ?? '',
+    cliPath: profile.cliPath ?? '',
+  };
+}
+
+export async function upsertModelProfile(
+  input: Omit<ModelProfile, 'id'> & { id?: string },
+  options: { setDefault?: boolean; env?: NodeJS.ProcessEnv } = {},
+): Promise<{ path: string; config: UserConfig; profile: ModelProfile }> {
+  const env = options.env ?? process.env;
+  const existing = await loadUserConfig(env);
+  const current = Array.isArray(existing.models) ? [...existing.models] : [];
+  const existingIds = new Set(current.map(m => m.id));
+  const sanitized = sanitizeModelProfile(input, existingIds);
+
+  const idx = current.findIndex(m => m.id === sanitized.id);
+  if (idx >= 0) {
+    const prev = current[idx]!;
+    // Preserve prior apiKeySecret / legacy apiKey if caller didn't explicitly replace it
+    current[idx] = {
+      ...sanitized,
+      ...(!sanitized.apiKeySecret && prev.apiKeySecret && sanitized.provider === prev.provider ? { apiKeySecret: prev.apiKeySecret } : {}),
+      ...(!sanitized.apiKey && !sanitized.apiKeySecret && prev.apiKey && sanitized.provider === prev.provider ? { apiKey: prev.apiKey } : {}),
+    };
+  } else {
+    current.push(sanitized);
+  }
+
+  const savedProfile = idx >= 0 ? current[idx]! : sanitized;
+  const shouldBeDefault =
+    options.setDefault === true
+    || !existing.defaultModelId
+    || current.length === 1
+    || existing.defaultModelId === savedProfile.id;
+
+  const patch: Partial<UserConfig> = {
+    models: current,
+    ...(shouldBeDefault
+      ? {
+          defaultModelId: savedProfile.id,
+          ...legacySyncFieldsForProfile(savedProfile),
+        }
+      : {}),
+  };
+
+  const { path, config } = await saveUserConfig(patch, env);
+  return { path, config, profile: savedProfile };
+}
+
+export async function removeModelProfile(
+  id: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{ removed: boolean; config: UserConfig }> {
+  const existing = await loadUserConfig(env);
+  const current = Array.isArray(existing.models) ? existing.models : [];
+  const nextModels = current.filter(m => m.id !== id);
+  if (nextModels.length === current.length) {
+    return { removed: false, config: existing };
+  }
+  const nextDefault =
+    existing.defaultModelId === id
+      ? nextModels[0]?.id
+      : existing.defaultModelId && nextModels.some(m => m.id === existing.defaultModelId)
+        ? existing.defaultModelId
+        : nextModels[0]?.id;
+  const defaultProf = nextDefault ? nextModels.find(m => m.id === nextDefault) : undefined;
+  const patch: Partial<UserConfig> = {
+    models: nextModels.length > 0 ? nextModels : undefined,
+    defaultModelId: nextDefault ?? '',
+    ...(defaultProf ? legacySyncFieldsForProfile(defaultProf) : {}),
+  };
+  const { config } = await saveUserConfig(patch, env);
+  return { removed: true, config };
+}
+
+export async function setDefaultModelProfile(
+  id: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{ config: UserConfig; profile: ModelProfile }> {
+  const existing = await loadUserConfig(env);
+  const current = Array.isArray(existing.models) ? existing.models : [];
+  const target = current.find(m => m.id === id);
+  if (!target) {
+    throw new Error(`MODEL_NOT_FOUND: No configured model profile with id "${id}"`);
+  }
+  const { config } = await saveUserConfig(
+    {
+      defaultModelId: target.id,
+      ...legacySyncFieldsForProfile(target),
+    },
+    env,
+  );
+  return { config, profile: target };
+}
+
 export async function addRecentWorkspace(workspaceDir: string, env: NodeJS.ProcessEnv = process.env): Promise<string[]> {
   const normalized = resolve(workspaceDir);
   const existing = await loadUserConfig(env);
@@ -115,13 +384,132 @@ export async function removeRecentWorkspace(workspaceDir: string, env: NodeJS.Pr
   return next;
 }
 
+function redactKeyValue(key: string): string {
+  return key.length > 8 ? `${key.slice(0, 4)}...${key.slice(-4)}` : '****';
+}
+
 export function redactUserConfig(config: UserConfig): Record<string, unknown> {
   return {
     ...config,
-    ...(config.apiKey
-      ? { apiKey: config.apiKey.length > 8 ? `${config.apiKey.slice(0, 4)}...${config.apiKey.slice(-4)}` : '****' }
+    ...(config.apiKey ? { apiKey: redactKeyValue(config.apiKey) } : {}),
+    ...(Array.isArray(config.models)
+      ? {
+          models: config.models.map(m => ({
+            ...m,
+            ...(m.apiKey ? { apiKey: redactKeyValue(m.apiKey) } : {}),
+          })),
+        }
       : {}),
   };
+}
+
+export async function listConfiguredModels(options: {
+  config?: UserConfig;
+  workspaceRoot?: string;
+  env?: NodeJS.ProcessEnv;
+  detectedClis?: DetectedCliProvider[];
+} = {}): Promise<ConfiguredModelSummary[]> {
+  const env = options.env ?? process.env;
+  const cfg = options.config ?? (await loadUserConfig(env));
+  const { SecretManager } = await import('./secrets.js');
+  const sm = new SecretManager(options.workspaceRoot, env);
+  const vaultOpenAi = Boolean(sm.getSecretForTarget('OPENAI_API_KEY', 'internal:provider'));
+  const vaultAnthropic = Boolean(sm.getSecretForTarget('ANTHROPIC_API_KEY', 'internal:provider'));
+  const hasEnvOpenAi = Boolean(env.OPENAI_API_KEY);
+  const hasEnvAnthropic = Boolean(env.ANTHROPIC_API_KEY);
+
+  const profiles = Array.isArray(cfg.models) ? cfg.models : [];
+  const cliLookup = (provider: CliProviderKind, cliPath?: string): boolean => {
+    if (options.detectedClis && !cliPath) {
+      return Boolean(options.detectedClis.find(c => c.id === provider && c.available));
+    }
+    const detected = detectLocalCliProviders(cliPath ? { [provider]: cliPath } : undefined);
+    return Boolean(detected.find(c => c.id === provider && c.available));
+  };
+
+  if (profiles.length > 0) {
+    const activeDefaultId =
+      cfg.defaultModelId && profiles.some(m => m.id === cfg.defaultModelId)
+        ? cfg.defaultModelId
+        : profiles[0]!.id;
+
+    return profiles.map(p => {
+      const isCli = p.provider === 'claude-cli' || p.provider === 'codex-cli';
+      const hasSecretKey = Boolean(p.apiKeySecret && sm.getSecretForTarget(p.apiKeySecret, 'internal:provider'));
+      const hasLegacyProviderKey =
+        p.provider === 'anthropic'
+          ? Boolean(p.apiKey || hasEnvAnthropic || vaultAnthropic || (cfg.provider === 'anthropic' && cfg.apiKey))
+          : Boolean(p.apiKey || hasEnvOpenAi || vaultOpenAi || (cfg.provider !== 'anthropic' && cfg.apiKey));
+      const hasApiKey = !isCli && (hasSecretKey || hasLegacyProviderKey);
+      const configured = isCli
+        ? cliLookup(p.provider as CliProviderKind, p.cliPath)
+        : hasApiKey || (p.provider === 'openai' && isLoopbackBaseUrl(p.baseUrl));
+
+      return {
+        id: p.id,
+        label: p.label || defaultProfileLabel(p.provider, p.model, p.baseUrl),
+        provider: p.provider,
+        model: p.model,
+        ...(p.baseUrl ? { baseUrl: p.baseUrl } : {}),
+        ...(p.cliPath ? { cliPath: p.cliPath } : {}),
+        ...(p.apiKeySecret ? { apiKeySecret: p.apiKeySecret } : {}),
+        hasApiKey,
+        ...(p.defaultThinking ? { defaultThinking: p.defaultThinking } : {}),
+        ...(p.maxOutputTokens ? { maxOutputTokens: p.maxOutputTokens } : {}),
+        ...(p.contextWindow ? { contextWindow: p.contextWindow } : {}),
+        isDefault: p.id === activeDefaultId,
+        configured,
+        source: 'profile' as const,
+      };
+    });
+  }
+
+  // Synthesize single default entry from legacy config or ambient environment variables
+  const provider: ProviderKind =
+    cfg.provider
+    ?? (hasEnvAnthropic && !hasEnvOpenAi
+      ? 'anthropic'
+      : !hasEnvOpenAi && vaultAnthropic && !vaultOpenAi
+        ? 'anthropic'
+        : 'openai');
+  const isCli = provider === 'claude-cli' || provider === 'codex-cli';
+  const modelName =
+    cfg.model
+    ?? (provider === 'anthropic'
+      ? (env.ANTHROPIC_MODEL ?? 'claude-opus-5-5')
+      : isCli
+        ? ''
+        : (env.OPENAI_MODEL ?? DEFAULT_MODEL));
+  const baseUrl = isCli
+    ? undefined
+    : (cfg.baseUrl ?? (provider === 'anthropic' ? env.ANTHROPIC_BASE_URL : env.OPENAI_BASE_URL));
+  const hasApiKey = isCli
+    ? false
+    : provider === 'anthropic'
+      ? Boolean(cfg.apiKey || hasEnvAnthropic || vaultAnthropic)
+      : Boolean(cfg.apiKey || hasEnvOpenAi || vaultOpenAi);
+  const configured = isCli
+    ? cliLookup(provider as CliProviderKind, cfg.cliPath)
+    : hasApiKey || (provider === 'openai' && isLoopbackBaseUrl(baseUrl));
+  const defaultThinking = normalizeThinkingLevel(cfg.reasoningEffort);
+
+  return [
+    {
+      id: 'default',
+      label: defaultProfileLabel(provider, modelName, baseUrl),
+      provider,
+      model: modelName,
+      ...(baseUrl ? { baseUrl } : {}),
+      ...(cfg.cliPath ? { cliPath: cfg.cliPath } : {}),
+      hasApiKey,
+      ...(defaultThinking && defaultThinking !== 'default' ? { defaultThinking } : {}),
+      ...(cfg.maxOutputTokens ? { maxOutputTokens: cfg.maxOutputTokens } : {}),
+      ...(cfg.contextWindow ? { contextWindow: cfg.contextWindow } : {}),
+      isDefault: true,
+      configured,
+      source: cfg.provider || cfg.model || cfg.baseUrl || cfg.apiKey ? 'legacy' : 'env',
+    },
+  ];
 }
 
 export interface DoctorReport {
@@ -174,11 +562,18 @@ export async function runDoctor(
   const configPath = userConfigPath(env);
   const configExists = existsSync(configPath);
   const userCfg = loadUserConfigSync(env);
-  const customBins = (userCfg.provider === 'claude-cli' || userCfg.provider === 'codex-cli') && userCfg.cliPath
-    ? { [userCfg.provider]: userCfg.cliPath }
-    : undefined;
+  const customBins: Partial<Record<CliProviderKind, string>> = {};
+  if ((userCfg.provider === 'claude-cli' || userCfg.provider === 'codex-cli') && userCfg.cliPath) {
+    customBins[userCfg.provider] = userCfg.cliPath;
+  }
+  for (const m of userCfg.models ?? []) {
+    if ((m.provider === 'claude-cli' || m.provider === 'codex-cli') && m.cliPath && !customBins[m.provider]) {
+      customBins[m.provider] = m.cliPath;
+    }
+  }
+  const hasCustomBins = Object.keys(customBins).length > 0;
 
-  const probeKey = `${env.PATH ?? ''}|${env.GRANTBOUND_CONFIG_DIR ?? ''}|${env.XDG_CONFIG_HOME ?? ''}|${customBins ? JSON.stringify(customBins) : ''}`;
+  const probeKey = `${env.PATH ?? ''}|${env.GRANTBOUND_CONFIG_DIR ?? ''}|${env.XDG_CONFIG_HOME ?? ''}|${hasCustomBins ? JSON.stringify(customBins) : ''}`;
   const cachedProbe = !options.forceRefresh ? doctorProbeCache.get(probeKey) : undefined;
   let osSandbox: OsSandboxKind;
   let detectedClis: DetectedCliProvider[];
@@ -189,7 +584,7 @@ export async function runDoctor(
     detectedVoiceBinaries = cachedProbe.detectedVoiceBinaries;
   } else {
     osSandbox = detectOsSandbox();
-    detectedClis = detectLocalCliProviders(customBins);
+    detectedClis = detectLocalCliProviders(hasCustomBins ? customBins : undefined);
     detectedVoiceBinaries = detectLocalVoiceBinaries(env);
     if (doctorProbeCache.size > 16) doctorProbeCache.clear();
     doctorProbeCache.set(probeKey, { at: Date.now(), osSandbox, detectedClis, detectedVoiceBinaries });
@@ -202,16 +597,24 @@ export async function runDoctor(
   const sm = new SecretManager(options.workspaceRoot, env);
   const secretsCount = sm.listSecrets().length;
   const varsCount = sm.listVars().length;
+  const profiles = Array.isArray(userCfg.models) ? userCfg.models : [];
   const isCliProvider = userCfg.provider === 'claude-cli' || userCfg.provider === 'codex-cli';
-  const cliReady = isCliProvider && Boolean(detectedClis.find(c => c.id === userCfg.provider && c.available));
+  const cliReady =
+    (isCliProvider && Boolean(detectedClis.find(c => c.id === userCfg.provider && c.available)))
+    || profiles.some(
+      m => (m.provider === 'claude-cli' || m.provider === 'codex-cli')
+        && Boolean(detectedClis.find(c => c.id === m.provider && c.available)),
+    );
   const hasEnvKey = Boolean(env.OPENAI_API_KEY || env.ANTHROPIC_API_KEY);
-  const isLoopbackBaseUrl = Boolean(
-    userCfg.baseUrl && /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i.test(userCfg.baseUrl.trim()),
+  const hasCfgKey = Boolean(
+    userCfg.apiKey
+    || (userCfg.provider !== 'anthropic' && isLoopbackBaseUrl(userCfg.baseUrl))
+    || profiles.some(m => Boolean(m.apiKey || (m.provider === 'openai' && isLoopbackBaseUrl(m.baseUrl)))),
   );
-  const hasCfgKey = Boolean(userCfg.apiKey || (userCfg.provider !== 'anthropic' && isLoopbackBaseUrl));
   const hasVaultKey = Boolean(
     sm.getSecretForTarget('OPENAI_API_KEY', 'internal:provider')
-    || sm.getSecretForTarget('ANTHROPIC_API_KEY', 'internal:provider'),
+    || sm.getSecretForTarget('ANTHROPIC_API_KEY', 'internal:provider')
+    || profiles.some(m => Boolean(m.apiKeySecret && sm.getSecretForTarget(m.apiKeySecret, 'internal:provider'))),
   );
   const providerConfigured = cliReady || hasEnvKey || hasCfgKey || hasVaultKey;
   const providerSource: DoctorReport['providerSource'] = cliReady

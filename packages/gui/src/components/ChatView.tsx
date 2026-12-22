@@ -20,12 +20,16 @@ import {
 import {
   APPROVAL_MODES,
   MODE_BY_ID,
+  THINKING_LEVEL_BY_ID,
+  THINKING_LEVEL_OPTIONS,
   type ApprovalMode,
+  type ConfiguredModelDto,
   type FeedItem,
   type PendingApproval,
   type PreparedActionDto,
   type ReceiptDto,
   type SessionReverseResultDto,
+  type ThinkingLevel,
   type TokenUsageDto,
   type VoiceConfigDto,
   type WorkspaceFileContentDto,
@@ -60,6 +64,11 @@ interface ChatViewProps {
   allowlistCount: number;
   modelLabel: string;
   modelConfigured: boolean;
+  models?: ConfiguredModelDto[];
+  selectedModelId?: string;
+  selectedThinkingLevel?: ThinkingLevel;
+  onSelectModel?: (modelId: string) => void;
+  onSelectThinkingLevel?: (level: ThinkingLevel) => void;
   voiceConfig?: VoiceConfigDto;
   isRunning: boolean;
   feed: FeedItem[];
@@ -71,7 +80,7 @@ interface ChatViewProps {
   receipts: ReceiptDto[];
   sessionReceipts?: ReceiptDto[];
   sessionUsage?: TokenUsageDto;
-  onSendPrompt: (prompt: string) => Promise<void>;
+  onSendPrompt: (prompt: string, options?: { modelId?: string; thinkingLevel?: ThinkingLevel }) => Promise<void>;
   onCancelRun: () => Promise<void>;
   onChangeChatMode: (mode: ApprovalMode) => Promise<void>;
   onRenameChat: (title: string) => Promise<void>;
@@ -370,12 +379,21 @@ const ToolActivityRow = React.memo(function ToolActivityRow({
 
 const AssistantFeedBubble = React.memo(function AssistantFeedBubble({ item }: { item: FeedItem }) {
   const [showThoughts, setShowThoughts] = useState(false);
+  const thinkingMeta = item.thinkingLevel && item.thinkingLevel !== 'default'
+    ? THINKING_LEVEL_BY_ID[item.thinkingLevel]
+    : undefined;
   return (
     <div className="bubble-row assistant">
       <div className="assistant-avatar">
         <GrantboundLogo size={20} />
       </div>
       <div className="bubble assistant">
+        {(item.modelLabel || thinkingMeta) && (
+          <div className="bubble-meta-line">
+            {item.modelLabel && <span className="bubble-meta-pill">{item.modelLabel}</span>}
+            {thinkingMeta && <span className="bubble-meta-pill">Thinking: {thinkingMeta.shortLabel}</span>}
+          </div>
+        )}
         {item.reasoning && (
           <div className="reasoning-block" style={{ marginBottom: item.text ? '8px' : 0 }}>
             <button
@@ -404,6 +422,11 @@ export function ChatView({
   allowlistCount,
   modelLabel,
   modelConfigured,
+  models = [],
+  selectedModelId,
+  selectedThinkingLevel = 'default',
+  onSelectModel,
+  onSelectThinkingLevel,
   voiceConfig,
   isRunning,
   feed,
@@ -435,6 +458,8 @@ export function ChatView({
   const [prompt, setPrompt] = useState('');
   const [modeMenuOpen, setModeMenuOpen] = useState(false);
   const [modeInfoOpen, setModeInfoOpen] = useState(false);
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [thinkingMenuOpen, setThinkingMenuOpen] = useState(false);
   const [rightDrawer, setRightDrawer] = useState<'none' | 'activity' | 'files'>('none');
   const [activityScope, setActivityScope] = useState<'session' | 'all'>('session');
   const [editingTitle, setEditingTitle] = useState(false);
@@ -573,6 +598,8 @@ export function ChatView({
       if (modeRef.current && !modeRef.current.contains(e.target as Node)) {
         setModeMenuOpen(false);
         setModeInfoOpen(false);
+        setModelMenuOpen(false);
+        setThinkingMenuOpen(false);
       }
     };
     document.addEventListener('mousedown', onDocClick);
@@ -611,11 +638,20 @@ export function ChatView({
 
   const [submitting, setSubmitting] = useState(false);
 
+  const activeModel =
+    models.find(m => m.id === selectedModelId)
+    ?? models.find(m => m.isDefault)
+    ?? models[0];
+  const effectiveThinkingMeta = THINKING_LEVEL_BY_ID[selectedThinkingLevel] ?? THINKING_LEVEL_BY_ID.default;
+
   const sendSafe = async (text: string, restoreOnFailure = false) => {
     if (submitting || isRunning) return;
     setSubmitting(true);
     try {
-      await onSendPrompt(text);
+      await onSendPrompt(text, {
+        ...(activeModel?.id ? { modelId: activeModel.id } : {}),
+        thinkingLevel: selectedThinkingLevel,
+      });
     } catch {
       if (restoreOnFailure) {
         handleTextareaChange(text);
@@ -1164,7 +1200,7 @@ export function ChatView({
               />
 
               <div className="composer-bar">
-                {/* Per-Chat Approval Mode Picker + Tooltip Info */}
+                {/* Per-Chat Approval Mode Picker + Per-Message Model & Thinking Level Pickers */}
                 <div className="composer-controls" ref={modeRef}>
                   <div className="mode-picker-wrap">
                     <button
@@ -1173,6 +1209,8 @@ export function ChatView({
                       onClick={() => {
                         setModeMenuOpen(v => !v);
                         setModeInfoOpen(false);
+                        setModelMenuOpen(false);
+                        setThinkingMenuOpen(false);
                       }}
                       title={`${modeMeta.label} (this chat): ${modeMeta.tagline}`}
                     >
@@ -1192,6 +1230,8 @@ export function ChatView({
                       onClick={() => {
                         setModeInfoOpen(v => !v);
                         setModeMenuOpen(false);
+                        setModelMenuOpen(false);
+                        setThinkingMenuOpen(false);
                       }}
                     >
                       <InfoIcon size={14} />
@@ -1282,6 +1322,150 @@ export function ChatView({
                             Manage Allowlist &amp; Permissions →
                           </button>
                         </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Per-Message Model Picker */}
+                  <div className="mode-picker-wrap">
+                    <button
+                      type="button"
+                      className={`mode-pill composer-picker-pill ${activeModel && !activeModel.configured ? 'tone-warn' : ''}`}
+                      aria-label="Select model for this message"
+                      aria-haspopup="menu"
+                      aria-expanded={modelMenuOpen}
+                      title={
+                        activeModel
+                          ? `Model for next message: ${activeModel.label} (${activeModel.provider}${activeModel.model ? ` · ${activeModel.model}` : ''})`
+                          : 'Select AI model for this message'
+                      }
+                      onClick={() => {
+                        setModelMenuOpen(v => !v);
+                        setThinkingMenuOpen(false);
+                        setModeMenuOpen(false);
+                        setModeInfoOpen(false);
+                      }}
+                    >
+                      <span className={`status-dot ${(activeModel ? activeModel.configured : modelConfigured) ? 'ok' : 'warn'}`} />
+                      <span className="composer-picker-label">{activeModel?.label ?? modelLabel}</span>
+                      <ChevronDownIcon size={12} />
+                    </button>
+
+                    {modelMenuOpen && (
+                      <div className="mode-popover composer-model-popover" role="menu" aria-label="Choose model">
+                        <div className="mode-popover-header">
+                          <span>Model for next message</span>
+                          <span className="badge">{models.length || 1} configured</span>
+                        </div>
+                        {models.length > 0 ? (
+                          models.map(m => {
+                            const active = activeModel?.id === m.id;
+                            return (
+                              <button
+                                key={m.id}
+                                type="button"
+                                role="menuitemradio"
+                                aria-checked={active}
+                                className={`mode-option ${active ? 'active' : ''}`}
+                                onClick={() => {
+                                  setModelMenuOpen(false);
+                                  onSelectModel?.(m.id);
+                                }}
+                              >
+                                <div className="mode-option-icon" style={{ marginTop: 4 }}>
+                                  <span className={`status-dot ${m.configured ? 'ok' : 'warn'}`} />
+                                </div>
+                                <div className="mode-option-body">
+                                  <div className="mode-option-title">
+                                    <strong>{m.label}</strong>
+                                    {active && <span className="badge allow">Selected</span>}
+                                    {m.isDefault && <span className="badge">Default</span>}
+                                    {!m.configured && <span className="badge warn">Needs key</span>}
+                                  </div>
+                                  <div className="mode-option-desc mono">
+                                    {m.provider}
+                                    {m.model ? ` · ${m.model}` : ' · CLI default'}
+                                    {m.defaultThinking ? ` · default ${m.defaultThinking}` : ''}
+                                  </div>
+                                </div>
+                              </button>
+                            );
+                          })
+                        ) : (
+                          <div className="mode-option">
+                            <div className="mode-option-body">
+                              <div className="mode-option-title"><strong>{modelLabel}</strong></div>
+                              <div className="mode-option-desc">Add multiple models in Settings to switch per message.</div>
+                            </div>
+                          </div>
+                        )}
+                        <div className="mode-popover-footer">
+                          <button
+                            type="button"
+                            className="link-btn"
+                            onClick={() => {
+                              setModelMenuOpen(false);
+                              onOpenModelSettings();
+                            }}
+                          >
+                            Manage &amp; add models in Settings →
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Per-Message Thinking Level Picker */}
+                  <div className="mode-picker-wrap">
+                    <button
+                      type="button"
+                      className={`mode-pill ${selectedThinkingLevel !== 'default' && selectedThinkingLevel !== 'off' ? 'tone-info' : ''}`}
+                      aria-label="Select thinking level for this message"
+                      aria-haspopup="menu"
+                      aria-expanded={thinkingMenuOpen}
+                      title={`Thinking level for next message: ${effectiveThinkingMeta.label} — ${effectiveThinkingMeta.description}`}
+                      onClick={() => {
+                        setThinkingMenuOpen(v => !v);
+                        setModelMenuOpen(false);
+                        setModeMenuOpen(false);
+                        setModeInfoOpen(false);
+                      }}
+                    >
+                      <SparklesIcon size={12} />
+                      <span>Think: {effectiveThinkingMeta.shortLabel}</span>
+                      <ChevronDownIcon size={12} />
+                    </button>
+
+                    {thinkingMenuOpen && (
+                      <div className="mode-popover composer-thinking-popover" role="menu" aria-label="Choose thinking level">
+                        <div className="mode-popover-header">
+                          <span>Thinking level for next message</span>
+                          <span className="badge">Per message</span>
+                        </div>
+                        {THINKING_LEVEL_OPTIONS.map(opt => {
+                          const active = selectedThinkingLevel === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              role="menuitemradio"
+                              aria-checked={active}
+                              className={`mode-option ${active ? 'active' : ''}`}
+                              onClick={() => {
+                                setThinkingMenuOpen(false);
+                                onSelectThinkingLevel?.(opt.id);
+                              }}
+                            >
+                              <div className="mode-option-body">
+                                <div className="mode-option-title">
+                                  <strong>{opt.label}</strong>
+                                  {active && <span className="badge allow">Active</span>}
+                                </div>
+                                <div className="mode-option-desc">{opt.description}</div>
+                              </div>
+                            </button>
+                          );
+                        })}
                       </div>
                     )}
                   </div>

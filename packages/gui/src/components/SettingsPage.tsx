@@ -4,8 +4,10 @@ import { startWavRecording, type ActiveRecording } from '../audio';
 import type { AuthorizedViewDto } from '../grantbound-renderer';
 import {
   APPROVAL_MODES,
+  THINKING_LEVEL_OPTIONS,
   type AllowlistRuleDto,
   type ApprovalMode,
+  type ConfiguredModelDto,
   type DelegationDto,
   type PolicyCatalogEntryDto,
   type PolicyCategory,
@@ -17,6 +19,7 @@ import {
   type SecretMetaDto,
   type SettingsTab,
   type StudioSettingsDto,
+  type ThinkingLevel,
   type VarDto,
   type VoiceConfigDto,
   type VoiceEngineKind,
@@ -50,6 +53,7 @@ export interface SettingsUpdatePatch {
   baseUrl?: string;
   cliPath?: string;
   apiKey?: string;
+  defaultModelId?: string;
   reasoningEffort?: string;
   maxOutputTokens?: number | null;
   contextWindow?: number | null;
@@ -60,6 +64,21 @@ export interface SettingsUpdatePatch {
   osSandbox?: 'auto' | 'strict' | 'off';
   theme?: 'dark' | 'light';
   voice?: VoiceConfigDto;
+}
+
+export interface ModelProfileUpsertPayload {
+  id?: string;
+  label?: string;
+  provider: ProviderKind;
+  model?: string;
+  baseUrl?: string;
+  cliPath?: string;
+  apiKey?: string;
+  apiKeySecret?: string;
+  defaultThinking?: ThinkingLevel;
+  maxOutputTokens?: number | null;
+  contextWindow?: number | null;
+  setDefault?: boolean;
 }
 
 type ProviderTileId = 'anthropic' | 'openai' | 'gemini' | 'openrouter' | 'ollama' | 'claude-cli' | 'codex-cli';
@@ -190,6 +209,9 @@ interface SettingsPageProps {
   secrets: SecretMetaDto[];
   vars: VarDto[];
   onUpdateSettings: (patch: SettingsUpdatePatch) => Promise<void>;
+  onSaveModelProfile?: (payload: ModelProfileUpsertPayload) => Promise<void>;
+  onDeleteModelProfile?: (id: string) => Promise<void>;
+  onSetDefaultModelProfile?: (id: string) => Promise<void>;
   onRefreshSettings: () => Promise<void>;
   onCreateAllowlistRule: Parameters<typeof AllowlistEditor>[0]['onCreateRule'];
   onUpdateAllowlistRule: Parameters<typeof AllowlistEditor>[0]['onUpdateRule'];
@@ -361,6 +383,9 @@ export function SettingsPage({
   secrets,
   vars,
   onUpdateSettings,
+  onSaveModelProfile,
+  onDeleteModelProfile,
+  onSetDefaultModelProfile,
   onRefreshSettings,
   onCreateAllowlistRule,
   onUpdateAllowlistRule,
@@ -379,7 +404,12 @@ export function SettingsPage({
   onRestoreDefaultPolicies,
   onRevokeDelegation,
 }: SettingsPageProps) {
-  // General & Models form state
+  // General & Models form state (multi-model profile editor)
+  const [editingModelId, setEditingModelId] = useState<string | null>(null);
+  const [isAddingNewModel, setIsAddingNewModel] = useState(false);
+  const [modelLabelInput, setModelLabelInput] = useState('');
+  const [modelDefaultThinking, setModelDefaultThinking] = useState<ThinkingLevel>('default');
+  const [busyModelId, setBusyModelId] = useState<string | null>(null);
   const [provider, setProvider] = useState<ProviderKind>('anthropic');
   const [selectedTile, setSelectedTile] = useState<ProviderTileId>('anthropic');
   const [model, setModel] = useState('');
@@ -493,6 +523,45 @@ export function SettingsPage({
   const [resourceSensitivityFilter, setResourceSensitivityFilter] = useState<string>('all');
   const [showAllResources, setShowAllResources] = useState(false);
 
+  const configuredModels: ConfiguredModelDto[] = settings?.models ?? [];
+  const savedProfiles = configuredModels.filter(m => m.source === 'profile');
+
+  const loadProfileIntoForm = useCallback((profile: ConfiguredModelDto) => {
+    setEditingModelId(profile.source === 'profile' ? profile.id : null);
+    setIsAddingNewModel(false);
+    setModelLabelInput(profile.source === 'profile' ? profile.label : '');
+    setModelDefaultThinking(profile.defaultThinking ?? 'default');
+    const nextProvider = profile.provider ?? 'anthropic';
+    const nextBaseUrl = profile.baseUrl ?? '';
+    setProvider(nextProvider);
+    setSelectedTile(inferProviderTile(nextProvider, nextBaseUrl));
+    setModel(profile.model ?? '');
+    setBaseUrl(nextBaseUrl);
+    setShowCustomBaseUrl(Boolean(nextBaseUrl && nextProvider === 'anthropic'));
+    setCliPath(profile.cliPath ?? '');
+    setApiKey('');
+    setModelTestResult(null);
+    modelDirtyRef.current = false;
+    setGeneralDirty(false);
+  }, []);
+
+  const startNewModelProfile = () => {
+    setEditingModelId(null);
+    setIsAddingNewModel(true);
+    setModelLabelInput('');
+    setModelDefaultThinking('default');
+    setProvider('openai');
+    setSelectedTile('openai');
+    setModel('gpt-6.2-sol');
+    setBaseUrl('');
+    setShowCustomBaseUrl(false);
+    setCliPath('');
+    setApiKey('');
+    setModelTestResult(null);
+    modelDirtyRef.current = true;
+    setGeneralDirty(true);
+  };
+
   useEffect(() => {
     if (!settings) return;
     if (lastWorkspaceRef.current !== settings.workspace) {
@@ -507,15 +576,37 @@ export function SettingsPage({
       diagnosticsAutoExpandedRef.current = true;
       setShowDiagnostics(true);
     }
-    if (!modelDirtyRef.current) {
-      const nextProvider = settings.config.provider ?? 'anthropic';
-      const nextBaseUrl = settings.config.baseUrl ?? '';
-      setProvider(nextProvider);
-      setSelectedTile(inferProviderTile(nextProvider, nextBaseUrl));
-      setModel(settings.config.model ?? '');
-      setBaseUrl(nextBaseUrl);
-      setShowCustomBaseUrl(Boolean(nextBaseUrl && nextProvider === 'anthropic'));
-      setCliPath(settings.config.cliPath ?? '');
+    if (!modelDirtyRef.current && !isAddingNewModel) {
+      const profiles = settings.models ?? [];
+      const targetProfile =
+        (editingModelId ? profiles.find(m => m.id === editingModelId) : undefined)
+        ?? profiles.find(m => m.isDefault)
+        ?? profiles[0];
+      if (targetProfile && targetProfile.source === 'profile') {
+        setEditingModelId(targetProfile.id);
+        setModelLabelInput(targetProfile.label);
+        setModelDefaultThinking(targetProfile.defaultThinking ?? 'default');
+        const nextProvider = targetProfile.provider;
+        const nextBaseUrl = targetProfile.baseUrl ?? '';
+        setProvider(nextProvider);
+        setSelectedTile(inferProviderTile(nextProvider, nextBaseUrl));
+        setModel(targetProfile.model ?? '');
+        setBaseUrl(nextBaseUrl);
+        setShowCustomBaseUrl(Boolean(nextBaseUrl && nextProvider === 'anthropic'));
+        setCliPath(targetProfile.cliPath ?? '');
+      } else {
+        setEditingModelId(null);
+        setModelLabelInput('');
+        setModelDefaultThinking((settings.config.reasoningEffort as ThinkingLevel | undefined) || 'default');
+        const nextProvider = settings.config.provider ?? 'anthropic';
+        const nextBaseUrl = settings.config.baseUrl ?? '';
+        setProvider(nextProvider);
+        setSelectedTile(inferProviderTile(nextProvider, nextBaseUrl));
+        setModel(settings.config.model ?? '');
+        setBaseUrl(nextBaseUrl);
+        setShowCustomBaseUrl(Boolean(nextBaseUrl && nextProvider === 'anthropic'));
+        setCliPath(settings.config.cliPath ?? '');
+      }
     }
     if (!defaultsDirtyRef.current) {
       setDefaultMode(settings.defaultMode ?? settings.config.approvalMode ?? 'ask');
@@ -542,7 +633,7 @@ export function SettingsPage({
       setVoiceAutoSend(Boolean(v.autoSend));
       setVoiceAllowRemote(Boolean(v.allowRemoteEndpoint));
     }
-  }, [settings]);
+  }, [settings, editingModelId, isAddingNewModel]);
 
   useEffect(() => {
     return () => {
@@ -667,6 +758,7 @@ export function SettingsPage({
   const detectedClis = settings?.doctor.detectedClis ?? [];
   const selectedCliInfo = isCliProvider ? detectedClis.find(c => c.id === provider) : undefined;
   const detectedVoiceBins = settings?.doctor.detectedVoiceBinaries ?? [];
+  const editingProfileObj = editingModelId ? savedProfiles.find(p => p.id === editingModelId) : undefined;
 
   const handleSelectProviderTile = (tile: ProviderTileDef) => {
     markGeneralDirty();
@@ -682,26 +774,82 @@ export function SettingsPage({
     }
   };
 
-  const handleSaveModel = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const saveModelProfileInternal = async (setDefault: boolean) => {
     setFormError(null);
     setSavingGeneral(true);
     try {
-      await onUpdateSettings({
-        provider,
-        model: model.trim(),
-        baseUrl: isCliProvider ? '' : baseUrl.trim(),
-        cliPath: isCliProvider ? cliPath.trim() : '',
-        ...(!isCliProvider && apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
-      });
+      if (onSaveModelProfile) {
+        await onSaveModelProfile({
+          ...(editingModelId && !isAddingNewModel ? { id: editingModelId } : {}),
+          label: modelLabelInput.trim() || undefined,
+          provider,
+          model: model.trim(),
+          baseUrl: isCliProvider ? '' : baseUrl.trim(),
+          cliPath: isCliProvider ? cliPath.trim() : '',
+          ...(!isCliProvider && apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+          defaultThinking: modelDefaultThinking,
+          setDefault,
+        });
+      } else {
+        await onUpdateSettings({
+          provider,
+          model: model.trim(),
+          baseUrl: isCliProvider ? '' : baseUrl.trim(),
+          cliPath: isCliProvider ? cliPath.trim() : '',
+          ...(!isCliProvider && apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+        });
+      }
       modelDirtyRef.current = false;
       setGeneralDirty(false);
+      setIsAddingNewModel(false);
       setApiKey('');
-      flash(`Saved ${activeTileDef.label} model settings.`);
+      flash(
+        isAddingNewModel
+          ? `Added ${modelLabelInput.trim() || model.trim() || activeTileDef.label} to your models.`
+          : `Saved ${modelLabelInput.trim() || activeTileDef.label} model settings.`,
+      );
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Failed to save model settings');
     } finally {
       setSavingGeneral(false);
+    }
+  };
+
+  const handleSaveModel = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await saveModelProfileInternal(!isAddingNewModel && (!editingModelId || Boolean(editingProfileObj?.isDefault)));
+  };
+
+  const handleRemoveSavedModel = async (m: ConfiguredModelDto) => {
+    if (!onDeleteModelProfile) return;
+    setFormError(null);
+    setBusyModelId(m.id);
+    try {
+      await onDeleteModelProfile(m.id);
+      if (editingModelId === m.id) {
+        setEditingModelId(null);
+        modelDirtyRef.current = false;
+        setGeneralDirty(false);
+      }
+      flash(`Removed model "${m.label}".`);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Failed to remove model');
+    } finally {
+      setBusyModelId(null);
+    }
+  };
+
+  const handleMakeDefaultModel = async (m: ConfiguredModelDto) => {
+    if (!onSetDefaultModelProfile) return;
+    setFormError(null);
+    setBusyModelId(m.id);
+    try {
+      await onSetDefaultModelProfile(m.id);
+      flash(`Default model set to "${m.label}".`);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Failed to set default model');
+    } finally {
+      setBusyModelId(null);
     }
   };
 
@@ -746,21 +894,30 @@ export function SettingsPage({
     }
   };
 
-  const handleTestModelConnection = async () => {
+  const handleTestModelConnection = async (profileOverride?: ConfiguredModelDto) => {
     setFormError(null);
     setModelTestResult(null);
     setModelTesting(true);
+    const targetProvider = profileOverride ? profileOverride.provider : provider;
+    const targetModel = profileOverride ? profileOverride.model : model.trim();
+    const targetIsCli = targetProvider === 'claude-cli' || targetProvider === 'codex-cli';
     try {
       const res = await apiFetch('/api/config/test', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          provider,
-          model: model.trim() || undefined,
-          baseUrl: isCliProvider ? '' : baseUrl.trim(),
-          cliPath: isCliProvider ? cliPath.trim() : '',
-          ...(!isCliProvider && apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
-        }),
+        body: JSON.stringify(
+          profileOverride
+            ? { modelId: profileOverride.id }
+            : {
+                ...(editingModelId && !isAddingNewModel ? { modelId: editingModelId } : {}),
+                provider: targetProvider,
+                model: targetModel || undefined,
+                baseUrl: targetIsCli ? '' : baseUrl.trim(),
+                cliPath: targetIsCli ? cliPath.trim() : '',
+                ...(!targetIsCli && apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+                thinkingLevel: modelDefaultThinking,
+              },
+        ),
       });
       const data = await res.json().catch(() => ({})) as {
         ok?: boolean;
@@ -773,16 +930,16 @@ export function SettingsPage({
       if (res.ok && data.ok) {
         setModelTestResult({
           ok: true,
-          provider: data.provider ?? provider,
-          model: data.model ?? (model.trim() || 'default'),
+          provider: data.provider ?? targetProvider,
+          model: data.model ?? (targetModel || 'default'),
           latencyMs: data.latencyMs,
           replyPreview: data.replyPreview,
         });
       } else {
         setModelTestResult({
           ok: false,
-          provider: data.provider ?? provider,
-          model: data.model ?? (model.trim() || 'default'),
+          provider: data.provider ?? targetProvider,
+          model: data.model ?? (targetModel || 'default'),
           latencyMs: data.latencyMs,
           error: data.error ?? `Connection test failed (HTTP ${res.status})`,
         });
@@ -790,8 +947,8 @@ export function SettingsPage({
     } catch (err) {
       setModelTestResult({
         ok: false,
-        provider,
-        model: model.trim() || 'default',
+        provider: targetProvider,
+        model: targetModel || 'default',
         error: err instanceof Error ? err.message : 'Connection test failed',
       });
     } finally {
@@ -1110,25 +1267,150 @@ export function SettingsPage({
         <div className="settings-content">
           {formError && <div className="alert-error">{formError}</div>}
 
-          {/* GENERAL & MODELS (Unified Provider Cards + Separated Workspace Defaults & Appearance) */}
+          {/* GENERAL & MODELS (Multi-Model Profiles + Provider Cards + Workspace Defaults) */}
           {activeTab === 'general' && (
             <div className="stack-list">
-              {/* Card 1: AI Model & Provider */}
+              {/* Card 1: AI Models & Providers */}
               <form className="panel-card form-stack" onSubmit={e => void handleSaveModel(e)}>
                 <div className="panel-card-header">
                   <div>
-                    <strong>1. AI Model &amp; Provider</strong>
+                    <strong>1. AI Models &amp; Providers</strong>
                     <div className="muted-tiny">
-                      Choose how Studio connects to your AI model — use an API key, local Ollama, or a local coding CLI.
+                      Configure multiple models across API keys, local Ollama, and local coding CLIs — then pick any model &amp; thinking level on each chat message.
                     </div>
                   </div>
                   <div className="row-actions">
                     {generalDirty && <span className="badge warn">Unsaved changes</span>}
                     <span className={`badge ${settings?.activeModelConfigured ? 'allow' : 'warn'}`}>
                       {settings?.activeModelConfigured
-                        ? `Connected (${settings.doctor.providerSource})`
+                        ? `${savedProfiles.length || 1} model${(savedProfiles.length || 1) === 1 ? '' : 's'} ready`
                         : 'Setup needed'}
                     </span>
+                    {onSaveModelProfile && (
+                      <button
+                        type="button"
+                        className="btn secondary"
+                        onClick={startNewModelProfile}
+                      >
+                        <PlusIcon size={13} /> Add Model
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Configured Models List */}
+                {savedProfiles.length > 0 && (
+                  <div className="settings-sub-section">
+                    <div className="settings-sub-label">
+                      Configured Models ({savedProfiles.length}){' '}
+                      <span className="muted-tiny">(selectable in chat composer, TUI, and CLI)</span>
+                    </div>
+                    <div className="model-profiles-list">
+                      {savedProfiles.map(m => {
+                        const isEditing = !isAddingNewModel && editingModelId === m.id;
+                        const rowBusy = busyModelId === m.id;
+                        return (
+                          <div key={m.id} className={`model-profile-row ${isEditing ? 'editing' : ''}`}>
+                            <div className="model-profile-main">
+                              <div className="model-profile-head">
+                                <span className={`status-dot ${m.configured ? 'ok' : 'warn'}`} />
+                                <strong>{m.label}</strong>
+                                {m.isDefault && <span className="badge allow">Default</span>}
+                                {m.defaultThinking && (
+                                  <span className="badge">Thinking: {m.defaultThinking}</span>
+                                )}
+                                {!m.configured && <span className="badge warn">Needs key / CLI</span>}
+                              </div>
+                              <div className="model-profile-sub mono">
+                                <span>id: {m.id}</span>
+                                <span>·</span>
+                                <span>{m.provider}</span>
+                                {m.model && (
+                                  <>
+                                    <span>·</span>
+                                    <span>{m.model}</span>
+                                  </>
+                                )}
+                                {m.baseUrl && (
+                                  <>
+                                    <span>·</span>
+                                    <span>{m.baseUrl}</span>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+                            <div className="row-actions">
+                              {!m.isDefault && onSetDefaultModelProfile && (
+                                <button
+                                  type="button"
+                                  className="btn subtle"
+                                  disabled={rowBusy || savingGeneral}
+                                  onClick={() => void handleMakeDefaultModel(m)}
+                                >
+                                  Set Default
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="btn subtle"
+                                disabled={rowBusy || modelTesting}
+                                onClick={() => void handleTestModelConnection(m)}
+                              >
+                                Test
+                              </button>
+                              <button
+                                type="button"
+                                className="btn subtle"
+                                disabled={rowBusy}
+                                onClick={() => loadProfileIntoForm(m)}
+                                title="Edit model profile"
+                              >
+                                <EditIcon size={12} /> {isEditing ? 'Editing' : 'Edit'}
+                              </button>
+                              {onDeleteModelProfile && (
+                                <button
+                                  type="button"
+                                  className="btn subtle"
+                                  disabled={rowBusy}
+                                  onClick={() => void handleRemoveSavedModel(m)}
+                                  title="Remove model profile"
+                                  aria-label={`Remove ${m.label}`}
+                                >
+                                  <TrashIcon size={12} />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {savedProfiles.length > 0 && <div className="settings-divider" />}
+
+                <div className="settings-sub-section">
+                  <div className="settings-sub-label" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span>
+                      {isAddingNewModel
+                        ? 'Add New Model Profile'
+                        : editingProfileObj
+                          ? `Editing Model: ${editingProfileObj.label}`
+                          : 'Configure Primary Model'}
+                    </span>
+                    {isAddingNewModel && savedProfiles.length > 0 && (
+                      <button
+                        type="button"
+                        className="link-btn"
+                        onClick={() => {
+                          setIsAddingNewModel(false);
+                          const def = savedProfiles.find(m => m.isDefault) ?? savedProfiles[0];
+                          if (def) loadProfileIntoForm(def);
+                        }}
+                      >
+                        Cancel adding
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -1194,28 +1476,41 @@ export function SettingsPage({
 
                 <div className="settings-divider" />
 
-                {/* Step 2: Model Selection */}
+                {/* Step 2: Model Selection, Display Name & Default Thinking */}
                 <div className="form-stack">
-                  <label className="field">
-                    <span>
-                      Model ID{' '}
-                      <em className="muted">
-                        {isCliProvider ? '(optional — leave blank to use your CLI default)' : `(${activeTileDef.label})`}
-                      </em>
-                    </span>
-                    <input
-                      value={model}
-                      onChange={e => {
-                        markGeneralDirty();
-                        setModel(e.target.value);
-                      }}
-                      placeholder={
-                        isCliProvider
-                          ? `${activeTileDef.defaultModel} (or leave blank)`
-                          : activeTileDef.defaultModel
-                      }
-                    />
-                  </label>
+                  <div className="form-row-2">
+                    <label className="field">
+                      <span>
+                        Model ID{' '}
+                        <em className="muted">
+                          {isCliProvider ? '(optional — leave blank to use your CLI default)' : `(${activeTileDef.label})`}
+                        </em>
+                      </span>
+                      <input
+                        value={model}
+                        onChange={e => {
+                          markGeneralDirty();
+                          setModel(e.target.value);
+                        }}
+                        placeholder={
+                          isCliProvider
+                            ? `${activeTileDef.defaultModel} (or leave blank)`
+                            : activeTileDef.defaultModel
+                        }
+                      />
+                    </label>
+                    <label className="field">
+                      <span>Display Label <em className="muted">(shown in chat model picker)</em></span>
+                      <input
+                        value={modelLabelInput}
+                        onChange={e => {
+                          markGeneralDirty();
+                          setModelLabelInput(e.target.value);
+                        }}
+                        placeholder={model.trim() ? `${model.trim()} (${activeTileDef.label})` : activeTileDef.label}
+                      />
+                    </label>
+                  </div>
 
                   <div className="chip-row">
                     <span className="muted-tiny">Recommended models:</span>
@@ -1237,6 +1532,21 @@ export function SettingsPage({
                   {selectedPresetMeta && (
                     <div className="hint-text">{selectedPresetMeta.hint}</div>
                   )}
+
+                  <label className="field">
+                    <span>Default Thinking Level for this Model <em className="muted">(can still be overridden per message in chat)</em></span>
+                    <select
+                      value={modelDefaultThinking}
+                      onChange={e => {
+                        markGeneralDirty();
+                        setModelDefaultThinking(e.target.value as ThinkingLevel);
+                      }}
+                    >
+                      {THINKING_LEVEL_OPTIONS.map(opt => (
+                        <option key={opt.id} value={opt.id}>{opt.label} — {opt.description}</option>
+                      ))}
+                    </select>
+                  </label>
                 </div>
 
                 {/* Step 3: Provider-Specific Credentials / Endpoint */}
@@ -1283,9 +1593,9 @@ export function SettingsPage({
                           <span>
                             {activeTileDef.label} API Key{' '}
                             <em className="muted">
-                              {settings?.activeModelConfigured && settings.config.provider === provider
-                                ? '(already saved — leave blank to keep)'
-                                : '(encrypted in local vault)'}
+                              {(editingProfileObj?.hasApiKey || (settings?.activeModelConfigured && settings.config.provider === provider && !isAddingNewModel))
+                                ? '(already saved in vault — leave blank to keep)'
+                                : '(encrypted per-model in local vault)'}
                             </em>
                           </span>
                           <input
@@ -1296,7 +1606,7 @@ export function SettingsPage({
                               setApiKey(e.target.value);
                             }}
                             placeholder={
-                              settings?.activeModelConfigured && settings.config.provider === provider
+                              (editingProfileObj?.hasApiKey || (settings?.activeModelConfigured && settings.config.provider === provider && !isAddingNewModel))
                                 ? '•••••••• (saved — enter new key to replace)'
                                 : (activeTileDef.apiKeyPlaceholder ?? 'sk-...')
                             }
@@ -1388,8 +1698,24 @@ export function SettingsPage({
                     >
                       {modelTesting ? 'Testing…' : 'Test Connection'}
                     </button>
+                    {onSaveModelProfile && isAddingNewModel && (
+                      <button
+                        type="button"
+                        className="btn secondary"
+                        disabled={modelTesting || savingGeneral}
+                        onClick={() => void saveModelProfileInternal(true)}
+                      >
+                        {savingGeneral ? 'Saving…' : 'Add & Set Default'}
+                      </button>
+                    )}
                     <button type="submit" className="btn primary" disabled={modelTesting || savingGeneral}>
-                      {savingGeneral ? 'Saving…' : 'Save Model Settings'}
+                      {savingGeneral
+                        ? 'Saving…'
+                        : isAddingNewModel
+                          ? 'Add Model'
+                          : editingModelId
+                            ? 'Update Model'
+                            : 'Save Model Settings'}
                     </button>
                   </div>
                 </div>
@@ -1460,25 +1786,23 @@ export function SettingsPage({
                       {showEngineTuning ? <ChevronDownIcon size={14} /> : <ChevronRightIcon size={14} />}
                       <strong>Engine Runtime &amp; Lifecycle Hooks</strong>
                     </div>
-                    <span className="muted-tiny">Optional: reasoning effort, turn/token limits, post-edit &amp; verify hooks</span>
+                    <span className="muted-tiny">Optional: default thinking level, turn/token limits, post-edit &amp; verify hooks</span>
                   </button>
                   {showEngineTuning && (
                     <div className="form-stack" style={{ marginTop: '12px' }}>
                       <div className="form-row-2">
                         <label className="field">
-                          <span>Reasoning Effort <em className="muted">(OpenAI / Gemini reasoning models)</em></span>
+                          <span>Default Thinking Level <em className="muted">(Anthropic, OpenAI, Gemini, CLIs)</em></span>
                           <select
-                            value={reasoningEffort || 'default'}
+                            value={reasoningEffort === 'none' ? 'off' : (reasoningEffort || 'default')}
                             onChange={e => {
                               markDefaultsDirty();
                               setReasoningEffort(e.target.value === 'default' ? '' : e.target.value);
                             }}
                           >
-                            <option value="default">Default (provider automatic)</option>
-                            <option value="low">Low</option>
-                            <option value="medium">Medium</option>
-                            <option value="high">High</option>
-                            <option value="none">None / Off</option>
+                            {THINKING_LEVEL_OPTIONS.map(opt => (
+                              <option key={opt.id} value={opt.id}>{opt.label}</option>
+                            ))}
                           </select>
                         </label>
                         <label className="field">

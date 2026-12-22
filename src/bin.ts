@@ -8,16 +8,27 @@ import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import {
+  assertValidVarName,
   generateDaemonSpec,
+  listConfiguredModels,
   loadUserConfig,
+  modelProfileSecretName,
+  normalizeModelProfileId,
+  normalizeThinkingLevel,
   redactUserConfig,
+  removeModelProfile,
   runCli,
   runDoctor,
   saveUserConfig,
   SecretManager,
+  setDefaultModelProfile,
+  THINKING_LEVELS,
+  upsertModelProfile,
   userConfigPath,
   type ApprovalMode,
+  type ProviderKind,
   type SecretScope,
+  type ThinkingLevel,
   type UserConfig,
 } from '@grantbound/harness-engine';
 
@@ -194,11 +205,13 @@ const FULL_HELP = `Grantbound Agent Harness v${CLI_VERSION}
 
 Usage:
   grantbound                           Launch interactive TUI (when attached to a TTY)
-  grantbound -p "<prompt>"             Run one-shot headless coding loop
+  grantbound -p "<prompt>" [options]   Run one-shot headless coding loop
   grantbound ui [options]              Start Grantbound Studio (Web GUI + PWA) and open browser
   grantbound serve [options]           Start headless HTTP/SSE + MCP + GUI server
   grantbound tui [options]             Launch interactive Ink TUI
   grantbound run <prompt> [options]    Run one-shot coding loop as agent:coder
+  grantbound models <list|add|remove|default> [options]
+                                       Configure multiple AI models selectable per message
   grantbound login [options]           Configure API key & provider (~/.config/grantbound/config.json)
   grantbound secret <set|list|unset|import> [options]
                                        Manage AES-256-GCM encrypted, capability-scoped secrets
@@ -211,6 +224,10 @@ Usage:
   grantbound init [--workspace <dir>]  Initialize .harness/ and grantbound.db in workspace
   grantbound tools [--workspace <dir>] List Grantbound-authorized capabilities for agent:coder
   grantbound subagent <create|list|run> Manage & run Grantbound-scoped subagents
+
+Model & thinking options (run / -p / tui):
+  --model <id>            Configured model profile ID or wire model ID
+  --thinking <level>      Thinking level: default | off | low | medium | high | max
 
 Secret / Var options:
   --global                Store in global user vault/vars instead of workspace scope
@@ -259,6 +276,186 @@ if (verb === 'doctor') {
     }
   }
   process.exit(report.ok ? 0 : 1);
+}
+
+if (verb === 'models' || verb === 'model') {
+  const sub = (args[1] ?? 'list').toLowerCase();
+  const workspaceDir = resolve(flagValue('--workspace', flagValue('-C', process.cwd())));
+  const valueFlags = new Set([
+    '--workspace', '-C', '--provider', '--model', '--label', '--base-url', '--cli-path',
+    '--api-key', '--api-key-secret', '--thinking', '--reasoning-effort',
+    '--max-output-tokens', '--context-window',
+  ]);
+  const pos = positionalArgs(args.slice(2), valueFlags);
+
+  if (sub === 'list' || sub === 'ls') {
+    const models = await listConfiguredModels({ workspaceRoot: workspaceDir });
+    const defaultModel = models.find(m => m.isDefault);
+    if (hasFlag('--json')) {
+      process.stdout.write(`${JSON.stringify({ models, defaultModelId: defaultModel?.id, thinkingLevels: THINKING_LEVELS }, null, 2)}\n`);
+    } else if (models.length === 0) {
+      process.stdout.write('No models configured. Run `grantbound models add` to add a model.\n');
+    } else {
+      for (const m of models) {
+        const marker = m.isDefault ? '*' : ' ';
+        const status = m.configured ? 'ready' : 'needs key';
+        const think = m.defaultThinking ? `\tthinking=${m.defaultThinking}` : '';
+        process.stdout.write(`${marker} ${m.id}\t${m.provider}\t${m.model || '(CLI default)'}\t${m.label}\t[${status}]${think}\n`);
+      }
+    }
+    process.exit(0);
+  }
+
+  if (sub === 'add' || sub === 'set') {
+    let id = pos[0];
+    let provider = optionalFlag('--provider') as ProviderKind | undefined;
+    let modelName = optionalFlag('--model');
+    let label = optionalFlag('--label');
+    let baseUrl = optionalFlag('--base-url');
+    let cliPath = optionalFlag('--cli-path');
+    let apiKey = optionalFlag('--api-key');
+    let apiKeySecret = optionalFlag('--api-key-secret');
+    let defaultThinking = optionalFlag('--thinking') ?? optionalFlag('--reasoning-effort');
+    let setDefault = hasFlag('--default');
+    const rawMaxOut = optionalFlag('--max-output-tokens');
+    const rawCtxWin = optionalFlag('--context-window');
+
+    if (!provider && process.stdin.isTTY) {
+      const rl = createInterface({ input: process.stdin, output: process.stdout });
+      try {
+        const pAns = (await rl.question('Provider (openai / anthropic / claude-cli / codex-cli) [anthropic]: ')).trim().toLowerCase();
+        provider = (['openai', 'anthropic', 'claude-cli', 'codex-cli'].includes(pAns) ? pAns : 'anthropic') as ProviderKind;
+        const isCli = provider === 'claude-cli' || provider === 'codex-cli';
+        const mAns = (await rl.question(`Model ID${isCli ? ' (optional)' : ''}: `)).trim();
+        if (mAns) modelName = mAns;
+        const idAns = (await rl.question(`Profile slug ID${id ? ` [${id}]` : ' (blank to auto-generate)'}: `)).trim();
+        if (idAns) id = idAns;
+        const lAns = (await rl.question('Display label (blank to auto-generate): ')).trim();
+        if (lAns) label = lAns;
+        if (!isCli) {
+          const bAns = (await rl.question('Custom Base URL (leave blank for provider default): ')).trim();
+          if (bAns) baseUrl = bAns;
+        } else {
+          const cAns = (await rl.question('Custom CLI binary path (leave blank to auto-detect): ')).trim();
+          if (cAns) cliPath = cAns;
+        }
+        const tAns = (await rl.question('Default thinking level (default/off/low/medium/high/max) [default]: ')).trim();
+        if (tAns) defaultThinking = tAns;
+        const dAns = (await rl.question('Set as default model? (y/N): ')).trim().toLowerCase();
+        if (dAns === 'y' || dAns === 'yes') setDefault = true;
+      } finally {
+        rl.close();
+      }
+      if (provider === 'openai' || provider === 'anthropic') {
+        const keyAns = (await readSecretFromInput('API Key (leave blank to use existing vault/env key): ')).trim();
+        if (keyAns) apiKey = keyAns;
+      }
+    }
+
+    const validProviders: ProviderKind[] = ['openai', 'anthropic', 'claude-cli', 'codex-cli'];
+    if (!provider || !validProviders.includes(provider)) {
+      process.stderr.write(
+        'Usage: grantbound models add [id] --provider <openai|anthropic|claude-cli|codex-cli> [--model <name>] [--label <name>] [--base-url <url>] [--api-key <key>|--api-key-secret <NAME>] [--thinking <default|off|low|medium|high|max>] [--default]\n',
+      );
+      process.exit(1);
+    }
+
+    let normalizedThinking: ThinkingLevel | undefined;
+    if (defaultThinking && defaultThinking.trim()) {
+      normalizedThinking = normalizeThinkingLevel(defaultThinking);
+      if (!normalizedThinking) {
+        process.stderr.write(`Invalid --thinking "${defaultThinking}": expected ${THINKING_LEVELS.join(', ')}.\n`);
+        process.exit(1);
+      }
+    }
+
+    try {
+      const normalizedId = id?.trim() ? normalizeModelProfileId(id) : undefined;
+      if (apiKeySecret?.trim()) {
+        assertValidVarName(apiKeySecret.trim());
+      }
+      const maxOutputTokens = rawMaxOut && Number.isFinite(Number(rawMaxOut)) && Number(rawMaxOut) > 0
+        ? Math.floor(Number(rawMaxOut))
+        : undefined;
+      const contextWindow = rawCtxWin && Number.isFinite(Number(rawCtxWin)) && Number(rawCtxWin) >= 4096
+        ? Math.floor(Number(rawCtxWin))
+        : undefined;
+
+      const { profile: initialProfile, path } = await upsertModelProfile(
+        {
+          id: normalizedId,
+          label: label?.trim() || '',
+          provider,
+          model: modelName?.trim() ?? '',
+          baseUrl: baseUrl?.trim() || undefined,
+          cliPath: cliPath?.trim() || undefined,
+          apiKeySecret: apiKeySecret?.trim() || undefined,
+          defaultThinking: normalizedThinking && normalizedThinking !== 'default' ? normalizedThinking : undefined,
+          maxOutputTokens,
+          contextWindow,
+        },
+        { setDefault },
+      );
+
+      let finalProfile = initialProfile;
+      if (apiKey?.trim() && (provider === 'openai' || provider === 'anthropic')) {
+        const secretName = apiKeySecret?.trim() || initialProfile.apiKeySecret || modelProfileSecretName(initialProfile.id);
+        assertValidVarName(secretName);
+        const sm = new SecretManager(workspaceDir);
+        await sm.setSecret(secretName, apiKey.trim(), { scope: 'global', allow: [] });
+        if (initialProfile.apiKeySecret !== secretName) {
+          const updated = await upsertModelProfile({ ...initialProfile, apiKeySecret: secretName }, { setDefault });
+          finalProfile = updated.profile;
+        }
+      }
+
+      if (hasFlag('--json')) {
+        process.stdout.write(`${JSON.stringify({ path, profile: finalProfile }, null, 2)}\n`);
+      } else {
+        process.stdout.write(
+          `Saved model profile "${finalProfile.id}" (${finalProfile.label}, ${finalProfile.provider}${finalProfile.model ? ` · ${finalProfile.model}` : ''}${finalProfile.defaultThinking ? ` · thinking=${finalProfile.defaultThinking}` : ''}) to ${path}\n`,
+        );
+      }
+      process.exit(0);
+    } catch (err) {
+      process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+      process.exit(1);
+    }
+  }
+
+  if (sub === 'remove' || sub === 'rm' || sub === 'delete') {
+    const id = pos[0];
+    if (!id) {
+      process.stderr.write('Usage: grantbound models remove <id>\n');
+      process.exit(1);
+    }
+    const { removed } = await removeModelProfile(id);
+    if (!removed) {
+      process.stderr.write(`Model profile "${id}" not found.\n`);
+      process.exit(1);
+    }
+    process.stdout.write(`Removed model profile "${id}".\n`);
+    process.exit(0);
+  }
+
+  if (sub === 'default' || sub === 'use') {
+    const id = pos[0];
+    if (!id) {
+      process.stderr.write('Usage: grantbound models default <id>\n');
+      process.exit(1);
+    }
+    try {
+      const { profile } = await setDefaultModelProfile(id);
+      process.stdout.write(`Default model set to "${profile.id}" (${profile.label}).\n`);
+      process.exit(0);
+    } catch (err) {
+      process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+      process.exit(1);
+    }
+  }
+
+  process.stderr.write('Usage: grantbound models <list|add|remove|default> [options]\n');
+  process.exit(1);
 }
 
 if (verb === 'secret') {
@@ -479,17 +676,26 @@ if (verb === 'config') {
   if (sub === 'set') {
     const key = args[2];
     const value = args[3];
-    const allowedKeys = new Set(['provider', 'baseUrl', 'model', 'approvalMode', 'osSandbox', 'defaultPort', 'cliPath', 'reasoningEffort', 'theme']);
+    const allowedKeys = new Set(['provider', 'baseUrl', 'model', 'defaultModelId', 'approvalMode', 'osSandbox', 'defaultPort', 'cliPath', 'reasoningEffort', 'theme']);
     if (!key || value === undefined || !allowedKeys.has(key)) {
       if (key === 'apiKey') {
         process.stderr.write('Store API keys encrypted in the vault instead: `grantbound secret set OPENAI_API_KEY --global --allow internal:provider` or `grantbound login`.\n');
         process.exit(1);
       }
-      process.stderr.write('Usage: grantbound config set <provider|baseUrl|model|approvalMode|osSandbox|defaultPort|cliPath|reasoningEffort|theme> <value>\n');
+      process.stderr.write('Usage: grantbound config set <provider|baseUrl|model|defaultModelId|approvalMode|osSandbox|defaultPort|cliPath|reasoningEffort|theme> <value>\n');
       process.exit(1);
     }
     let parsedValue: unknown = value;
-    if (key === 'defaultPort') {
+    if (key === 'defaultModelId') {
+      try {
+        const { config } = await setDefaultModelProfile(value);
+        process.stdout.write(`Updated ${userConfigPath()}\n${JSON.stringify(redactUserConfig(config), null, 2)}\n`);
+        process.exit(0);
+      } catch (err) {
+        process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+        process.exit(1);
+      }
+    } else if (key === 'defaultPort') {
       const n = Number(value);
       if (!Number.isInteger(n) || n < 1 || n > 65535) {
         process.stderr.write(`Invalid defaultPort "${value}": must be an integer between 1 and 65535.\n`);
@@ -499,6 +705,13 @@ if (verb === 'config') {
     } else if (key === 'provider' && !['openai', 'anthropic', 'claude-cli', 'codex-cli'].includes(value)) {
       process.stderr.write(`Invalid provider "${value}": expected openai, anthropic, claude-cli, or codex-cli.\n`);
       process.exit(1);
+    } else if (key === 'reasoningEffort') {
+      const norm = normalizeThinkingLevel(value);
+      if (!norm) {
+        process.stderr.write(`Invalid reasoningEffort "${value}": expected ${THINKING_LEVELS.join(', ')}.\n`);
+        process.exit(1);
+      }
+      parsedValue = norm === 'default' ? '' : norm;
     } else if (key === 'approvalMode' && !['ask', 'allowlist', 'autonomous', 'turbo'].includes(value)) {
       process.stderr.write(`Invalid approvalMode "${value}": expected ask, allowlist, autonomous, or turbo.\n`);
       process.exit(1);
@@ -637,8 +850,24 @@ if (verb === 'serve' || verb === 'ui') {
   const userCfg = await loadUserConfig();
   const workspaceDir = flagValue('--workspace', flagValue('-C', process.cwd()));
   const mode = flagValue('--mode', userCfg.approvalMode ?? 'ask') as ApprovalMode;
+  const initialModelId = optionalFlag('--model');
+  const rawThinking = optionalFlag('--thinking') ?? optionalFlag('--reasoning-effort');
+  let initialThinkingLevel: ThinkingLevel | undefined;
+  if (rawThinking !== undefined) {
+    initialThinkingLevel = normalizeThinkingLevel(rawThinking);
+    if (!initialThinkingLevel) {
+      process.stderr.write(`Invalid --thinking "${rawThinking}": expected ${THINKING_LEVELS.join(', ')}.\n`);
+      process.exit(1);
+    }
+  }
   const { runHarnessTui } = await import('@grantbound/harness-tui');
-  await runHarnessTui({ workspaceDir, approvalMode: mode, osSandbox: userCfg.osSandbox ?? 'auto' });
+  await runHarnessTui({
+    workspaceDir,
+    approvalMode: mode,
+    osSandbox: userCfg.osSandbox ?? 'auto',
+    initialModelId,
+    initialThinkingLevel,
+  });
   process.exit(0);
 } else if (verb === '-p' || verb === '--print') {
   const prompt = args[1] ?? '';

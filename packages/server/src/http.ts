@@ -12,11 +12,13 @@ import { createMCPServer, type MCPRequest, type Policy } from '@grantbound/core'
 import {
   isSensitiveHostPath,
   loadUserConfig,
+  normalizeThinkingLevel,
   removeRecentWorkspace,
   type ApprovalMode,
   type McpServerConfig,
   type ProviderKind,
   type SecretScope,
+  type ThinkingLevel,
   type VoiceConfig,
 } from '@grantbound/harness-engine';
 import { HarnessSessionController, type HarnessStreamEvent } from './controller.js';
@@ -956,6 +958,21 @@ export async function startHarnessServer(
           sendJson(req, res, 400, { error: 'invalid approvalMode' }, allowedOrigins);
           return;
         }
+        const rawThinking = typeof body.thinkingLevel === 'string'
+          ? body.thinkingLevel
+          : typeof body.reasoningEffort === 'string'
+            ? body.reasoningEffort
+            : undefined;
+        let thinkingLevel: ThinkingLevel | undefined;
+        if (rawThinking !== undefined && rawThinking.trim() !== '') {
+          thinkingLevel = normalizeThinkingLevel(rawThinking);
+          if (!thinkingLevel) {
+            sendJson(req, res, 400, { error: 'invalid thinkingLevel (expected default, off, low, medium, high, or max)' }, allowedOrigins);
+            return;
+          }
+        }
+        const modelId = typeof body.modelId === 'string' && body.modelId.trim() ? body.modelId.trim() : undefined;
+        const modelName = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
         const targetSid = typeof body.sessionId === 'string' ? body.sessionId : undefined;
         if (targetSid && controller.isSessionRunning(targetSid)) {
           sendJson(req, res, 409, { error: 'This chat is already running. Stop the current response before sending another message.' }, allowedOrigins);
@@ -966,6 +983,9 @@ export async function startHarnessServer(
           prompt,
           maxTurns: typeof body.maxTurns === 'number' ? body.maxTurns : undefined,
           approvalMode,
+          modelId,
+          model: modelName,
+          thinkingLevel,
         });
         // Prevent unhandled rejection when caller streams asynchronously
         promise.catch(() => {});
@@ -982,6 +1002,21 @@ export async function startHarnessServer(
           sendJson(req, res, 400, { error: 'invalid approvalMode' }, allowedOrigins);
           return;
         }
+        const rawThinking = typeof body.thinkingLevel === 'string'
+          ? body.thinkingLevel
+          : typeof body.reasoningEffort === 'string'
+            ? body.reasoningEffort
+            : undefined;
+        let thinkingLevel: ThinkingLevel | undefined;
+        if (rawThinking !== undefined && rawThinking.trim() !== '') {
+          thinkingLevel = normalizeThinkingLevel(rawThinking);
+          if (!thinkingLevel) {
+            sendJson(req, res, 400, { error: 'invalid thinkingLevel (expected default, off, low, medium, high, or max)' }, allowedOrigins);
+            return;
+          }
+        }
+        const modelId = typeof body.modelId === 'string' && body.modelId.trim() ? body.modelId.trim() : undefined;
+        const modelName = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
         const targetSid = safeDecodeParam(msgMatch[1]!);
         if (controller.isSessionRunning(targetSid)) {
           sendJson(req, res, 409, { error: 'This chat is already running. Stop the current response before sending another message.' }, allowedOrigins);
@@ -992,6 +1027,9 @@ export async function startHarnessServer(
           prompt,
           maxTurns: typeof body.maxTurns === 'number' ? body.maxTurns : undefined,
           approvalMode,
+          modelId,
+          model: modelName,
+          thinkingLevel,
         });
         promise.catch(() => {});
         sendJson(req, res, 202, { sessionId }, allowedOrigins);
@@ -1279,6 +1317,101 @@ export async function startHarnessServer(
         return;
       }
 
+      // Configured Models CRUD (multi-model profiles selectable per chat message)
+      if (method === 'GET' && path === '/api/models') {
+        sendJson(req, res, 200, await controller.listConfiguredModels(), allowedOrigins);
+        return;
+      }
+      if (method === 'POST' && path === '/api/models') {
+        const body = await readJsonBody(req);
+        const validProviders: ProviderKind[] = ['openai', 'anthropic', 'claude-cli', 'codex-cli'];
+        if (typeof body.provider !== 'string' || !validProviders.includes(body.provider as ProviderKind)) {
+          sendJson(req, res, 400, { error: 'Invalid provider (expected openai, anthropic, claude-cli, or codex-cli)' }, allowedOrigins);
+          return;
+        }
+        const parseOptionalNumberOrNull = (val: unknown): number | null | undefined => {
+          if (val === undefined) return undefined;
+          if (val === null || val === '') return null;
+          const n = typeof val === 'number' ? val : Number(val);
+          return Number.isFinite(n) ? n : Number.NaN;
+        };
+        try {
+          const result = await controller.upsertModelProfile({
+            id: typeof body.id === 'string' ? body.id : undefined,
+            label: typeof body.label === 'string' ? body.label : undefined,
+            provider: body.provider as ProviderKind,
+            model: typeof body.model === 'string' ? body.model : undefined,
+            baseUrl: typeof body.baseUrl === 'string' ? body.baseUrl : undefined,
+            cliPath: typeof body.cliPath === 'string' ? body.cliPath : undefined,
+            apiKey: typeof body.apiKey === 'string' ? body.apiKey : undefined,
+            apiKeySecret: typeof body.apiKeySecret === 'string' ? body.apiKeySecret : undefined,
+            defaultThinking: typeof body.defaultThinking === 'string' ? body.defaultThinking : undefined,
+            maxOutputTokens: parseOptionalNumberOrNull(body.maxOutputTokens),
+            contextWindow: parseOptionalNumberOrNull(body.contextWindow),
+            setDefault: body.setDefault === true,
+          });
+          sendJson(req, res, 201, result, allowedOrigins);
+        } catch (err) {
+          sendJson(req, res, 400, { error: err instanceof Error ? err.message : 'invalid model profile' }, allowedOrigins);
+        }
+        return;
+      }
+      const modelDefaultMatch = path.match(/^\/api\/models\/([^/]+)\/default$/);
+      if (method === 'POST' && modelDefaultMatch) {
+        const id = safeDecodeParam(modelDefaultMatch[1]!);
+        try {
+          const settings = await controller.setDefaultModelProfile(id);
+          sendJson(req, res, 200, settings, allowedOrigins);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'model not found';
+          sendJson(req, res, msg.startsWith('MODEL_NOT_FOUND') ? 404 : 400, { error: msg }, allowedOrigins);
+        }
+        return;
+      }
+      const modelItemMatch = path.match(/^\/api\/models\/([^/]+)$/);
+      if (modelItemMatch) {
+        const id = safeDecodeParam(modelItemMatch[1]!);
+        if (method === 'PUT') {
+          const body = await readJsonBody(req);
+          const validProviders: ProviderKind[] = ['openai', 'anthropic', 'claude-cli', 'codex-cli'];
+          if (typeof body.provider !== 'string' || !validProviders.includes(body.provider as ProviderKind)) {
+            sendJson(req, res, 400, { error: 'Invalid provider (expected openai, anthropic, claude-cli, or codex-cli)' }, allowedOrigins);
+            return;
+          }
+          const parseOptionalNumberOrNull = (val: unknown): number | null | undefined => {
+            if (val === undefined) return undefined;
+            if (val === null || val === '') return null;
+            const n = typeof val === 'number' ? val : Number(val);
+            return Number.isFinite(n) ? n : Number.NaN;
+          };
+          try {
+            const result = await controller.upsertModelProfile({
+              id,
+              label: typeof body.label === 'string' ? body.label : undefined,
+              provider: body.provider as ProviderKind,
+              model: typeof body.model === 'string' ? body.model : undefined,
+              baseUrl: typeof body.baseUrl === 'string' ? body.baseUrl : undefined,
+              cliPath: typeof body.cliPath === 'string' ? body.cliPath : undefined,
+              apiKey: typeof body.apiKey === 'string' ? body.apiKey : undefined,
+              apiKeySecret: typeof body.apiKeySecret === 'string' ? body.apiKeySecret : undefined,
+              defaultThinking: typeof body.defaultThinking === 'string' ? body.defaultThinking : undefined,
+              maxOutputTokens: parseOptionalNumberOrNull(body.maxOutputTokens),
+              contextWindow: parseOptionalNumberOrNull(body.contextWindow),
+              setDefault: body.setDefault === true,
+            });
+            sendJson(req, res, 200, result, allowedOrigins);
+          } catch (err) {
+            sendJson(req, res, 400, { error: err instanceof Error ? err.message : 'invalid model profile' }, allowedOrigins);
+          }
+          return;
+        }
+        if (method === 'DELETE') {
+          const result = await controller.deleteModelProfile(id);
+          sendJson(req, res, result.removed ? 200 : 404, result, allowedOrigins);
+          return;
+        }
+      }
+
       // Studio Settings & User Config
       if (method === 'GET' && path === '/api/config') {
         sendJson(req, res, 200, await controller.getSettings(), allowedOrigins);
@@ -1323,6 +1456,7 @@ export async function startHarnessServer(
             baseUrl: typeof body.baseUrl === 'string' ? body.baseUrl : undefined,
             cliPath: typeof body.cliPath === 'string' ? body.cliPath : undefined,
             apiKey: typeof body.apiKey === 'string' ? body.apiKey : undefined,
+            defaultModelId: typeof body.defaultModelId === 'string' ? body.defaultModelId : undefined,
             reasoningEffort: typeof body.reasoningEffort === 'string' ? body.reasoningEffort : undefined,
             maxOutputTokens: parseOptionalNumberOrNull(body.maxOutputTokens),
             contextWindow: parseOptionalNumberOrNull(body.contextWindow),
@@ -1347,11 +1481,14 @@ export async function startHarnessServer(
           ? (body.provider as ProviderKind)
           : undefined;
         const result = await controller.testModelConnection({
+          modelId: typeof body.modelId === 'string' ? body.modelId : undefined,
           provider,
           model: typeof body.model === 'string' ? body.model : undefined,
           baseUrl: typeof body.baseUrl === 'string' ? body.baseUrl : undefined,
           cliPath: typeof body.cliPath === 'string' ? body.cliPath : undefined,
           apiKey: typeof body.apiKey === 'string' ? body.apiKey : undefined,
+          apiKeySecret: typeof body.apiKeySecret === 'string' ? body.apiKeySecret : undefined,
+          thinkingLevel: typeof body.thinkingLevel === 'string' ? body.thinkingLevel : undefined,
         });
         sendJson(req, res, result.ok ? 200 : (result.errorCode === 'MODEL_NOT_CONFIGURED' ? 400 : 502), result, allowedOrigins);
         return;

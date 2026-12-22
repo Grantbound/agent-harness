@@ -20,6 +20,7 @@ import {
   addRecentWorkspace,
   applyApprovalMode,
   applySessionApprovalMode,
+  assertValidVarName,
   buildSystemPrompt,
   clearSessionApprovalMode,
   createDefaultHooks,
@@ -34,17 +35,22 @@ import {
   installVoiceModel,
   isMemoryPreviewTruncated,
   isNonForceablePreflightCode,
+  listConfiguredModels,
   listSubagents,
   listVoiceModels,
   loadHarnessState,
   loadSubagent,
   loadUserConfig,
+  modelProfileSecretName,
   mountSingleMcpServer,
+  normalizeModelProfileId,
+  normalizeThinkingLevel,
   openGrantboundStore,
   readMcpConfigFile,
   redactUserConfig,
   registerViewResource,
   registerWorkspaceResources,
+  removeModelProfile,
   resolveModelConfig,
   runAgentLoop,
   runDoctor,
@@ -53,9 +59,12 @@ import {
   saveUserConfig,
   SecretManager,
   SessionLog,
+  setDefaultModelProfile,
   stripReasoning,
+  THINKING_LEVELS,
   tokenizeCommandTemplate,
   transcribeAudio,
+  upsertModelProfile,
   validateCliBinaryPath,
   validateMcpServerUrl,
   validateVoiceBinaryPath,
@@ -70,12 +79,15 @@ import {
   type ChatMessage,
   type CheckpointManagerOptions,
   type CheckpointPreflightResult,
+  type ConfiguredModelSummary,
   type DoctorReport,
   type GrantboundStore,
   type HarnessRuntime,
   type LanguageModel,
   type LoopResult,
   type McpServerConfig,
+  type ModelConfigOverrides,
+  type ModelProfile,
   type ProviderKind,
   type SecretMetadata,
   type SecretScope,
@@ -83,6 +95,7 @@ import {
   type SessionSummary,
   type SkillIndexEntry,
   type SubagentSpec,
+  type ThinkingLevel,
   type TranscribeResult,
   type UserConfig,
   type VoiceConfig,
@@ -95,7 +108,7 @@ import {
 export type StreamLoopResult = Omit<LoopResult, 'messages'> & { messages?: ChatMessage[] };
 
 export type HarnessStreamEvent =
-  | { type: 'session_started'; sessionId: string; mode: ApprovalMode }
+  | { type: 'session_started'; sessionId: string; mode: ApprovalMode; modelId?: string; modelLabel?: string; thinkingLevel?: ThinkingLevel }
   | { type: 'text_delta'; sessionId: string; text: string }
   | { type: 'reasoning_delta'; sessionId: string; text: string }
   | { type: 'tool_start'; sessionId: string; callId: string; name: string; arguments: string }
@@ -106,7 +119,7 @@ export type HarnessStreamEvent =
   | { type: 'view_emitted'; view: AgentGeneratedView }
   | { type: 'view_dismissed'; viewId: string }
   | { type: 'view_invalidated'; event: ViewInvalidationEvent }
-  | { type: 'run_finished'; sessionId: string; result: StreamLoopResult }
+  | { type: 'run_finished'; sessionId: string; result: StreamLoopResult; modelId?: string; modelLabel?: string; thinkingLevel?: ThinkingLevel }
   | { type: 'workspace_changed'; workspace: string; workspaceName: string; mode: ApprovalMode }
   | { type: 'error'; sessionId?: string; message: string };
 
@@ -173,6 +186,9 @@ export interface InstructionsSnapshotDto {
 
 export interface StudioSettingsDto {
   config: Record<string, unknown>;
+  models: ConfiguredModelSummary[];
+  defaultModelId?: string;
+  thinkingLevels: readonly ThinkingLevel[];
   doctor: DoctorReport;
   recentWorkspaces: string[];
   activeModelConfigured: boolean;
@@ -1520,15 +1536,167 @@ export class HarnessSessionController {
 
   // ---- User Settings & Model Reload ----
 
+  async listConfiguredModels(): Promise<{
+    models: ConfiguredModelSummary[];
+    defaultModelId?: string;
+    defaultThinking: ThinkingLevel;
+    thinkingLevels: readonly ThinkingLevel[];
+  }> {
+    const cfg = await loadUserConfig();
+    const models = await listConfiguredModels({ config: cfg, workspaceRoot: this.workspace.root });
+    const defaultModel = models.find(m => m.isDefault) ?? models[0];
+    const defaultThinking =
+      defaultModel?.defaultThinking
+      ?? normalizeThinkingLevel(cfg.reasoningEffort)
+      ?? 'default';
+    return {
+      models,
+      defaultModelId: defaultModel?.id,
+      defaultThinking,
+      thinkingLevels: THINKING_LEVELS,
+    };
+  }
+
+  async upsertModelProfile(input: {
+    id?: string;
+    label?: string;
+    provider: ProviderKind;
+    model?: string;
+    baseUrl?: string;
+    cliPath?: string;
+    apiKey?: string;
+    apiKeySecret?: string;
+    defaultThinking?: string;
+    maxOutputTokens?: number | null;
+    contextWindow?: number | null;
+    setDefault?: boolean;
+  }): Promise<{ settings: StudioSettingsDto; profile: ModelProfile }> {
+    const validProviders: ProviderKind[] = ['openai', 'anthropic', 'claude-cli', 'codex-cli'];
+    if (!validProviders.includes(input.provider)) {
+      throw new Error('Invalid provider (expected openai, anthropic, claude-cli, or codex-cli)');
+    }
+    const isCli = input.provider === 'claude-cli' || input.provider === 'codex-cli';
+    const rawSecretName = !isCli && typeof input.apiKeySecret === 'string' && input.apiKeySecret.trim()
+      ? input.apiKeySecret.trim()
+      : undefined;
+    if (rawSecretName) {
+      assertValidVarName(rawSecretName);
+    }
+
+    let defaultThinking: ThinkingLevel | undefined;
+    if (input.defaultThinking !== undefined && input.defaultThinking.trim() !== '') {
+      const normalized = normalizeThinkingLevel(input.defaultThinking);
+      if (!normalized) {
+        throw new Error('Invalid defaultThinking (expected default, off, low, medium, high, or max)');
+      }
+      if (normalized !== 'default') {
+        defaultThinking = normalized;
+      }
+    }
+
+    let maxOutputTokens: number | undefined;
+    if (input.maxOutputTokens !== undefined && input.maxOutputTokens !== null && input.maxOutputTokens !== 0) {
+      if (typeof input.maxOutputTokens !== 'number' || !Number.isFinite(input.maxOutputTokens) || input.maxOutputTokens <= 0) {
+        throw new Error('maxOutputTokens must be a positive integer');
+      }
+      maxOutputTokens = Math.min(262_144, Math.floor(input.maxOutputTokens));
+    }
+
+    let contextWindow: number | undefined;
+    if (input.contextWindow !== undefined && input.contextWindow !== null && input.contextWindow !== 0) {
+      if (typeof input.contextWindow !== 'number' || !Number.isFinite(input.contextWindow) || input.contextWindow < 4096) {
+        throw new Error('contextWindow must be at least 4096 tokens');
+      }
+      contextWindow = Math.min(4_000_000, Math.floor(input.contextWindow));
+    }
+
+    // If an explicit raw API key is provided, encrypt it in the global vault rather than storing plaintext in config.json
+    let effectiveSecretName = rawSecretName;
+    const rawKey = !isCli && typeof input.apiKey === 'string' ? input.apiKey.trim() : '';
+    const existingCfg = await loadUserConfig();
+    const existingProfiles = Array.isArray(existingCfg.models) ? existingCfg.models : [];
+    const normalizedInputId = input.id?.trim() ? normalizeModelProfileId(input.id) : undefined;
+    const existingProfile = normalizedInputId ? existingProfiles.find(m => m.id === normalizedInputId) : undefined;
+
+    const { profile: initialProfile } = await upsertModelProfile(
+      {
+        id: normalizedInputId,
+        label: input.label?.trim() || '',
+        provider: input.provider,
+        model: input.model?.trim() ?? '',
+        baseUrl: isCli ? '' : (input.baseUrl?.trim() ?? ''),
+        cliPath: isCli ? (input.cliPath?.trim() ?? '') : '',
+        apiKeySecret: effectiveSecretName ?? (existingProfile?.provider === input.provider ? existingProfile.apiKeySecret : undefined),
+        defaultThinking,
+        maxOutputTokens,
+        contextWindow,
+      },
+      { setDefault: input.setDefault },
+    );
+
+    let finalProfile = initialProfile;
+    if (rawKey) {
+      effectiveSecretName = effectiveSecretName ?? initialProfile.apiKeySecret ?? modelProfileSecretName(initialProfile.id);
+      assertValidVarName(effectiveSecretName);
+      await this.setSecret(effectiveSecretName, rawKey, { scope: 'global', allow: [], reloadModel: false });
+      if (initialProfile.apiKeySecret !== effectiveSecretName) {
+        const updated = await upsertModelProfile(
+          {
+            ...initialProfile,
+            apiKeySecret: effectiveSecretName,
+          },
+          { setDefault: input.setDefault },
+        );
+        finalProfile = updated.profile;
+      }
+    }
+
+    if (!this.hasInjectedModel) {
+      const nextModel = createModel(undefined, this.workspace.root);
+      this.model = nextModel;
+      this.runtime.model = nextModel;
+    }
+    return { settings: await this.getSettings(), profile: finalProfile };
+  }
+
+  async deleteModelProfile(id: string): Promise<{ removed: boolean; settings: StudioSettingsDto }> {
+    const { removed } = await removeModelProfile(id);
+    if (removed && !this.hasInjectedModel) {
+      const nextModel = createModel(undefined, this.workspace.root);
+      this.model = nextModel;
+      this.runtime.model = nextModel;
+    }
+    return { removed, settings: await this.getSettings() };
+  }
+
+  async setDefaultModelProfile(id: string): Promise<StudioSettingsDto> {
+    await setDefaultModelProfile(id);
+    if (!this.hasInjectedModel) {
+      const nextModel = createModel(undefined, this.workspace.root);
+      this.model = nextModel;
+      this.runtime.model = nextModel;
+    }
+    return this.getSettings();
+  }
+
   async getSettings(): Promise<StudioSettingsDto> {
     const cfg = await loadUserConfig();
     const doctor = await runDoctor({ workspaceRoot: this.workspace.root });
+    const models = await listConfiguredModels({
+      config: cfg,
+      workspaceRoot: this.workspace.root,
+      detectedClis: doctor.detectedClis,
+    });
+    const defaultModel = models.find(m => m.isDefault) ?? models[0];
     const recentWorkspaces = Array.isArray(cfg.recentWorkspaces) ? cfg.recentWorkspaces : [];
     return {
       config: redactUserConfig(cfg),
+      models,
+      defaultModelId: defaultModel?.id,
+      thinkingLevels: THINKING_LEVELS,
       doctor,
       recentWorkspaces,
-      activeModelConfigured: Boolean(this.model),
+      activeModelConfigured: Boolean(this.model || models.some(m => m.configured)),
       workspace: this.workspace.root,
       workspaceName: basename(this.workspace.root) || this.workspace.root,
       defaultMode: this.approvalMode,
@@ -1542,6 +1710,7 @@ export class HarnessSessionController {
     baseUrl?: string;
     cliPath?: string;
     apiKey?: string;
+    defaultModelId?: string;
     reasoningEffort?: string;
     maxOutputTokens?: number | null;
     contextWindow?: number | null;
@@ -1554,6 +1723,9 @@ export class HarnessSessionController {
     voice?: VoiceConfig;
   }): Promise<StudioSettingsDto> {
     const configPatch: Partial<UserConfig> = {};
+    if (patch.defaultModelId !== undefined && patch.defaultModelId.trim()) {
+      await setDefaultModelProfile(patch.defaultModelId.trim());
+    }
     if (
       patch.provider === 'openai'
       || patch.provider === 'anthropic'
@@ -1570,8 +1742,8 @@ export class HarnessSessionController {
     }
     if (patch.reasoningEffort !== undefined) {
       const eff = patch.reasoningEffort.trim().toLowerCase();
-      if (eff && !['default', 'auto', 'none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh'].includes(eff)) {
-        throw new Error('Invalid reasoningEffort (expected default, low, medium, high, or none)');
+      if (eff && !['default', 'auto', 'none', 'off', 'minimal', 'low', 'medium', 'high', 'max', 'xhigh'].includes(eff)) {
+        throw new Error('Invalid reasoningEffort (expected default, off, low, medium, high, or max)');
       }
       configPatch.reasoningEffort = eff === 'default' || eff === 'auto' ? '' : eff;
     }
@@ -1659,7 +1831,9 @@ export class HarnessSessionController {
       }
     }
 
-    await saveUserConfig(configPatch);
+    if (Object.keys(configPatch).length > 0) {
+      await saveUserConfig(configPatch);
+    }
 
     if (!this.hasInjectedModel) {
       const nextModel = createModel(undefined, this.workspace.root);
@@ -1670,20 +1844,20 @@ export class HarnessSessionController {
   }
 
   async testModelConnection(overrides?: {
+    modelId?: string;
     provider?: ProviderKind;
     model?: string;
     baseUrl?: string;
     cliPath?: string;
     apiKey?: string;
+    apiKeySecret?: string;
+    thinkingLevel?: string;
   }): Promise<ModelConnectionTestDto> {
     const started = Date.now();
-    const cleanOverrides: {
-      provider?: ProviderKind;
-      model?: string;
-      baseUrl?: string;
-      cliPath?: string;
-      apiKey?: string;
-    } = {};
+    const cleanOverrides: ModelConfigOverrides = {};
+    if (overrides?.modelId?.trim() && overrides.modelId.trim() !== 'default') {
+      cleanOverrides.profileId = overrides.modelId.trim();
+    }
     if (overrides?.provider) cleanOverrides.provider = overrides.provider;
     if (overrides?.model?.trim()) cleanOverrides.model = overrides.model.trim();
     if (overrides && 'baseUrl' in overrides && typeof overrides.baseUrl === 'string') {
@@ -1693,6 +1867,8 @@ export class HarnessSessionController {
       cleanOverrides.cliPath = overrides.cliPath.trim();
     }
     if (overrides?.apiKey?.trim()) cleanOverrides.apiKey = overrides.apiKey.trim();
+    if (overrides?.apiKeySecret?.trim()) cleanOverrides.apiKeySecret = overrides.apiKeySecret.trim();
+    if (overrides?.thinkingLevel?.trim()) cleanOverrides.thinkingLevel = overrides.thinkingLevel.trim();
     const hasOverrides = Object.keys(cleanOverrides).length > 0;
 
     let resolvedCfg = resolveModelConfig(hasOverrides ? cleanOverrides : undefined, this.workspace.root);
@@ -2179,11 +2355,24 @@ export class HarnessSessionController {
     prompt: string;
     maxTurns?: number;
     approvalMode?: ApprovalMode;
+    modelId?: string;
+    model?: string;
+    thinkingLevel?: ThinkingLevel | string;
   }): { sessionId: string; promise: Promise<LoopResult> } {
     const sessionId = options.sessionId ?? randomUUID();
     if (this.activeControllers.has(sessionId)) {
       throw new Error('SESSION_ALREADY_RUNNING: Wait for the current response to finish or stop it before sending another message.');
     }
+    let normalizedThinking: ThinkingLevel | undefined;
+    if (options.thinkingLevel !== undefined && String(options.thinkingLevel).trim() !== '') {
+      normalizedThinking = normalizeThinkingLevel(String(options.thinkingLevel));
+      if (!normalizedThinking) {
+        throw new Error('INVALID_THINKING_LEVEL: expected default, off, low, medium, high, or max');
+      }
+    }
+    const requestedModelId = options.modelId?.trim() || undefined;
+    const requestedModel = options.model?.trim() || undefined;
+
     if (options.approvalMode && isValidMode(options.approvalMode)) {
       this.sessionModes.set(sessionId, options.approvalMode);
       applySessionApprovalMode(this.grantbound, sessionId, options.approvalMode, this.coder.id);
@@ -2193,20 +2382,85 @@ export class HarnessSessionController {
     const effectiveMode = this.getMode(sessionId);
     const ac = new AbortController();
     this.activeControllers.set(sessionId, ac);
-    this.emit({ type: 'session_started', sessionId, mode: effectiveMode });
+    this.emit({
+      type: 'session_started',
+      sessionId,
+      mode: effectiveMode,
+      ...(requestedModelId ? { modelId: requestedModelId } : {}),
+      ...(normalizedThinking ? { thinkingLevel: normalizedThinking } : {}),
+    });
 
     const promise = (async (): Promise<LoopResult> => {
       try {
-        if (!this.model) {
-          const detected = createModel(undefined, this.workspace.root);
-          if (detected) {
-            this.model = detected;
-            this.runtime.model = detected;
+        let turnModel: LanguageModel | undefined;
+        let resolvedModelId: string | undefined = requestedModelId;
+        let resolvedModelLabel: string | undefined;
+        let resolvedThinkingLevel: ThinkingLevel = normalizedThinking ?? 'default';
+        let effectiveContextWindow = this.contextWindow;
+
+        if (this.hasInjectedModel && this.model) {
+          turnModel =
+            normalizedThinking && typeof this.model.withReasoningEffort === 'function'
+              ? this.model.withReasoningEffort(normalizedThinking)
+              : this.model;
+          const savedCfg = await loadUserConfig().catch(() => ({} as UserConfig));
+          const matchedProfile = requestedModelId && requestedModelId !== 'default'
+            ? savedCfg.models?.find(m => m.id === requestedModelId)
+            : savedCfg.defaultModelId
+              ? savedCfg.models?.find(m => m.id === savedCfg.defaultModelId)
+              : undefined;
+          resolvedModelId = matchedProfile?.id ?? requestedModelId;
+          resolvedModelLabel = matchedProfile?.label ?? requestedModel ?? requestedModelId;
+          if (!normalizedThinking && matchedProfile?.defaultThinking) {
+            resolvedThinkingLevel = matchedProfile.defaultThinking;
+            if (typeof this.model.withReasoningEffort === 'function') {
+              turnModel = this.model.withReasoningEffort(resolvedThinkingLevel);
+            }
           }
+        } else {
+          const modelOverrides: ModelConfigOverrides = {};
+          if (requestedModelId && requestedModelId !== 'default') {
+            modelOverrides.profileId = requestedModelId;
+          }
+          if (requestedModel) {
+            modelOverrides.model = requestedModel;
+          }
+          if (normalizedThinking) {
+            modelOverrides.thinkingLevel = normalizedThinking;
+          }
+          const hasOverrides = Object.keys(modelOverrides).length > 0;
+          const resolvedCfg = resolveModelConfig(hasOverrides ? modelOverrides : undefined, this.workspace.root);
+          if (!resolvedCfg) {
+            if (modelOverrides.profileId) {
+              const savedCfg = await loadUserConfig().catch(() => ({} as UserConfig));
+              const exists = savedCfg.models?.some(m => m.id === modelOverrides.profileId);
+              if (!exists) {
+                throw new Error(`MODEL_NOT_FOUND: Configured model "${modelOverrides.profileId}" was not found.`);
+              }
+              throw new Error(
+                `MODEL_NOT_CONFIGURED: Model "${modelOverrides.profileId}" is missing credentials. Add an API key or verify CLI availability in Settings -> General & Models.`,
+              );
+            }
+            throw new Error(
+              'MODEL_NOT_CONFIGURED: Configure an OpenAI, Anthropic, local Ollama, or Claude/Codex CLI provider in Settings -> General & Models.',
+            );
+          }
+          turnModel = createModel(hasOverrides ? modelOverrides : undefined, this.workspace.root);
+          if (!turnModel) {
+            throw new Error(
+              'MODEL_NOT_CONFIGURED: Configure an OpenAI, Anthropic, local Ollama, or Claude/Codex CLI provider in Settings -> General & Models.',
+            );
+          }
+          if (!hasOverrides && !this.model) {
+            this.model = turnModel;
+            this.runtime.model = turnModel;
+          }
+          resolvedModelId = resolvedCfg.profileId ?? requestedModelId ?? 'default';
+          resolvedModelLabel = resolvedCfg.label ?? (resolvedCfg.model || resolvedCfg.provider || 'default');
+          resolvedThinkingLevel = normalizeThinkingLevel(resolvedCfg.reasoningEffort) ?? normalizedThinking ?? 'default';
+          effectiveContextWindow = resolvedCfg.contextWindow ?? this.contextWindow;
         }
-        if (!this.model) {
-          throw new Error('MODEL_NOT_CONFIGURED: Configure an OpenAI, Anthropic, local Ollama, or Claude/Codex CLI provider in Settings -> General & Models.');
-        }
+
         const state = await loadHarnessState(this.workspace, this.store, this.coder.id);
         const session = new SessionLog(this.workspace, sessionId, this.store, this.coder.id);
         const secrets = this.getSecrets();
@@ -2282,10 +2536,10 @@ export class HarnessSessionController {
           coder: this.coder,
           workspace: this.workspace,
           state,
-          model: this.model,
+          model: turnModel,
           goal: options.prompt,
           maxTurns: options.maxTurns ?? this.defaultMaxTurns ?? 40,
-          contextWindow: this.contextWindow,
+          contextWindow: effectiveContextWindow,
           session,
           secrets,
           initialMessages,
@@ -2296,6 +2550,11 @@ export class HarnessSessionController {
           checkpoints: this.runtime.checkpoints,
           signal: ac.signal,
           hooks,
+          modelMeta: {
+            ...(resolvedModelId ? { modelId: resolvedModelId } : {}),
+            ...(resolvedModelLabel ? { modelLabel: resolvedModelLabel } : {}),
+            thinkingLevel: resolvedThinkingLevel,
+          },
           callbacks: {
             onTextDelta: text => this.emit({ type: 'text_delta', sessionId, text }),
             onReasoningDelta: text => this.emit({ type: 'reasoning_delta', sessionId, text }),
@@ -2334,7 +2593,14 @@ export class HarnessSessionController {
           await this.store.upsertSessionMeta(this.coder.id, sessionId, { provenance: result.provenance }).catch(() => {});
         }
         const { messages: _omittedMessages, ...streamResult } = result;
-        this.emit({ type: 'run_finished', sessionId, result: streamResult });
+        this.emit({
+          type: 'run_finished',
+          sessionId,
+          result: streamResult,
+          ...(resolvedModelId ? { modelId: resolvedModelId } : {}),
+          ...(resolvedModelLabel ? { modelLabel: resolvedModelLabel } : {}),
+          thinkingLevel: resolvedThinkingLevel,
+        });
         return result;
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);

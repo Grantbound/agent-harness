@@ -147,7 +147,15 @@ export function eventsToFeed(events: SessionEventDto[], reversibleReceiptIds: Se
   const out: FeedItem[] = [];
   events.forEach((ev, idx) => {
     if (ev.kind === 'user' && ev.text) {
-      out.push({ id: `ev-u-${idx}`, kind: 'user', text: ev.text, at: ev.at });
+      out.push({
+        id: `ev-u-${idx}`,
+        kind: 'user',
+        text: ev.text,
+        at: ev.at,
+        ...(ev.modelId ? { modelId: ev.modelId } : {}),
+        ...(ev.modelLabel ? { modelLabel: ev.modelLabel } : {}),
+        ...(ev.thinkingLevel ? { thinkingLevel: ev.thinkingLevel } : {}),
+      });
     } else if (ev.kind === 'assistant' && ev.text) {
       const parsed = extractThinkBlocks(ev.text);
       if (parsed.text || parsed.reasoning) {
@@ -156,6 +164,9 @@ export function eventsToFeed(events: SessionEventDto[], reversibleReceiptIds: Se
           kind: 'assistant',
           text: parsed.text,
           ...(parsed.reasoning ? { reasoning: parsed.reasoning } : {}),
+          ...(ev.modelId ? { modelId: ev.modelId } : {}),
+          ...(ev.modelLabel ? { modelLabel: ev.modelLabel } : {}),
+          ...(ev.thinkingLevel ? { thinkingLevel: ev.thinkingLevel } : {}),
           at: ev.at,
         });
       }

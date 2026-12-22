@@ -6,6 +6,7 @@ import { basename, isAbsolute, join } from 'node:path';
 import type { ChatMessage, ToolCall } from './context.js';
 import type { AssistantTurn, LanguageModel, StreamOptions, TokenUsage, ToolSpec } from './provider.js';
 import { scrubEnv } from './sandbox.js';
+import { claudeCliEffortFlag, codexCliEffortConfig } from './thinking.js';
 
 export type CliProviderKind = 'claude-cli' | 'codex-cli';
 
@@ -23,6 +24,7 @@ export interface CliModelOptions {
   binaryPath?: string;
   cwd?: string;
   timeoutMs?: number;
+  reasoningEffort?: string;
   /** Injectable runner for deterministic unit tests. */
   runner?: (req: {
     binary: string;
@@ -451,6 +453,7 @@ export class CliModel implements LanguageModel {
   readonly provider: CliProviderKind;
   readonly binary: string;
   readonly model?: string;
+  readonly reasoningEffort?: string;
   private readonly cwd?: string;
   private readonly timeoutMs: number;
   private readonly customRunner: boolean;
@@ -463,10 +466,23 @@ export class CliModel implements LanguageModel {
       ? (options.runner ? rawBin : validateCliBinaryPath(rawBin))
       : DEFAULT_BINARY[options.provider];
     this.model = options.model?.trim() || undefined;
+    this.reasoningEffort = options.reasoningEffort?.trim() || undefined;
     this.cwd = options.cwd;
     this.timeoutMs = options.timeoutMs ?? 180_000;
     this.customRunner = Boolean(options.runner);
     this.runner = options.runner ?? (req => defaultRunProcess({ ...req, provider: this.provider, timeoutMs: this.timeoutMs }));
+  }
+
+  withReasoningEffort(effort: string): LanguageModel {
+    return new CliModel({
+      provider: this.provider,
+      model: this.model,
+      binaryPath: this.binary,
+      cwd: this.cwd,
+      timeoutMs: this.timeoutMs,
+      reasoningEffort: effort,
+      ...(this.customRunner ? { runner: this.runner } : {}),
+    });
   }
 
   private buildCommand(messages: ChatMessage[], tools: ToolSpec[]): { args: string[]; stdin: string } {
@@ -487,6 +503,10 @@ export class CliModel implements LanguageModel {
       if (this.model) {
         args.push('--model', validateCliModelName(this.model));
       }
+      const claudeEffort = claudeCliEffortFlag(this.reasoningEffort);
+      if (claudeEffort) {
+        args.push('--effort', claudeEffort);
+      }
       const combined = system ? `<system_instructions>\n${system}\n</system_instructions>\n\n---\n\n${prompt}` : prompt;
       return { args, stdin: combined };
     }
@@ -495,6 +515,10 @@ export class CliModel implements LanguageModel {
     const args = ['exec', '--json', '--skip-git-repo-check', '--sandbox', 'read-only', '-c', 'sandbox_workspace_write.writable_roots=[]'];
     if (this.model) {
       args.push('--model', validateCliModelName(this.model));
+    }
+    const codexEffort = codexCliEffortConfig(this.reasoningEffort);
+    if (codexEffort) {
+      args.push('-c', `model_reasoning_effort=${codexEffort}`);
     }
     args.push('-');
     const combined = system ? `${system}\n\n---\n\n${prompt}` : prompt;

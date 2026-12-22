@@ -1,6 +1,6 @@
 import React from 'react';
 import { render } from 'ink';
-import { loadUserConfig, type ApprovalMode } from '@grantbound/harness-engine';
+import { loadUserConfig, type ApprovalMode, type ThinkingLevel } from '@grantbound/harness-engine';
 import { HarnessSessionController } from '@grantbound/harness-server';
 import { TuiApp } from './App.js';
 
@@ -11,6 +11,8 @@ export async function runHarnessTui(options: {
   workspaceDir: string;
   approvalMode?: ApprovalMode;
   osSandbox?: 'auto' | 'strict' | 'off';
+  initialModelId?: string;
+  initialThinkingLevel?: ThinkingLevel;
 }): Promise<void> {
   const userCfg = await loadUserConfig().catch(() => ({} as { osSandbox?: 'auto' | 'strict' | 'off' }));
   const controller = await HarnessSessionController.create({
@@ -18,7 +20,13 @@ export async function runHarnessTui(options: {
     approvalMode: options.approvalMode ?? 'ask',
     osSandbox: options.osSandbox ?? userCfg.osSandbox ?? 'auto',
   });
-  const app = render(React.createElement(TuiApp, { controller }));
+  const app = render(
+    React.createElement(TuiApp, {
+      controller,
+      initialModelId: options.initialModelId,
+      initialThinkingLevel: options.initialThinkingLevel,
+    }),
+  );
   await app.waitUntilExit();
   controller.close();
 }
