@@ -17,8 +17,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
-            target: darwin-arm64
+          # Note: darwin-arm64 CLI SEA is built inside build-desktop (macos-15) so each
+          # release only requires a single macOS arm64 hosted runner.
           - os: macos-15-intel
             target: darwin-x64
           - os: ubuntu-24.04
@@ -83,7 +83,7 @@ jobs:
           if-no-files-found: error
 
   build-desktop:
-    name: Studio Desktop (${{ matrix.os }})
+    name: "${{ matrix.os == 'macos-15' && 'Studio Desktop + CLI SEA (macos-15)' || format('Studio Desktop ({0})', matrix.os) }}"
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -98,6 +98,26 @@ jobs:
           node-version: '22'
       - run: npm ci --allow-git=all
       - run: npm run build:all
+      - name: Run test suite (macOS arm64)
+        if: runner.os == 'macOS'
+        run: npm test
+      - name: Build, smoke-test & package CLI SEA (darwin-arm64)
+        if: runner.os == 'macOS'
+        run: |
+          npm run bundle:cli
+          npm run build:sea
+          cp -r dist/bundle/gui dist/sea/gui
+          ./dist/sea/grantbound --version
+          ./dist/sea/grantbound doctor --json | node -e "const r=JSON.parse(require('fs').readFileSync(0,'utf8')); if(!r.ok||!r.nodeOk||!r.sqliteOk||!r.guiBundleFound){console.error(r);process.exit(1);}"
+          mkdir -p dist/release
+          tar -czf dist/release/grantbound-darwin-arm64.tar.gz -C dist/sea grantbound gui
+      - name: Upload CLI SEA artifact (darwin-arm64)
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cli-darwin-arm64
+          path: dist/release/grantbound-darwin-arm64.tar.gz
+          if-no-files-found: error
       - run: npm install --no-save --allow-git=all electron@35.0.0 electron-builder@26.18.0
       - name: Prepare Apple notarization API key (macOS)
         if: runner.os == 'macOS'
