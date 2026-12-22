@@ -1,6 +1,6 @@
 {
   "name": "@grantbound/harness-server",
-  "version": "1.1.3",
+  "version": "1.1.4",
   "description": "Headless HTTP/SSE + Grantbound MCP server for agent-harness.",
   "type": "module",
   "main": "dist/src/index.js",
