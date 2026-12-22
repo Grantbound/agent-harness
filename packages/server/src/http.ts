@@ -1442,6 +1442,17 @@ export async function startHarnessServer(
         const preflight = await controller.preflightReverseReceipt(receiptId, { force });
         if (
           !preflight.ok
+          && (preflight.code === 'CHECKPOINT_EXPIRED' || preflight.code === 'CHECKPOINT_TOO_LARGE')
+        ) {
+          sendJson(req, res, 410, {
+            error: preflight.message ?? preflight.code,
+            code: preflight.code,
+            preflight,
+          }, allowedOrigins);
+          return;
+        }
+        if (
+          !preflight.ok
           && !force
           && (preflight.code === 'CHECKPOINT_STALE_CONTENT' || preflight.code === 'CHECKPOINT_GIT_BRANCH_MISMATCH')
         ) {

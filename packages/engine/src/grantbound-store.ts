@@ -13,7 +13,7 @@ import {
   type ReceiptSink,
   type SqlClient,
 } from '@grantbound/core';
-import type { FileCheckpoint } from './checkpoints.js';
+import { EXPIRED_CHECKPOINT_CONTENT, type CheckpointSnapshotStatus, type FileCheckpoint } from './checkpoints.js';
 import type { ApprovalMode } from './grants.js';
 import { memoryResourceId, registerMemoryResource, registerSessionResource, sessionResourceId, type AgentGeneratedView } from './resources.js';
 import { userConfigDir } from './user-config.js';
@@ -54,6 +54,8 @@ create table if not exists harness_checkpoints (
   path text not null,
   existed integer not null,
   previous_content text,
+  snapshot_status text not null default 'stored',
+  previous_bytes integer not null default 0,
   after_hash text,
   actor_id text,
   session_id text,
@@ -124,6 +126,9 @@ export interface GrantboundStore {
   listNewerCheckpointsForPath?(path: string, afterCreatedAt: string, excludeId?: string): Promise<FileCheckpoint[]>;
   listCheckpointsBySession?(sessionId: string): Promise<FileCheckpoint[]>;
   listCheckpoints?(options?: { path?: string; sessionId?: string; actorId?: string; limit?: number }): Promise<Array<Omit<FileCheckpoint, 'previousContent'>>>;
+  pruneCheckpointsToBudget?(maxTotalBytes: number, excludeId?: string): Promise<string[]>;
+  markCheckpointReversed?(receiptOrRequestId: string): Promise<string | undefined>;
+  getCheckpointStoredBytes?(): Promise<number>;
   saveView?(view: AgentGeneratedView): Promise<void>;
   listViews?(sessionId?: string): Promise<AgentGeneratedView[]>;
   deleteView?(viewId: string): Promise<boolean>;
@@ -159,6 +164,9 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
   const dbPath = workspace.join('.harness', 'grantbound.db');
   const dbExisted = existsSync(dbPath);
   const handle = openNodeSqlite(dbPath);
+  if (!dbExisted) {
+    try { handle.exec('PRAGMA auto_vacuum = INCREMENTAL;'); } catch { /* ignore */ }
+  }
   handle.exec(GRANTBOUND_SQLITE_SCHEMA);
   handle.exec(APP_SCHEMA);
   try {
@@ -183,6 +191,8 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
       'alter table gb_delegation_grants add column parent_grant_id text',
       'alter table gb_delegation_grants add column max_depth integer not null default 0',
       'alter table harness_session_meta add column provenance text',
+      'alter table harness_checkpoints add column snapshot_status text not null default \'stored\'',
+      'alter table harness_checkpoints add column previous_bytes integer not null default 0',
       'alter table harness_checkpoints add column after_hash text',
       'alter table harness_checkpoints add column actor_id text',
       'alter table harness_checkpoints add column session_id text',
@@ -192,9 +202,19 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
     ]) {
       try { handle.exec(ddl); } catch { /* column already exists */ }
     }
+    // Backfill snapshot_status and previous_bytes for legacy checkpoint rows once
+    try {
+      handle.exec(
+        "update harness_checkpoints set snapshot_status = 'none', previous_bytes = 0 where existed = 0 and snapshot_status = 'stored'",
+      );
+      handle.exec(
+        "update harness_checkpoints set previous_bytes = length(cast(previous_content as blob)) where existed = 1 and previous_content is not null and previous_bytes = 0 and snapshot_status = 'stored'",
+      );
+    } catch { /* ignore */ }
   }
   try { handle.exec('create index if not exists harness_checkpoints_session on harness_checkpoints(session_id);'); } catch { /* ignore */ }
   try { handle.exec('create index if not exists harness_checkpoints_path on harness_checkpoints(path, created_at);'); } catch { /* ignore */ }
+  try { handle.exec('create index if not exists harness_checkpoints_status_age on harness_checkpoints(snapshot_status, created_at);'); } catch { /* ignore */ }
   try { handle.exec('create index if not exists harness_views_session on harness_views(session_id, created_at);'); } catch { /* ignore */ }
   const client = handle.client;
   const persistence = new SqliteGrantboundPersistence(client);
@@ -539,12 +559,26 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
     },
 
     async saveCheckpoint(cp: FileCheckpoint): Promise<void> {
+      const snapshotStatus: CheckpointSnapshotStatus =
+        cp.snapshotStatus ?? (cp.existed ? (cp.previousContent !== undefined ? 'stored' : 'expired') : 'none');
+      const previousBytes =
+        snapshotStatus === 'stored' && cp.previousContent !== undefined
+          ? (cp.previousBytes ?? Buffer.byteLength(cp.previousContent, 'utf8'))
+          : 0;
+      const previousContent =
+        snapshotStatus === 'stored'
+          ? (cp.previousContent ?? null)
+          : snapshotStatus === 'none'
+            ? null
+            : EXPIRED_CHECKPOINT_CONTENT;
       await client.query(
-        `insert into harness_checkpoints(id, receipt_id, path, existed, previous_content, after_hash, actor_id, session_id, git_branch, git_head, created_at)
-         values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `insert into harness_checkpoints(id, receipt_id, path, existed, previous_content, snapshot_status, previous_bytes, after_hash, actor_id, session_id, git_branch, git_head, created_at)
+         values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          on conflict(id) do update set
            receipt_id = excluded.receipt_id,
            previous_content = excluded.previous_content,
+           snapshot_status = excluded.snapshot_status,
+           previous_bytes = excluded.previous_bytes,
            after_hash = coalesce(excluded.after_hash, harness_checkpoints.after_hash),
            actor_id = coalesce(excluded.actor_id, harness_checkpoints.actor_id),
            session_id = coalesce(excluded.session_id, harness_checkpoints.session_id),
@@ -555,7 +589,9 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
           cp.receiptId ?? null,
           cp.path,
           cp.existed ? 1 : 0,
-          cp.previousContent ?? null,
+          previousContent,
+          snapshotStatus,
+          previousBytes,
           cp.afterHash ?? null,
           cp.actorId ?? null,
           cp.sessionId ?? null,
@@ -585,6 +621,8 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
         path: string;
         existed: number | bigint;
         previous_content: string | null;
+        snapshot_status: string | null;
+        previous_bytes: number | bigint | null;
         after_hash: string | null;
         actor_id: string | null;
         session_id: string | null;
@@ -593,18 +631,22 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
         created_at: string;
       };
       const { rows } = await client.query<CheckpointRow>(
-        `select id, receipt_id, path, existed, previous_content, after_hash, actor_id, session_id, git_branch, git_head, created_at
+        `select id, receipt_id, path, existed, previous_content, snapshot_status, previous_bytes, after_hash, actor_id, session_id, git_branch, git_head, created_at
          from harness_checkpoints where receipt_id = ? or id = ? limit 1`,
         [receiptOrRequestId, receiptOrRequestId],
       );
       const row = rows[0];
       if (!row) return undefined;
+      const existed = Number(row.existed) === 1;
+      const snapshotStatus = (row.snapshot_status as CheckpointSnapshotStatus | null) ?? (existed ? 'stored' : 'none');
       return {
         id: row.id,
         receiptId: row.receipt_id ?? undefined,
         path: row.path,
-        existed: Number(row.existed) === 1,
+        existed,
         previousContent: row.previous_content ?? undefined,
+        snapshotStatus,
+        previousBytes: Number(row.previous_bytes ?? 0),
         afterHash: row.after_hash ?? undefined,
         actorId: row.actor_id ?? undefined,
         sessionId: row.session_id ?? undefined,
@@ -621,6 +663,8 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
         path: string;
         existed: number | bigint;
         previous_content: string | null;
+        snapshot_status: string | null;
+        previous_bytes: number | bigint | null;
         after_hash: string | null;
         actor_id: string | null;
         session_id: string | null;
@@ -629,25 +673,30 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
         created_at: string;
       };
       const { rows } = await client.query<CheckpointRow>(
-        `select id, receipt_id, path, existed, previous_content, after_hash, actor_id, session_id, git_branch, git_head, created_at
+        `select id, receipt_id, path, existed, previous_content, snapshot_status, previous_bytes, after_hash, actor_id, session_id, git_branch, git_head, created_at
          from harness_checkpoints
          where path = ? and created_at >= ? and id != ?
          order by created_at desc`,
         [path, afterCreatedAt, excludeId ?? ''],
       );
-      return rows.map(row => ({
-        id: row.id,
-        receiptId: row.receipt_id ?? undefined,
-        path: row.path,
-        existed: Number(row.existed) === 1,
-        previousContent: row.previous_content ?? undefined,
-        afterHash: row.after_hash ?? undefined,
-        actorId: row.actor_id ?? undefined,
-        sessionId: row.session_id ?? undefined,
-        gitBranch: row.git_branch ?? undefined,
-        gitHead: row.git_head ?? undefined,
-        createdAt: row.created_at,
-      }));
+      return rows.map(row => {
+        const existed = Number(row.existed) === 1;
+        return {
+          id: row.id,
+          receiptId: row.receipt_id ?? undefined,
+          path: row.path,
+          existed,
+          previousContent: row.previous_content ?? undefined,
+          snapshotStatus: (row.snapshot_status as CheckpointSnapshotStatus | null) ?? (existed ? 'stored' : 'none'),
+          previousBytes: Number(row.previous_bytes ?? 0),
+          afterHash: row.after_hash ?? undefined,
+          actorId: row.actor_id ?? undefined,
+          sessionId: row.session_id ?? undefined,
+          gitBranch: row.git_branch ?? undefined,
+          gitHead: row.git_head ?? undefined,
+          createdAt: row.created_at,
+        };
+      });
     },
 
     async listCheckpointsBySession(sessionId: string): Promise<FileCheckpoint[]> {
@@ -657,6 +706,8 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
         path: string;
         existed: number | bigint;
         previous_content: string | null;
+        snapshot_status: string | null;
+        previous_bytes: number | bigint | null;
         after_hash: string | null;
         actor_id: string | null;
         session_id: string | null;
@@ -665,25 +716,30 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
         created_at: string;
       };
       const { rows } = await client.query<CheckpointRow>(
-        `select id, receipt_id, path, existed, previous_content, after_hash, actor_id, session_id, git_branch, git_head, created_at
+        `select id, receipt_id, path, existed, previous_content, snapshot_status, previous_bytes, after_hash, actor_id, session_id, git_branch, git_head, created_at
          from harness_checkpoints
          where session_id = ?
          order by created_at desc, rowid desc`,
         [sessionId],
       );
-      return rows.map(row => ({
-        id: row.id,
-        receiptId: row.receipt_id ?? undefined,
-        path: row.path,
-        existed: Number(row.existed) === 1,
-        previousContent: row.previous_content ?? undefined,
-        afterHash: row.after_hash ?? undefined,
-        actorId: row.actor_id ?? undefined,
-        sessionId: row.session_id ?? undefined,
-        gitBranch: row.git_branch ?? undefined,
-        gitHead: row.git_head ?? undefined,
-        createdAt: row.created_at,
-      }));
+      return rows.map(row => {
+        const existed = Number(row.existed) === 1;
+        return {
+          id: row.id,
+          receiptId: row.receipt_id ?? undefined,
+          path: row.path,
+          existed,
+          previousContent: row.previous_content ?? undefined,
+          snapshotStatus: (row.snapshot_status as CheckpointSnapshotStatus | null) ?? (existed ? 'stored' : 'none'),
+          previousBytes: Number(row.previous_bytes ?? 0),
+          afterHash: row.after_hash ?? undefined,
+          actorId: row.actor_id ?? undefined,
+          sessionId: row.session_id ?? undefined,
+          gitBranch: row.git_branch ?? undefined,
+          gitHead: row.git_head ?? undefined,
+          createdAt: row.created_at,
+        };
+      });
     },
 
     async listCheckpoints(options?: { path?: string; sessionId?: string; actorId?: string; limit?: number }): Promise<Array<Omit<FileCheckpoint, 'previousContent'>>> {
@@ -692,6 +748,8 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
         receipt_id: string | null;
         path: string;
         existed: number | bigint;
+        snapshot_status: string | null;
+        previous_bytes: number | bigint | null;
         after_hash: string | null;
         actor_id: string | null;
         session_id: string | null;
@@ -715,23 +773,97 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
       }
       const limit = Math.max(1, Math.min(options?.limit ?? 50, 100));
       params.push(limit);
-      const sql = `select id, receipt_id, path, existed, after_hash, actor_id, session_id, git_branch, git_head, created_at
+      const sql = `select id, receipt_id, path, existed, snapshot_status, previous_bytes, after_hash, actor_id, session_id, git_branch, git_head, created_at
         from harness_checkpoints${where.length ? ` where ${where.join(' and ')}` : ''}
         order by created_at desc, rowid desc
         limit ?`;
       const { rows } = await client.query<MetaRow>(sql, params);
-      return rows.map(row => ({
-        id: row.id,
-        receiptId: row.receipt_id ?? undefined,
-        path: row.path,
-        existed: Number(row.existed) === 1,
-        afterHash: row.after_hash ?? undefined,
-        actorId: row.actor_id ?? undefined,
-        sessionId: row.session_id ?? undefined,
-        gitBranch: row.git_branch ?? undefined,
-        gitHead: row.git_head ?? undefined,
-        createdAt: row.created_at,
-      }));
+      return rows.map(row => {
+        const existed = Number(row.existed) === 1;
+        return {
+          id: row.id,
+          receiptId: row.receipt_id ?? undefined,
+          path: row.path,
+          existed,
+          snapshotStatus: (row.snapshot_status as CheckpointSnapshotStatus | null) ?? (existed ? 'stored' : 'none'),
+          previousBytes: Number(row.previous_bytes ?? 0),
+          afterHash: row.after_hash ?? undefined,
+          actorId: row.actor_id ?? undefined,
+          sessionId: row.session_id ?? undefined,
+          gitBranch: row.git_branch ?? undefined,
+          gitHead: row.git_head ?? undefined,
+          createdAt: row.created_at,
+        };
+      });
+    },
+
+    async getCheckpointStoredBytes(): Promise<number> {
+      const { rows } = await client.query<{ total: number | bigint | null }>(
+        "select coalesce(sum(previous_bytes), 0) as total from harness_checkpoints where snapshot_status = 'stored'",
+        [],
+      );
+      return Number(rows[0]?.total ?? 0);
+    },
+
+    async pruneCheckpointsToBudget(maxTotalBytes: number, excludeId?: string): Promise<string[]> {
+      const cap = Math.max(0, Math.floor(maxTotalBytes));
+      let total = await store.getCheckpointStoredBytes!();
+      if (total <= cap) return [];
+
+      const { rows } = await client.query<{ id: string; previous_bytes: number | bigint }>(
+        `select id, previous_bytes
+         from harness_checkpoints
+         where snapshot_status = 'stored' and id != ?
+         order by created_at asc, rowid asc`,
+        [excludeId ?? ''],
+      );
+
+      const toExpire: string[] = [];
+      for (const row of rows) {
+        if (total <= cap) break;
+        const bytes = Number(row.previous_bytes ?? 0);
+        toExpire.push(row.id);
+        total = Math.max(0, total - bytes);
+      }
+
+      if (toExpire.length === 0) return [];
+
+      const CHUNK = 200;
+      for (let i = 0; i < toExpire.length; i += CHUNK) {
+        const slice = toExpire.slice(i, i + CHUNK);
+        const placeholders = slice.map(() => '?').join(', ');
+        await client.query(
+          `update harness_checkpoints
+           set previous_content = ?, previous_bytes = 0, snapshot_status = 'expired'
+           where id in (${placeholders})`,
+          [EXPIRED_CHECKPOINT_CONTENT, ...slice],
+        );
+      }
+
+      try {
+        await client.query('pragma incremental_vacuum(256)', []);
+      } catch { /* ignore */ }
+
+      return toExpire;
+    },
+
+    async markCheckpointReversed(receiptOrRequestId: string): Promise<string | undefined> {
+      const { rows } = await client.query<{ id: string }>(
+        'select id from harness_checkpoints where receipt_id = ? or id = ? limit 1',
+        [receiptOrRequestId, receiptOrRequestId],
+      );
+      const id = rows[0]?.id;
+      if (!id) return undefined;
+      await client.query(
+        `update harness_checkpoints
+         set previous_content = ?, previous_bytes = 0, snapshot_status = 'reversed'
+         where id = ?`,
+        [EXPIRED_CHECKPOINT_CONTENT, id],
+      );
+      try {
+        await client.query('pragma incremental_vacuum(64)', []);
+      } catch { /* ignore */ }
+      return id;
     },
 
     async saveView(view: AgentGeneratedView): Promise<void> {

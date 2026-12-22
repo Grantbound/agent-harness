@@ -31,6 +31,7 @@ import {
   ensureHarnessLayout,
   getVoiceConfigForModel,
   installVoiceModel,
+  isNonForceablePreflightCode,
   listSubagents,
   listVoiceModels,
   loadHarnessState,
@@ -64,6 +65,7 @@ import {
   type ApprovalRequest,
   type ApprovalResponse,
   type ChatMessage,
+  type CheckpointManagerOptions,
   type CheckpointPreflightResult,
   type DoctorReport,
   type GrantboundStore,
@@ -213,6 +215,7 @@ export interface ControllerOptions {
   osSandbox?: 'auto' | 'strict' | 'off';
   postEditCommand?: string;
   verifyOnStopCommand?: string;
+  checkpointOptions?: CheckpointManagerOptions;
 }
 
 const VALID_MODES: ApprovalMode[] = ['autonomous', 'ask', 'allowlist', 'turbo'];
@@ -433,6 +436,7 @@ export class HarnessSessionController {
       store,
       approvalMode: mode,
       osSandbox: options.osSandbox ?? 'auto',
+      ...(options.checkpointOptions ? { checkpointOptions: options.checkpointOptions } : {}),
     });
     // Snapshot all default built-in policies before hydrating user/persisted policies
     const initialBuiltIns = grantbound.policy.list();
@@ -960,7 +964,8 @@ export class HarnessSessionController {
       }
     }
 
-    if (conflicts.length > 0 && !options?.force) {
+    const hasNonForceableConflict = conflicts.some(c => isNonForceablePreflightCode(c.code));
+    if (hasNonForceableConflict || (conflicts.length > 0 && !options?.force)) {
       return { ok: false, sessionId, reversed: [], conflicts, warnings: [], irreversibleActions };
     }
 

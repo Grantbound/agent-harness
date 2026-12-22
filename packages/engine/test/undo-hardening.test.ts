@@ -324,3 +324,155 @@ test('undo hardening: direct workspace.revert call outside grantbound.reverse() 
     }
   });
 });
+
+test('checkpoint storage caps: defaults are 100MB total / 5MB per file, enforces per-file limit, expires oldest rows under cap, preserves literal "expired" content, and frees reversed bytes', async () => {
+  const {
+    DEFAULT_MAX_CHECKPOINT_FILE_BYTES,
+    DEFAULT_MAX_CHECKPOINT_TOTAL_BYTES,
+    EXPIRED_CHECKPOINT_CONTENT,
+  } = await import('../src/index.js');
+  assert.equal(DEFAULT_MAX_CHECKPOINT_TOTAL_BYTES, 100 * 1024 * 1024);
+  assert.equal(DEFAULT_MAX_CHECKPOINT_FILE_BYTES, 5 * 1024 * 1024);
+  assert.equal(EXPIRED_CHECKPOINT_CONTENT, 'expired');
+
+  await withTmp(async dir => {
+    const pad100 = (tag: string) => `${tag}:${'x'.repeat(100 - tag.length - 1)}`;
+    await writeFile(join(dir, 'f1.txt'), pad100('f1'), 'utf8'); // 100B
+    await writeFile(join(dir, 'f2.txt'), pad100('f2'), 'utf8'); // 100B
+    await writeFile(join(dir, 'f3.txt'), pad100('f3'), 'utf8'); // 100B
+    await writeFile(join(dir, 'big.txt'), 'B'.repeat(160), 'utf8'); // 160B > 120B file cap
+    await writeFile(join(dir, 'literal.txt'), 'expired', 'utf8'); // 7B literal "expired"
+
+    const ws = new Workspace(dir);
+    await ensureHarnessLayout(ws);
+    const store = openGrantboundStore(ws);
+    await store.ready;
+    try {
+      const { grantbound, coder, human, runtime } = createHarnessCup(ws, {
+        store,
+        approvalMode: 'autonomous',
+        checkpointOptions: { maxFileBytes: 120, maxTotalBytes: 220 },
+      });
+
+      const model = scriptedModel([
+        {
+          toolCalls: [
+            { id: 'c1', name: 'workspace.write', input: { path: 'f1.txt', content: 'f1-after' } },
+          ],
+        },
+        {
+          toolCalls: [
+            { id: 'c2', name: 'workspace.write', input: { path: 'created.txt', content: 'brand-new' } },
+          ],
+        },
+        {
+          toolCalls: [
+            { id: 'c3', name: 'workspace.write', input: { path: 'big.txt', content: 'big-after' } },
+          ],
+        },
+        {
+          toolCalls: [
+            { id: 'c4', name: 'workspace.write', input: { path: 'f2.txt', content: 'f2-after' } },
+          ],
+        },
+        {
+          toolCalls: [
+            { id: 'c5', name: 'workspace.write', input: { path: 'f3.txt', content: 'f3-after' } },
+          ],
+        },
+        {
+          toolCalls: [
+            { id: 'c6', name: 'workspace.write', input: { path: 'literal.txt', content: 'changed-from-expired' } },
+          ],
+        },
+        { text: 'done' },
+      ]);
+      runtime.model = model;
+
+      await runAgentLoop({
+        grantbound,
+        coder,
+        workspace: ws,
+        state: await loadHarnessState(ws, store),
+        model,
+        goal: 'exercise checkpoint caps',
+        maxTurns: 12,
+        session: new SessionLog(ws, 'sess-caps', store),
+        checkpoints: runtime.checkpoints,
+      });
+      await grantbound.flushPersistence();
+
+      const writes = store.receiptSink.all().filter(r => r.capability === 'workspace.write' && r.operation === 'execute');
+      assert.equal(writes.length, 6);
+      const [rF1, rCreated, rBig, rF2, rF3, rLiteral] = writes;
+
+      // Total stored bytes in SQLite must stay within the 220B cap (f2=100 + f3=100 + literal=7 = 207 <= 220)
+      const storedBytes = await store.getCheckpointStoredBytes!();
+      assert.ok(storedBytes <= 220, `expected storedBytes <= 220, got ${storedBytes}`);
+      assert.equal(storedBytes, 207);
+
+      // 1. Oldest snapshot (f1) was expired to make room; metadata row stays, previous_content='expired' in DB
+      const cpF1 = await store.getCheckpoint(rF1!.id);
+      assert.equal(cpF1?.snapshotStatus, 'expired');
+      assert.equal(cpF1?.previousContent, 'expired');
+      assert.equal(cpF1?.previousBytes, 0);
+
+      const pfF1 = await runtime.checkpoints!.preflightRevert(ws, rF1!.id, { force: true });
+      assert.equal(pfF1.ok, false);
+      assert.equal(pfF1.code, 'CHECKPOINT_EXPIRED');
+
+      const revF1 = await grantbound.reverse(rF1!.id, { subject: human, context: { channel: 'gui', purpose: 'reverse', force: true } });
+      assert.equal(revF1.status, 'failed');
+      // File on disk must NEVER be overwritten with the sentinel 'expired'
+      assert.equal(await readFile(join(dir, 'f1.txt'), 'utf8'), 'f1-after');
+
+      // 2. Oversized file (big.txt > 120B) skipped snapshot payload and blocks revert even with force: true
+      const cpBig = await store.getCheckpoint(rBig!.id);
+      assert.equal(cpBig?.snapshotStatus, 'too_large');
+      assert.equal(cpBig?.previousContent, 'expired');
+      assert.equal(cpBig?.previousBytes, 0);
+
+      const pfBig = await runtime.checkpoints!.preflightRevert(ws, rBig!.id, { force: true });
+      assert.equal(pfBig.ok, false);
+      assert.equal(pfBig.code, 'CHECKPOINT_TOO_LARGE');
+
+      const revBig = await grantbound.reverse(rBig!.id, { subject: human, context: { channel: 'gui', purpose: 'reverse', force: true } });
+      assert.equal(revBig.status, 'failed');
+      assert.equal(await readFile(join(dir, 'big.txt'), 'utf8'), 'big-after');
+
+      // 3. Newly created file (existed=false, 0 bytes) was NOT expired and still reverts via unlink
+      const revCreated = await grantbound.reverse(rCreated!.id, { subject: human, context: { channel: 'gui', purpose: 'reverse' } });
+      assert.equal(revCreated.status, 'succeeded');
+      assert.equal(existsSync(join(dir, 'created.txt')), false);
+
+      // 4. Real file whose content was literally "expired" still reverts cleanly back to "expired"
+      const revLiteral = await grantbound.reverse(rLiteral!.id, { subject: human, context: { channel: 'gui', purpose: 'reverse' } });
+      assert.equal(revLiteral.status, 'succeeded');
+      assert.equal(await readFile(join(dir, 'literal.txt'), 'utf8'), 'expired');
+
+      // 5. Newer snapshots (f2, f3) still revert cleanly and free their stored bytes upon reversal
+      const revF3 = await grantbound.reverse(rF3!.id, { subject: human, context: { channel: 'gui', purpose: 'reverse' } });
+      assert.equal(revF3.status, 'succeeded');
+      assert.equal(await readFile(join(dir, 'f3.txt'), 'utf8'), pad100('f3'));
+
+      const cpF3After = await store.getCheckpoint(rF3!.id);
+      assert.equal(cpF3After?.snapshotStatus, 'reversed');
+      assert.equal(cpF3After?.previousContent, 'expired');
+      assert.equal(cpF3After?.previousBytes, 0);
+      assert.equal(await store.getCheckpointStoredBytes!(), 100); // only f2 remains stored
+
+      const revF2 = await grantbound.reverse(rF2!.id, { subject: human, context: { channel: 'gui', purpose: 'reverse' } });
+      assert.equal(revF2.status, 'succeeded');
+      assert.equal(await readFile(join(dir, 'f2.txt'), 'utf8'), pad100('f2'));
+      assert.equal(await store.getCheckpointStoredBytes!(), 0);
+
+      // 6. Audit receipt hash chain remains completely intact
+      await grantbound.flushPersistence();
+      const verified = verifyReceiptChain(store.receiptSink.all());
+      assert.equal(verified.valid, true);
+    } finally {
+      store.close();
+    }
+  });
+});
+

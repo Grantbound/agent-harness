@@ -272,6 +272,7 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
           : undefined;
         const revertOpts = { force, reversedReceiptIds };
         let reverted;
+        let revertedLookupId = receiptId;
         try {
           reverted = await runtime.checkpoints.revert(workspace, receiptId, revertOpts);
         } catch (err) {
@@ -281,11 +282,13 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
             && err instanceof Error
             && err.message.startsWith('CHECKPOINT_NOT_FOUND')
           ) {
+            revertedLookupId = fallbackRequestId;
             reverted = await runtime.checkpoints.revert(workspace, fallbackRequestId, revertOpts);
           } else {
             throw err;
           }
         }
+        await runtime.checkpoints.markReversed(revertedLookupId);
         if (runtime?.grantbound && reverted.path) {
           if (reverted.action === 'deleted') {
             runtime.grantbound.unregister(artifactResourceId(reverted.path));

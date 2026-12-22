@@ -1360,5 +1360,112 @@ test('Studio workspace duplicate-name prevention (case-insensitive & cross-folde
   }
 });
 
+test('HTTP reverse returns 410 for expired/too-large checkpoints and reverseSession refuses force bypass', async () => {
+  const { readFile, rm, writeFile } = await import('node:fs/promises');
+  const root = join(tmpdir(), `harness-cp-caps-${randomUUID()}`);
+  await mkdir(root, { recursive: true });
+  await writeFile(join(root, 'a.txt'), 'A'.repeat(100), 'utf8');
+  await writeFile(join(root, 'b.txt'), 'B'.repeat(100), 'utf8');
+  await writeFile(join(root, 'huge.txt'), 'H'.repeat(200), 'utf8');
+
+  let turn = 0;
+  const scriptedModel: LanguageModel = {
+    async complete() {
+      turn += 1;
+      if (turn === 1) {
+        return {
+          text: '',
+          toolCalls: [
+            { id: 'w1', name: 'workspace.write', arguments: JSON.stringify({ path: 'a.txt', content: 'a-new' }) },
+            { id: 'w2', name: 'workspace.write', arguments: JSON.stringify({ path: 'b.txt', content: 'b-new' }) },
+            { id: 'w3', name: 'workspace.write', arguments: JSON.stringify({ path: 'huge.txt', content: 'huge-new' }) },
+          ],
+          stopReason: 'tool_use',
+        };
+      }
+      return { text: 'done', toolCalls: [], stopReason: 'end_turn' };
+    },
+  };
+
+  const controller = await HarnessSessionController.create({
+    workspaceDir: root,
+    approvalMode: 'autonomous',
+    model: scriptedModel,
+    checkpointOptions: { maxFileBytes: 120, maxTotalBytes: 120 },
+  });
+  const srv = await startHarnessServer(controller, { port: 0, authToken: '' });
+
+  try {
+    const finishPromise = new Promise<void>(resolve => {
+      const unsub = controller.subscribe(ev => {
+        if (ev.type === 'run_finished') {
+          unsub();
+          resolve();
+        }
+      });
+    });
+    const startRes = await fetch(`${srv.url}/api/sessions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ prompt: 'write files under cap' }),
+    });
+    assert.equal(startRes.status, 202);
+    const { sessionId } = await startRes.json() as { sessionId: string };
+    await finishPromise;
+
+    const writes = controller.listReceipts().filter(r => r.capability === 'workspace.write' && r.operation === 'execute');
+    assert.equal(writes.length, 3);
+    const [rA, rB, rHuge] = writes;
+
+    // 1. a.txt was evicted by b.txt -> 410 CHECKPOINT_EXPIRED even with force: true
+    const expRes = await fetch(`${srv.url}/api/receipts/${encodeURIComponent(rA!.id)}/reverse`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ force: true }),
+    });
+    assert.equal(expRes.status, 410);
+    const expBody = await expRes.json() as { code: string };
+    assert.equal(expBody.code, 'CHECKPOINT_EXPIRED');
+    assert.equal(await readFile(join(root, 'a.txt'), 'utf8'), 'a-new');
+
+    // 2. huge.txt exceeded maxFileBytes -> 410 CHECKPOINT_TOO_LARGE even with force: true
+    const hugeRes = await fetch(`${srv.url}/api/receipts/${encodeURIComponent(rHuge!.id)}/reverse`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ force: true }),
+    });
+    assert.equal(hugeRes.status, 410);
+    const hugeBody = await hugeRes.json() as { code: string };
+    assert.equal(hugeBody.code, 'CHECKPOINT_TOO_LARGE');
+    assert.equal(await readFile(join(root, 'huge.txt'), 'utf8'), 'huge-new');
+
+    // 3. reverseSession with force: true still refuses to bypass non-forceable conflicts and leaves b.txt untouched
+    const sessForceRes = await fetch(`${srv.url}/api/sessions/${encodeURIComponent(sessionId)}/reverse`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ force: true }),
+    });
+    assert.equal(sessForceRes.status, 409);
+    const sessForceBody = await sessForceRes.json() as { ok: boolean; reversed: unknown[]; conflicts: Array<{ code: string }> };
+    assert.equal(sessForceBody.ok, false);
+    assert.equal(sessForceBody.reversed.length, 0);
+    assert.ok(sessForceBody.conflicts.some(c => c.code === 'CHECKPOINT_EXPIRED'));
+    assert.ok(sessForceBody.conflicts.some(c => c.code === 'CHECKPOINT_TOO_LARGE'));
+    assert.equal(await readFile(join(root, 'b.txt'), 'utf8'), 'b-new');
+
+    // 4. b.txt itself is still valid and reverts cleanly (200)
+    const okRes = await fetch(`${srv.url}/api/receipts/${encodeURIComponent(rB!.id)}/reverse`, {
+      method: 'POST',
+    });
+    assert.equal(okRes.status, 200);
+    assert.equal(await readFile(join(root, 'b.txt'), 'utf8'), 'B'.repeat(100));
+  } finally {
+    await srv.close().catch(() => {});
+    controller.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+
 
 
