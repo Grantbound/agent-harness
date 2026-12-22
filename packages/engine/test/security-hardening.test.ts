@@ -29,7 +29,7 @@ async function withTmp(fn: (dir: string) => Promise<void>) {
   try {
     await fn(dir);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 }
 

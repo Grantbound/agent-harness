@@ -188,13 +188,21 @@ export interface SandboxedCommandResult {
 
 function killProcessGroup(pid: number | undefined, sig: NodeJS.Signals): void {
   if (!pid) return;
-  try {
-    if (process.platform !== 'win32') {
+  if (process.platform === 'win32') {
+    try {
+      const args = sig === 'SIGKILL' ? ['/PID', String(pid), '/T', '/F'] : ['/PID', String(pid), '/T'];
+      const res = spawnSync('taskkill', args, { stdio: 'ignore', windowsHide: true, timeout: 5000 });
+      if (res.status === 0) return;
+    } catch {
+      // Fall back to direct pid kill
+    }
+  } else {
+    try {
       process.kill(-pid, sig);
       return;
+    } catch {
+      // Fall back to direct pid kill
     }
-  } catch {
-    // Fall back to direct pid kill
   }
   try {
     process.kill(pid, sig);
