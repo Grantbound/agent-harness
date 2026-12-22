@@ -29,10 +29,13 @@ function resolveCliVersion(): string {
   }
   try {
     if (import.meta.url.startsWith('file:')) {
-      const pkgPath = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'package.json');
-      if (existsSync(pkgPath)) {
-        const parsed = JSON.parse(readFileSync(pkgPath, 'utf8')) as { version?: string };
-        if (parsed.version) return parsed.version;
+      const here = dirname(fileURLToPath(import.meta.url));
+      for (const rel of ['../../package.json', '../package.json']) {
+        const pkgPath = resolve(here, rel);
+        if (existsSync(pkgPath)) {
+          const parsed = JSON.parse(readFileSync(pkgPath, 'utf8')) as { name?: string; version?: string };
+          if (parsed.version && (!parsed.name || parsed.name === '@grantbound/agent-harness')) return parsed.version;
+        }
       }
     }
   } catch {
@@ -48,14 +51,25 @@ const isSeaRuntime = process.env.GRANTBOUND_SEA === '1';
 const args = process.argv.slice(2);
 const verb = args[0];
 
-function flagValue(flag: string, fallback: string): string {
-  const idx = args.indexOf(flag);
-  return idx >= 0 && args[idx + 1] ? args[idx + 1]! : fallback;
+function optionalFlag(flag: string): string | undefined {
+  const eqPrefix = `${flag}=`;
+  for (let i = 0; i < args.length; i++) {
+    const tok = args[i]!;
+    if (tok.startsWith(eqPrefix)) {
+      const val = tok.slice(eqPrefix.length);
+      return val.length > 0 ? val : undefined;
+    }
+    if (tok === flag) {
+      const next = args[i + 1];
+      if (next !== undefined && !next.startsWith('-')) return next;
+      return undefined;
+    }
+  }
+  return undefined;
 }
 
-function optionalFlag(flag: string): string | undefined {
-  const idx = args.indexOf(flag);
-  return idx >= 0 && args[idx + 1] ? args[idx + 1] : undefined;
+function flagValue(flag: string, fallback: string): string {
+  return optionalFlag(flag) ?? fallback;
 }
 
 function hasFlag(flag: string): boolean {
@@ -167,6 +181,9 @@ function openBrowser(url: string): void {
   const cmdArgs = process.platform === 'win32' ? ['/c', 'start', '', url] : [url];
   try {
     const child = spawn(cmd, cmdArgs, { detached: true, stdio: 'ignore' });
+    child.on('error', () => {
+      // Headless environment without browser opener (e.g. ENOENT for xdg-open)
+    });
     child.unref();
   } catch {
     // Headless environment without browser opener
@@ -462,13 +479,37 @@ if (verb === 'config') {
   if (sub === 'set') {
     const key = args[2];
     const value = args[3];
-    if (!key || value === undefined) {
-      process.stderr.write('Usage: grantbound config set <provider|apiKey|baseUrl|model|approvalMode|osSandbox|defaultPort> <value>\n');
+    const allowedKeys = new Set(['provider', 'baseUrl', 'model', 'approvalMode', 'osSandbox', 'defaultPort', 'cliPath', 'reasoningEffort', 'theme']);
+    if (!key || value === undefined || !allowedKeys.has(key)) {
+      if (key === 'apiKey') {
+        process.stderr.write('Store API keys encrypted in the vault instead: `grantbound secret set OPENAI_API_KEY --global --allow internal:provider` or `grantbound login`.\n');
+        process.exit(1);
+      }
+      process.stderr.write('Usage: grantbound config set <provider|baseUrl|model|approvalMode|osSandbox|defaultPort|cliPath|reasoningEffort|theme> <value>\n');
       process.exit(1);
     }
-    const patch: Record<string, unknown> = {
-      [key]: key === 'defaultPort' ? Number(value) : value,
-    };
+    let parsedValue: unknown = value;
+    if (key === 'defaultPort') {
+      const n = Number(value);
+      if (!Number.isInteger(n) || n < 1 || n > 65535) {
+        process.stderr.write(`Invalid defaultPort "${value}": must be an integer between 1 and 65535.\n`);
+        process.exit(1);
+      }
+      parsedValue = n;
+    } else if (key === 'provider' && !['openai', 'anthropic', 'claude-cli', 'codex-cli'].includes(value)) {
+      process.stderr.write(`Invalid provider "${value}": expected openai, anthropic, claude-cli, or codex-cli.\n`);
+      process.exit(1);
+    } else if (key === 'approvalMode' && !['ask', 'allowlist', 'autonomous', 'turbo'].includes(value)) {
+      process.stderr.write(`Invalid approvalMode "${value}": expected ask, allowlist, autonomous, or turbo.\n`);
+      process.exit(1);
+    } else if (key === 'osSandbox' && !['auto', 'strict', 'off'].includes(value)) {
+      process.stderr.write(`Invalid osSandbox "${value}": expected auto, strict, or off.\n`);
+      process.exit(1);
+    } else if (key === 'theme' && !['dark', 'light'].includes(value)) {
+      process.stderr.write(`Invalid theme "${value}": expected dark or light.\n`);
+      process.exit(1);
+    }
+    const patch: Record<string, unknown> = { [key]: parsedValue };
     const { path, config } = await saveUserConfig(patch as Partial<UserConfig>);
     process.stdout.write(`Updated ${path}\n${JSON.stringify(redactUserConfig(config), null, 2)}\n`);
     process.exit(0);
@@ -479,9 +520,14 @@ if (verb === 'config') {
 }
 
 if (verb === 'daemon') {
+  if (process.platform === 'win32') {
+    process.stderr.write('Background daemon install via launchd/systemd is not supported on Windows. Use Windows Task Scheduler or `grantbound serve`.\n');
+    process.exit(1);
+  }
   const action = args[1] ?? 'status';
   const workspaceDir = resolve(flagValue('--workspace', flagValue('-C', process.cwd())));
-  const port = Number(flagValue('--port', '4110'));
+  const rawPort = Number(flagValue('--port', '4110'));
+  const port = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 4110;
   const mode = flagValue('--mode', 'ask') as ApprovalMode;
   const noAuth = hasFlag('--no-auth');
   const binPath = isSeaRuntime
@@ -530,6 +576,7 @@ if (verb === 'daemon') {
   }
   if (action === 'uninstall') {
     await unlink(spec.unitPath).catch(() => {});
+    await unlink(daemonEnvPath).catch(() => {});
     process.stdout.write(`Removed ${spec.unitPath}\nIf running, stop with:\n  ${spec.uninstallHint}\n`);
     process.exit(0);
   }
@@ -540,7 +587,12 @@ if (verb === 'daemon') {
 if (verb === 'serve' || verb === 'ui') {
   const userCfg = await loadUserConfig();
   const workspaceDir = flagValue('--workspace', flagValue('-C', process.cwd()));
-  const port = Number(flagValue('--port', String(userCfg.defaultPort ?? 4110)));
+  const rawPort = Number(flagValue('--port', String(userCfg.defaultPort ?? 4110)));
+  if (!Number.isInteger(rawPort) || rawPort < 0 || rawPort > 65535) {
+    process.stderr.write(`Invalid --port value: expected an integer between 0 and 65535.\n`);
+    process.exit(1);
+  }
+  const port = rawPort;
   const mode = flagValue('--mode', userCfg.approvalMode ?? 'ask') as ApprovalMode;
   const noAuth = hasFlag('--no-auth');
   const authToken = noAuth
@@ -568,11 +620,19 @@ if (verb === 'serve' || verb === 'ui') {
   if (verb === 'ui' && !hasFlag('--no-open')) {
     openBrowser(launchUrl);
   }
-  process.on('SIGINT', async () => {
-    await srv.close();
-    srv.getController().close();
-    process.exit(0);
-  });
+  let shuttingDown = false;
+  const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    try {
+      await srv.close();
+      srv.getController().close();
+    } finally {
+      process.exit(0);
+    }
+  };
+  process.on('SIGINT', () => { void shutdown(); });
+  process.on('SIGTERM', () => { void shutdown(); });
 } else if (verb === 'tui' || (!verb && process.stdin.isTTY)) {
   const userCfg = await loadUserConfig();
   const workspaceDir = flagValue('--workspace', flagValue('-C', process.cwd()));

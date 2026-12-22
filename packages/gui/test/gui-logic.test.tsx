@@ -302,6 +302,7 @@ test('SettingsPage defaults OS sandbox to auto, exposes quick provider presets &
 test('MemoriesPage renders delete button only for .harness/skills workspace skills and sw.js skips ?token= URLs', () => {
   const html = renderToStaticMarkup(
     React.createElement(MemoriesPage, {
+      initialTab: 'skills',
       memorySnapshot: { subject: 'agent:coder', memory: {}, progress: '', subagentMemories: [] },
       instructions: {
         agentsMd: '',
@@ -319,12 +320,80 @@ test('MemoriesPage renders delete button only for .harness/skills workspace skil
       onDeleteSkill: async () => {},
     }),
   );
-  // Default tab is 'facts'; confirm component renders cleanly without errors
   assert.match(html, /Memories &amp; Instructions/);
+  assert.match(html, /ws-skill/);
+  assert.match(html, /repo-skill/);
+  assert.match(html, /title="Delete skill ws-skill"/);
+  assert.doesNotMatch(html, /title="Delete skill repo-skill"/);
 
   const swSource = readFileSync(resolve(import.meta.dirname, '../public/sw.js'), 'utf8');
   assert.match(swSource, /url\.searchParams\.has\('token'\)/);
   assert.match(swSource, /!res\.redirected/);
+  assert.match(swSource, /url\.pathname === '\/api'/);
+});
+
+test('GUI regressions: checklist { items } shape, ChatView hides approvals on blank New Chat, and voice active requires installed', () => {
+  const checkObjHtml = renderToStaticMarkup(
+    React.createElement(GenerativeViewCard, {
+      view: {
+        id: 'v-check-obj',
+        title: 'Release Checklist',
+        kind: 'checklist',
+        data: { items: [{ label: 'Build', checked: true }, { label: 'Ship', checked: false }] },
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+      authorizedView: null,
+      onRunAction: () => {},
+    }),
+  );
+  assert.match(checkObjHtml, /Build/);
+  assert.match(checkObjHtml, /type="checkbox"[^>]*checked=""/);
+
+  const blankChatHtml = renderToStaticMarkup(
+    React.createElement(ChatView, {
+      workspaceName: 'demo-repo',
+      workspacePath: '/tmp/demo-repo',
+      sessionId: null,
+      sessionTitle: 'New chat',
+      chatMode: 'ask',
+      allowlistCount: 0,
+      modelLabel: 'openai · gpt-6.2-sol',
+      modelConfigured: true,
+      isRunning: false,
+      feed: [],
+      streamingText: '',
+      streamingReasoning: '',
+      approvals: [
+        {
+          requestId: 'req-bg',
+          sessionId: 'other-sess',
+          createdAt: '2026-01-01T00:00:00Z',
+          capability: { id: 'workspace.bash', operation: 'execute', risk: 'high', sideEffects: ['shell_execution'] },
+          input: { command: 'rm -rf temp' },
+          preview: { summary: 'Run rm -rf temp', risk: 'high', sideEffects: ['shell_execution'] },
+          decision: { decision: 'needs_confirmation', reasonCode: 'CONFIRM' },
+        },
+      ],
+      views: [],
+      humanView: null,
+      receipts: [],
+      sessionReceipts: [],
+      sessionUsage: null,
+      onSendPrompt: async () => {},
+      onCancelRun: async () => {},
+      onChangeChatMode: async () => {},
+      onRenameChat: async () => {},
+      onResolveApproval: async () => {},
+      onReverseReceipt: async () => {},
+      onReverseSession: async () => null,
+      onRunViewAction: async () => {},
+      onOpenAllowlistSettings: () => {},
+      onOpenModelSettings: () => {},
+      onOpenVoiceSettings: () => {},
+    }),
+  );
+  assert.doesNotMatch(blankChatHtml, /Run rm -rf temp/);
+  assert.doesNotMatch(blankChatHtml, /approval awaiting review in another chat/);
 });
 
 test('DeleteProjectModal and redesigned Settings tabs (General, Permissions, Policies) render clear guided controls', async () => {

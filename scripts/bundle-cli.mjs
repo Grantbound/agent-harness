@@ -161,7 +161,20 @@ const posixWrapperPath = resolve(outDir, 'grantbound');
 await writeFile(posixWrapperPath, posixWrapper, 'utf8');
 await chmod(posixWrapperPath, 0o755);
 
-const cmdWrapper = `@echo off\r\nnode --no-warnings=ExperimentalWarning "%~dp0grantbound.mjs" %*\r\n`;
+const cmdWrapper = [
+  '@echo off',
+  'setlocal',
+  'where node >nul 2>&1 || (',
+  '  echo Error: Grantbound JS bundle requires Node.js ^>= 22.5 ^(for built-in node:sqlite^). 1>&2',
+  '  exit /b 1',
+  ')',
+  'node -e "const [a,b]=process.versions.node.split(\'.\').map(Number); if(a<22||(a===22&&b<5)) process.exit(1);" >nul 2>&1 || (',
+  '  echo Error: Grantbound JS bundle requires Node.js ^>= 22.5 ^(for built-in node:sqlite^). 1>&2',
+  '  exit /b 1',
+  ')',
+  'node --no-warnings=ExperimentalWarning "%~dp0grantbound.mjs" %*',
+  '',
+].join('\r\n');
 await writeFile(resolve(outDir, 'grantbound.cmd'), cmdWrapper, 'utf8');
 
 // 3. Copy built Studio GUI bundle next to the bundled CLI so `grantbound ui` / `serve` finds it

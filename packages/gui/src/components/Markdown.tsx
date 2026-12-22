@@ -138,7 +138,9 @@ function isBlockStarter(line: string, nextLine?: string): boolean {
   return false;
 }
 
-export const MarkdownContent = React.memo(function MarkdownContent({ text }: { text: string }) {
+const MAX_BLOCKQUOTE_DEPTH = 16;
+
+export const MarkdownContent = React.memo(function MarkdownContent({ text, depth = 0 }: { text: string; depth?: number }) {
   const blocks: React.ReactNode[] = [];
   const lines = text.split('\n');
   let i = 0;
@@ -221,7 +223,7 @@ export const MarkdownContent = React.memo(function MarkdownContent({ text }: { t
       continue;
     }
 
-    // Blockquote
+    // Blockquote (bounded recursion depth to prevent stack overflow on pathological `> > > ...` inputs)
     if (/^\s*>\s?/.test(line)) {
       const quoteLines: string[] = [];
       while (i < lines.length && /^\s*>\s?/.test(lines[i]!)) {
@@ -230,7 +232,11 @@ export const MarkdownContent = React.memo(function MarkdownContent({ text }: { t
       }
       blocks.push(
         <blockquote key={key++} className="md-blockquote">
-          <MarkdownContent text={quoteLines.join('\n')} />
+          {depth < MAX_BLOCKQUOTE_DEPTH ? (
+            <MarkdownContent text={quoteLines.join('\n')} depth={depth + 1} />
+          ) : (
+            <p className="md-p">{renderInline(quoteLines.join('\n'))}</p>
+          )}
         </blockquote>,
       );
       continue;

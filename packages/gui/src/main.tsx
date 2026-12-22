@@ -9,7 +9,12 @@ createRoot(document.getElementById('root')!).render(
   </React.StrictMode>,
 );
 
-if ('serviceWorker' in navigator) {
+const isDesktopApp = Boolean(
+  (window as { grantboundDesktop?: unknown }).grantboundDesktop
+  || /\bElectron\b/i.test(navigator.userAgent),
+);
+
+if ('serviceWorker' in navigator && !isDesktopApp) {
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('/sw.js').catch(() => {});
   });

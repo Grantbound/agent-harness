@@ -48,11 +48,18 @@ declare module 'electron' {
       contextIsolation?: boolean;
       nodeIntegration?: boolean;
       sandbox?: boolean;
+      webviewTag?: boolean;
     };
+  }
+  export interface FrameNavigationDetails {
+    url: string;
+    preventDefault(): void;
   }
   export interface WebContents {
     getURL(): string;
     on(event: 'will-navigate', listener: (event: NavigationEvent, url: string) => void): this;
+    on(event: 'will-attach-webview', listener: (event: NavigationEvent) => void): this;
+    on(event: 'will-frame-navigate', listener: (details: FrameNavigationDetails) => void): this;
     on(event: string, listener: (...args: unknown[]) => void): this;
     setWindowOpenHandler(handler: (details: { url: string }) => { action: 'allow' | 'deny' }): void;
   }
@@ -61,6 +68,8 @@ declare module 'electron' {
     readonly webContents: WebContents;
     loadURL(url: string): Promise<void>;
     getBounds(): Rectangle;
+    getNormalBounds(): Rectangle;
+    isDestroyed(): boolean;
     isMaximized(): boolean;
     maximize(): void;
     isFocused(): boolean;
@@ -71,6 +80,7 @@ declare module 'electron' {
     on(event: string, listener: (...args: unknown[]) => void): this;
     static getAllWindows(): BrowserWindow[];
     static getFocusedWindow(): BrowserWindow | null;
+    static fromWebContents(webContents: WebContents): BrowserWindow | null;
   }
   export const screen: {
     getAllDisplays(): Array<{ workArea: Rectangle }>;
@@ -93,8 +103,10 @@ declare module 'electron' {
         cancelId?: number;
       },
     ): Promise<{ response: number }>;
+    showErrorBox(title: string, content: string): void;
   };
   export interface IpcMainInvokeEvent {
+    sender?: WebContents;
     senderFrame?: { url?: string } | null;
   }
   export const ipcMain: {
@@ -115,8 +127,25 @@ declare module 'electron' {
     on(event: string, listener: () => void): this;
     static isSupported(): boolean;
   }
+  export interface CookiesSetDetails {
+    url: string;
+    name?: string;
+    value?: string;
+    domain?: string;
+    path?: string;
+    secure?: boolean;
+    httpOnly?: boolean;
+    expirationDate?: number;
+    sameSite?: 'unspecified' | 'no_restriction' | 'lax' | 'strict';
+  }
   export const session: {
     defaultSession: {
+      cookies: {
+        set(details: CookiesSetDetails): Promise<void>;
+      };
+      setPermissionCheckHandler(
+        handler: (webContents: { getURL(): string } | null, permission: string) => boolean,
+      ): void;
       setPermissionRequestHandler(
         handler: (webContents: { getURL(): string }, permission: string, callback: (granted: boolean) => void) => void,
       ): void;

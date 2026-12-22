@@ -198,6 +198,7 @@ export async function runCli(argv: string[], write: (text: string) => void = tex
   if (options.command === 'init') {
     await ensureHarnessLayout(workspace);
     const store = openGrantboundStore(workspace);
+    await store.ready;
     store.close();
     write(`Initialized harness files under ${workspace.join('.harness')}\n`);
     return 0;
@@ -242,7 +243,7 @@ export async function runCli(argv: string[], write: (text: string) => void = tex
     maxTokens: options.maxOutputTokens,
   };
   const resolvedConfig = resolveModelConfig(modelOverrides, workspace.root);
-  const model = createModel(modelOverrides, workspace.root);
+  const model = resolvedConfig ? createModel(resolvedConfig, workspace.root) : undefined;
   if (!model) {
     write('An API key is required for run (OPENAI_API_KEY, `grantbound secret set OPENAI_API_KEY`, or --api-key).\n');
     return 1;
@@ -258,12 +259,47 @@ export async function runCli(argv: string[], write: (text: string) => void = tex
 
   await ensureHarnessLayout(workspace);
   const store = openGrantboundStore(workspace);
+  await store.ready;
+  let activeCup: ReturnType<typeof createHarnessCup>['grantbound'] | undefined;
   try {
     const { grantbound, coder, runtime } = createHarnessCup(workspace, {
       receipts: store.receiptSink,
       store,
       osSandbox,
     });
+    activeCup = grantbound;
+    // Hydrate persisted workspace deny/allowlist policies (preserving ALL built-in policies and clamping custom priority <= 40)
+    const initialBuiltIns = grantbound.policy.list();
+    const builtInById = new Map(initialBuiltIns.map(p => [p.id, p]));
+    await grantbound.hydrate();
+    for (const pol of grantbound.policy.list()) {
+      const builtIn = builtInById.get(pol.id);
+      if (builtIn) {
+        if (builtIn.system) grantbound.policy.registerSystemPolicy(builtIn);
+        else grantbound.policy.replace(builtIn);
+        continue;
+      }
+      const isStrayProtected =
+        pol.id.startsWith('external-input-guard-')
+        || pol.id.startsWith('taint-guard-')
+        || pol.id.endsWith('-owner-all')
+        || pol.id.startsWith('mode-')
+        || pol.id.startsWith('session-mode-');
+      if (isStrayProtected) {
+        grantbound.policy.remove(pol.id);
+        continue;
+      }
+      const { system: _strippedSystem, ...cleanPol } = pol;
+      const clampedPriority = typeof cleanPol.priority === 'number' && Number.isFinite(cleanPol.priority)
+        ? Math.min(cleanPol.priority, 40)
+        : 25;
+      grantbound.policy.replace({ ...cleanPol, priority: clampedPriority });
+    }
+    // Re-register any built-in policy that hydration might have omitted
+    for (const builtIn of initialBuiltIns) {
+      if (builtIn.system) grantbound.policy.registerSystemPolicy(builtIn);
+      else grantbound.policy.replace(builtIn);
+    }
     runtime.model = model;
     const state = await loadHarnessState(workspace, store, coder.id);
     const sessionId = randomUUID();
@@ -321,6 +357,7 @@ export async function runCli(argv: string[], write: (text: string) => void = tex
     write(`${stripReasoning(result.text)}\n\n[stop=${result.stopReason} turns=${result.turns}${usageStr} session=${result.sessionId}]\n`);
     return 0;
   } finally {
+    await activeCup?.flushPersistence().catch(() => {});
     store.close();
   }
 }
@@ -378,14 +415,27 @@ async function runSubagentCommand(
       apiKey: options.apiKey,
       baseUrl: options.baseUrl,
       model: options.model ?? spec.model,
-    });
+      reasoningEffort: options.reasoningEffort,
+      maxTokens: options.maxOutputTokens,
+    }, workspace.root);
     if (!model) {
       write('An API key is required for run (OPENAI_API_KEY or --api-key).\n');
       return 1;
     }
+    const envOsSandbox = process.env.GRANTBOUND_OS_SANDBOX;
+    const osSandbox: 'auto' | 'strict' | 'off' =
+      options.osSandbox
+      ?? (envOsSandbox === 'auto' || envOsSandbox === 'strict' || envOsSandbox === 'off' ? envOsSandbox : 'auto');
     const store = openGrantboundStore(workspace);
+    await store.ready;
+    let activeCup: ReturnType<typeof createHarnessCup>['grantbound'] | undefined;
     try {
-      const { grantbound, runtime } = createHarnessCup(workspace, store.receiptSink, store);
+      const { grantbound, runtime } = createHarnessCup(workspace, {
+        receipts: store.receiptSink,
+        store,
+        osSandbox,
+      });
+      activeCup = grantbound;
       runtime.model = model;
       const result = await runNamedSubagent({
         workspace,
@@ -394,11 +444,15 @@ async function runSubagentCommand(
         grantbound,
         model,
         store,
+        checkpoints: runtime.checkpoints,
+        secrets: runtime.secrets,
         maxTurns: options.maxTurns,
+        reasoningEffort: options.reasoningEffort,
       });
       write(`${stripReasoning(result.text)}\n\n[stop=${result.stopReason} turns=${result.turns} session=${result.sessionId}]\n`);
       return 0;
     } finally {
+      await activeCup?.flushPersistence().catch(() => {});
       store.close();
     }
   }

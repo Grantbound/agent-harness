@@ -166,6 +166,7 @@ export {
   readMcpConfigFile,
   writeMcpConfigFile,
   mountSingleMcpServer,
+  validateMcpServerUrl,
   type McpConfigFile,
   type McpServerConfig,
 } from './mcp-loader.js';

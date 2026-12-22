@@ -1,5 +1,5 @@
 import { execFile, spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { accessSync, constants as fsConstants, existsSync, statSync } from 'node:fs';
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { basename, isAbsolute, join } from 'node:path';
@@ -65,15 +65,68 @@ function isLoopbackHost(hostname: string): boolean {
   return clean === 'localhost' || clean === '127.0.0.1' || clean === '::1';
 }
 
-function isPrivateOrMetadataHost(hostname: string): boolean {
-  const clean = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (clean === '0.0.0.0' || clean === '::') return true;
-  if (/^169\.254\./.test(clean)) return true;
-  if (/^10\./.test(clean)) return true;
-  if (/^192\.168\./.test(clean)) return true;
-  if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(clean)) return true;
-  if (/^fc|^fd|^fe80:/i.test(clean)) return true;
+function ipv4FromMappedIpv6(clean: string): string | null {
+  const dotted = clean.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
+  if (dotted) return dotted[1]!;
+  // Node URL normalizes [::ffff:169.254.169.254] to [::ffff:a9fe:a9fe]
+  const hex = clean.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (hex) {
+    const hi = parseInt(hex[1]!, 16);
+    const lo = parseInt(hex[2]!, 16);
+    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+  }
+  return null;
+}
+
+function isPrivateOrMetadataIpv4(ip: string): boolean {
+  if (ip === '0.0.0.0') return true;
+  if (/^127\./.test(ip)) return true;
+  if (/^169\.254\./.test(ip)) return true;
+  if (/^10\./.test(ip)) return true;
+  if (/^192\.168\./.test(ip)) return true;
+  if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(ip)) return true;
+  if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(ip)) return true; // CGNAT 100.64.0.0/10
   return false;
+}
+
+function isPrivateOrMetadataHost(hostname: string): boolean {
+  const clean = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (clean === '::' || clean === '::1') return true;
+  if (clean === 'metadata.google.internal' || clean === 'metadata.goog' || clean === 'metadata' || clean === 'instance-data') return true;
+  if (isPrivateOrMetadataIpv4(clean)) return true;
+  const mappedV4 = ipv4FromMappedIpv6(clean);
+  if (mappedV4 && isPrivateOrMetadataIpv4(mappedV4)) return true;
+  if (/^fc|^fd|^fe80:|^fe[89ab]/i.test(clean)) return true;
+  return false;
+}
+
+const MAX_VOICE_RESPONSE_BYTES = 2 * 1024 * 1024;
+
+async function readBoundedVoiceText(res: Response, maxBytes = MAX_VOICE_RESPONSE_BYTES): Promise<string> {
+  const contentLen = Number(res.headers.get('content-length') ?? 0);
+  if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+    throw new Error(`VOICE_RESPONSE_TOO_LARGE: response exceeded ${maxBytes} bytes`);
+  }
+  if (!res.body) return '';
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`VOICE_RESPONSE_TOO_LARGE: response exceeded ${maxBytes} bytes`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks.map(c => Buffer.from(c.buffer, c.byteOffset, c.byteLength))).toString('utf8');
 }
 
 /** Validate a voice transcription HTTP endpoint URL. */
@@ -139,6 +192,19 @@ export function voiceVenvBinDir(env: NodeJS.ProcessEnv = process.env, platform: 
   return join(voiceVenvDir(env), platform === 'win32' ? 'Scripts' : 'bin');
 }
 
+function isExecutableRegularFile(candidate: string, platform: NodeJS.Platform): boolean {
+  try {
+    const st = statSync(candidate);
+    if (!st.isFile()) return false;
+    if (platform !== 'win32') {
+      accessSync(candidate, fsConstants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Resolve a CLI binary across Grantbound's managed voice venv, standard macOS/Linux
  * Homebrew/local bin directories (which Electron apps launched from Finder miss in PATH),
@@ -152,7 +218,7 @@ export function resolveVoiceBinary(
   const trimmed = binary.trim();
   if (!trimmed) return null;
   if (isAbsolute(trimmed) || trimmed.includes('/') || trimmed.includes('\\')) {
-    return existsSync(trimmed) ? trimmed : null;
+    return isExecutableRegularFile(trimmed, platform) ? trimmed : null;
   }
 
   const exts = platform === 'win32' ? ['', '.exe', '.cmd', '.bat'] : [''];
@@ -173,7 +239,7 @@ export function resolveVoiceBinary(
   for (const dir of searchDirs) {
     for (const ext of exts) {
       const candidate = join(dir, `${trimmed}${ext}`);
-      if (existsSync(candidate)) return candidate;
+      if (existsSync(candidate) && isExecutableRegularFile(candidate, platform)) return candidate;
     }
   }
   return null;
@@ -328,24 +394,38 @@ export async function transcribeAudio(
       if (secretVal) headers.Authorization = `Bearer ${secretVal}`;
     }
 
+    if (!isLoopback) {
+      const host = parsedEndpoint.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '');
+      if (host && !/^[\d.]+$/.test(host) && !host.includes(':')) {
+        const { lookup } = await import('node:dns/promises');
+        const records = await lookup(host, { all: true }).catch(() => [] as Array<{ address: string }>);
+        for (const rec of records) {
+          if (isPrivateOrMetadataHost(rec.address)) {
+            throw new Error('VOICE_PRIVATE_ENDPOINT_BLOCKED: remote voice endpoint resolved to a private or metadata IP');
+          }
+        }
+      }
+    }
+
     const fetchImpl = options.fetchFn ?? fetch;
     const res = await fetchImpl(endpoint, {
       method: 'POST',
       headers,
       body: form,
+      redirect: 'error',
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) {
-      const detail = await res.text().catch(() => '');
+      const detail = await readBoundedVoiceText(res, 16_384).catch(() => '');
       throw new Error(`VOICE_HTTP_${res.status}: ${detail.slice(0, 400) || endpoint}`);
     }
     const contentType = res.headers.get('content-type') ?? '';
     let text = '';
+    const raw = await readBoundedVoiceText(res, MAX_VOICE_RESPONSE_BYTES);
     if (contentType.includes('application/json')) {
-      const json = (await res.json()) as { text?: string; transcript?: string; result?: string };
+      const json = JSON.parse(raw) as { text?: string; transcript?: string; result?: string };
       text = String(json.text ?? json.transcript ?? json.result ?? '');
     } else {
-      const raw = await res.text();
       try {
         const json = JSON.parse(raw) as { text?: string; transcript?: string };
         text = String(json.text ?? json.transcript ?? raw);
@@ -399,7 +479,7 @@ export async function transcribeAudio(
         args = [wavPath, '--output-format', 'txt', '--output-dir', tmpDir];
         if (config.model?.trim()) args.push('--model', config.model.trim());
         if (config.language && config.language !== 'auto') args.push('--language', config.language);
-      } else if (base === 'whisper') {
+      } else if (base === 'whisper' || base === 'whisper.exe') {
         args = [wavPath, '--output_format', 'txt', '--output_dir', tmpDir];
         if (config.model?.trim()) args.push('--model', config.model.trim());
         if (config.language && config.language !== 'auto') args.push('--language', config.language);

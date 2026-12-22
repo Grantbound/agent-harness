@@ -1,11 +1,27 @@
-import { access, mkdir } from 'node:fs/promises';
+import { access, mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { after, before, test } from 'node:test';
 import { parseHarnessArgv, runCli } from '../src/cli.js';
 import { Workspace } from '../src/workspace.js';
+
+let suiteCfgDir = '';
+let suitePrevCfgDir: string | undefined;
+
+before(async () => {
+  suiteCfgDir = join(tmpdir(), `harness-cli-cfg-${randomUUID()}`);
+  await mkdir(suiteCfgDir, { recursive: true });
+  suitePrevCfgDir = process.env.GRANTBOUND_CONFIG_DIR;
+  process.env.GRANTBOUND_CONFIG_DIR = suiteCfgDir;
+});
+
+after(async () => {
+  if (suitePrevCfgDir === undefined) delete process.env.GRANTBOUND_CONFIG_DIR;
+  else process.env.GRANTBOUND_CONFIG_DIR = suitePrevCfgDir;
+  if (suiteCfgDir) await rm(suiteCfgDir, { recursive: true, force: true });
+});
 
 test('tools lists Grantbound capabilities without a model key', async () => {
   const root = join(tmpdir(), `harness-${randomUUID()}`);

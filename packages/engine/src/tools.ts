@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
-import { basename, join, relative } from 'node:path';
+import { lstat, readFile, realpath } from 'node:fs/promises';
+import { basename, dirname, join, relative } from 'node:path';
 import './sqlite-warning.js';
 import {
   defineCapability,
@@ -33,16 +33,58 @@ const FORBIDDEN_VIEW_ACTION_CAPABILITIES = new Set<string>([
 const SAFE_ARTIFACT_NAME_RE = /^[a-zA-Z0-9._-]+\.txt$/;
 const HARNESS_SHELL_PATH_RE = /(?:^|[\s'"`=:/\\])\.harness(?:[/\\]|$|[\s'"`;|&)])|\bgrantbound\.db(?:-wal|-shm)?\b/i;
 
-function isHarnessControlPath(workspace: Workspace, absPath: string): boolean {
-  const rel = relative(workspace.root, absPath).replace(/\\/g, '/');
-  const firstSegment = rel.split('/')[0] ?? '';
-  return firstSegment === HARNESS_DIR;
+function isHarnessControlPath(workspace: Workspace, absPath: string, canonRoot?: string): boolean {
+  const checkBase = (base: string): boolean => {
+    const rel = relative(base, absPath).replace(/\\/g, '/');
+    const firstSegment = (rel.split('/')[0] ?? '').toLowerCase();
+    return firstSegment === HARNESS_DIR;
+  };
+  if (checkBase(workspace.root)) return true;
+  if (canonRoot && canonRoot !== workspace.root && checkBase(canonRoot)) return true;
+  return false;
 }
 
-function assertNotHarnessControlPath(workspace: Workspace, relPath: string): string {
+function assertNotHarnessControlPath(workspace: Workspace, relPath: string, canonRoot?: string): string {
   const abs = workspace.resolvePath(relPath);
-  if (isHarnessControlPath(workspace, abs)) {
+  if (isHarnessControlPath(workspace, abs, canonRoot)) {
     throw new Error('HARNESS_INTERNAL_PATH_DENIED: use dedicated harness.* capabilities instead of direct .harness/ file access');
+  }
+  return abs;
+}
+
+async function assertNotHarnessWritePath(workspace: Workspace, relPath: string): Promise<string> {
+  const canonRoot = await workspace.getCanonicalRoot();
+  const abs = assertNotHarnessControlPath(workspace, relPath, canonRoot);
+  // Check resolved realpath of nearest existing ancestor directory (blocks symlinked dirs into .harness/)
+  let probe = dirname(abs);
+  while (true) {
+    try {
+      const realDir = await realpath(probe);
+      if (isHarnessControlPath(workspace, realDir, canonRoot)) {
+        throw new Error('HARNESS_INTERNAL_PATH_DENIED: use dedicated harness.* capabilities instead of direct .harness/ file access');
+      }
+      break;
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith('HARNESS_INTERNAL_PATH_DENIED')) throw err;
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'ENOENT') break;
+      const parent = dirname(probe);
+      if (parent === probe) break;
+      probe = parent;
+    }
+  }
+  // Check existing leaf symlink target (blocks in-workspace symlink pointing to .harness/mcp.json etc.)
+  try {
+    const st = await lstat(abs);
+    if (st.isSymbolicLink()) {
+      const targetReal = await realpath(abs);
+      if (isHarnessControlPath(workspace, targetReal, canonRoot)) {
+        throw new Error('HARNESS_INTERNAL_PATH_DENIED: use dedicated harness.* capabilities instead of direct .harness/ file access');
+      }
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('HARNESS_INTERNAL_PATH_DENIED')) throw err;
+    // ENOENT or broken symlink is handled by Workspace.assertWriteTargetInside
   }
   return abs;
 }
@@ -68,19 +110,28 @@ async function assertResourceNotDenied(
   runtime: HarnessRuntime | undefined,
   context: ExecutionContext,
   resourceId: string,
-  operation: 'read' | 'execute' = 'read',
+  operation: 'read' | 'create' | 'update' | 'execute' = 'read',
 ): Promise<void> {
   const gb = runtime?.grantbound;
   if (!gb) return;
-  const res = gb.getResource(resourceId);
-  if (!res) return;
   const actorId = actingSubject(context);
+  const isWriteOp = operation === 'create' || operation === 'update';
+  const res = gb.getResource(resourceId) ?? (isWriteOp
+    ? { id: resourceId, type: 'artifact', version: '1', sensitivity: 'confidential' as const, owner: actorId, schema: { type: 'object' as const } }
+    : undefined);
+  if (!res) return;
   const dec = await gb.authorize({
     subject: makeSubject(actorId, {}, true),
     operation,
     resource: res,
     context: { purpose: context.purpose ?? 'coding', channel: context.channel },
   });
+  if (isWriteOp) {
+    if (dec.effect !== 'allow' && dec.reasonCode === 'EXPLICIT_DENY') {
+      throw new Error(`GB_NOT_AUTHORIZED:${dec.reasonCode}:${resourceId}`);
+    }
+    return;
+  }
   if (dec.effect !== 'allow' && (dec.reasonCode === 'EXPLICIT_DENY' || actorId === CODER_SUBJECT_ID)) {
     throw new Error(`GB_NOT_AUTHORIZED:${dec.reasonCode}:${resourceId}`);
   }
@@ -134,15 +185,17 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
       },
       handler: async (input: unknown, context: ExecutionContext) => {
         const path = str(asRecord(input), 'path');
-        assertNotHarnessControlPath(workspace, path);
+        const canonRoot = await workspace.getCanonicalRoot();
+        assertNotHarnessControlPath(workspace, path, canonRoot);
         const real = await workspace.resolveExisting(path);
-        if (isHarnessControlPath(workspace, real)) {
+        if (isHarnessControlPath(workspace, real, canonRoot)) {
           throw new Error('HARNESS_INTERNAL_PATH_DENIED: use dedicated harness.* capabilities instead of direct .harness/ file access');
         }
         await assertResourceNotDenied(runtime, context, artifactResourceId(path), 'read');
-        const content = await workspace.readText(path);
+        const rawContent = await workspace.readText(path);
+        const content = runtime?.secrets ? runtime.secrets.redactText(rawContent) : rawContent;
         if (runtime?.grantbound) {
-          registerFileArtifact(runtime.grantbound, workspace, path, { owner: actingSubject(context), content });
+          registerFileArtifact(runtime.grantbound, workspace, path, { owner: actingSubject(context), content: rawContent });
         }
         return { path, content: await capObservationSync(content, workspace, `read-${context.requestId}`) };
       },
@@ -166,7 +219,9 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
         const rec = asRecord(input);
         const path = str(rec, 'path');
         const content = str(rec, 'content');
-        assertNotHarnessControlPath(workspace, path);
+        await assertNotHarnessWritePath(workspace, path);
+        await assertResourceNotDenied(runtime, context, artifactResourceId(path), 'create');
+        await assertResourceNotDenied(runtime, context, artifactResourceId(path), 'update');
         const actorId = actingSubject(context);
         if (runtime?.checkpoints) {
           await runtime.checkpoints.captureBeforeWrite(workspace, context.requestId, path, {
@@ -221,7 +276,8 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
       handler: async (input: unknown, context: ExecutionContext) => {
         const rec = asRecord(input);
         const path = str(rec, 'path');
-        assertNotHarnessControlPath(workspace, path);
+        await assertNotHarnessWritePath(workspace, path);
+        await assertResourceNotDenied(runtime, context, artifactResourceId(path), 'update');
         const actorId = actingSubject(context);
         if (runtime?.checkpoints) {
           await runtime.checkpoints.captureBeforeWrite(workspace, context.requestId, path, {
@@ -229,7 +285,7 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
             sessionId: contextSessionId(context),
           });
         }
-        let res: { path: string; replacements: number };
+        let res: { path: string; replacements: number; content: string };
         try {
           if (Array.isArray(rec.edits) && rec.edits.length > 0) {
             const batch = (rec.edits as unknown[]).map(item => {
@@ -244,14 +300,14 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
           await runtime?.checkpoints?.remove(context.requestId);
           throw err;
         }
-        const updated = await workspace.readText(path).catch(() => undefined);
-        if (runtime?.checkpoints && updated !== undefined) {
+        const updated = res.content;
+        if (runtime?.checkpoints) {
           await runtime.checkpoints.recordAfterWrite(workspace, context.requestId, path, updated);
         }
         if (runtime?.grantbound) {
-          registerFileArtifact(runtime.grantbound, workspace, path, { owner: actorId, content: updated ?? '' });
+          registerFileArtifact(runtime.grantbound, workspace, path, { owner: actorId, content: updated });
         }
-        return { ...res, requestId: context.requestId };
+        return { path: res.path, replacements: res.replacements, requestId: context.requestId };
       },
     }),
     capabilityBase('workspace.revert', {
@@ -280,7 +336,7 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
         const cp = (await runtime.checkpoints.lookup(receiptId))
           ?? (fallbackRequestId ? await runtime.checkpoints.lookup(fallbackRequestId) : undefined);
         if (cp) {
-          assertNotHarnessControlPath(workspace, cp.path);
+          await assertNotHarnessWritePath(workspace, cp.path);
           const actorId = actingSubject(context);
           if (cp.actorId && actorId !== 'user:local' && actorId !== cp.actorId) {
             throw new Error(`REVERT_ACTOR_MISMATCH:${actorId}:${cp.actorId}`);
@@ -357,11 +413,13 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
       handler: async (input: unknown, context: ExecutionContext) => {
         const rec = asRecord(input);
         const searchPath = str(rec, 'path') || undefined;
+        const canonRoot = await workspace.getCanonicalRoot();
         if (searchPath) {
-          assertNotHarnessControlPath(workspace, searchPath);
+          assertNotHarnessControlPath(workspace, searchPath, canonRoot);
         }
         const hits = await grepWorkspace(workspace, str(rec, 'pattern'), searchPath);
-        const text = hits.join('\n');
+        const rawText = hits.join('\n');
+        const text = runtime?.secrets ? runtime.secrets.redactText(rawText) : rawText;
         return { hits: await capObservationSync(text, workspace, `grep-${context.requestId}`) };
       },
     }),
@@ -382,12 +440,13 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
         const extraEnv = runtime?.secrets
           ? { ...runtime.secrets.resolveVars(), ...runtime.secrets.resolveSecretsForTarget('workspace.bash') }
           : undefined;
+        const redactor = runtime?.secrets?.createRedactor();
         const result = await runSandboxedCommand({
           workspace,
           command,
           extraEnv,
-          redact: runtime?.secrets ? text => runtime.secrets!.redactText(text) : undefined,
-          redactMaxLen: runtime?.secrets?.maxSecretLength(),
+          redact: redactor?.redact,
+          redactMaxLen: redactor?.maxLen,
           signal: context.signal,
           onProgress: context.onProgress,
           osSandbox: runtime?.osSandbox ?? 'auto',
@@ -414,9 +473,10 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
       handler: async (input: unknown, context: ExecutionContext) => {
         const rec = asRecord(input);
         const relPath = str(rec, 'path');
-        assertNotHarnessControlPath(workspace, relPath);
+        const canonRoot = await workspace.getCanonicalRoot();
+        assertNotHarnessControlPath(workspace, relPath, canonRoot);
         const abs = await workspace.resolveExisting(relPath);
-        if (isHarnessControlPath(workspace, abs)) {
+        if (isHarnessControlPath(workspace, abs, canonRoot)) {
           throw new Error('HARNESS_INTERNAL_PATH_DENIED: cannot execute files inside .harness/');
         }
         await assertResourceNotDenied(runtime, context, artifactResourceId(relPath), 'read');
@@ -435,12 +495,13 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
         const extraEnv = runtime?.secrets
           ? { ...runtime.secrets.resolveVars(), ...runtime.secrets.resolveSecretsForTarget('workspace.exec') }
           : undefined;
+        const redactor = runtime?.secrets?.createRedactor();
         const result = await runSandboxedCommand({
           workspace,
           argv: [runner, [abs, ...rawArgs]],
           extraEnv,
-          redact: runtime?.secrets ? text => runtime.secrets!.redactText(text) : undefined,
-          redactMaxLen: runtime?.secrets?.maxSecretLength(),
+          redact: redactor?.redact,
+          redactMaxLen: redactor?.maxLen,
           signal: context.signal,
           onProgress: context.onProgress,
           osSandbox: runtime?.osSandbox ?? 'auto',
@@ -676,7 +737,9 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
 
         if (kind === 'verify') {
           const all = store.receiptSink.all();
-          const verification = verifyReceiptChain(all);
+          const verification = typeof store.receiptSink.verifyChain === 'function'
+            ? store.receiptSink.verifyChain()
+            : verifyReceiptChain(all);
           const scopedCount = effectiveActor
             ? all.filter(r => r.actor?.id === effectiveActor).length
             : all.length;

@@ -66,7 +66,11 @@ if (prep.status !== 0) process.exit(prep.status ?? 1);
 
 await copyFile(process.execPath, outBin);
 if (process.platform === 'darwin') {
-  spawnSync('codesign', ['--remove-signature', outBin], { stdio: 'inherit' });
+  const rmSig = spawnSync('codesign', ['--remove-signature', outBin], { stdio: 'inherit' });
+  if (rmSig.status !== 0) {
+    console.error(`codesign --remove-signature failed (exit ${rmSig.status ?? 1})`);
+    process.exit(rmSig.status ?? 1);
+  }
 }
 
 const postjectArgs = [
@@ -88,7 +92,11 @@ if (inject.status !== 0) {
 }
 
 if (process.platform === 'darwin') {
-  spawnSync('codesign', ['--sign', '-', outBin], { stdio: 'inherit' });
+  const signRes = spawnSync('codesign', ['--sign', '-', outBin], { stdio: 'inherit' });
+  if (signRes.status !== 0) {
+    console.error(`codesign --sign failed (exit ${signRes.status ?? 1})`);
+    process.exit(signRes.status ?? 1);
+  }
 }
 if (process.platform !== 'win32') {
   await chmod(outBin, 0o755);

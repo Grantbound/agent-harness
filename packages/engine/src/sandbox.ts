@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import type { ProgressChunk } from '@grantbound/core';
 import { BASH_TIMEOUT_MS, HARNESS_DIR } from './constants.js';
@@ -47,6 +47,9 @@ const SECRET_ENV_PATTERNS = [
 
 /** Escape a string literal for macOS Seatbelt (SBPL) profiles. */
 export function escapeSbplString(value: string): string {
+  if (/[\x00-\x1f\x7f]/.test(value)) {
+    throw new Error('INVALID_SBPL_PATH: control characters are not allowed in Seatbelt paths');
+  }
   return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
 
@@ -58,18 +61,19 @@ function canonicalizePath(target: string): string {
   }
 }
 
-/** Build a hardened macOS Seatbelt (SBPL) profile with escaped path literals, canonical symlink resolution, sensitive directory read denial, and .harness/ read+write isolation. */
+/** Build a hardened macOS Seatbelt (SBPL) profile with escaped path literals, canonical symlink resolution, sensitive directory read+write denial, and .harness/ isolation. */
 export function buildSeatbeltProfile(workspaceRoot: string, allowNetwork: boolean, sensitiveDirs: string[] = getSensitiveHostDirs()): string {
   const canonRoot = canonicalizePath(workspaceRoot);
   const wsEsc = escapeSbplString(workspaceRoot);
   const canonWsEsc = canonRoot !== workspaceRoot ? escapeSbplString(canonRoot) : undefined;
   const harnessEsc = escapeSbplString(join(workspaceRoot, HARNESS_DIR));
   const canonHarnessEsc = canonRoot !== workspaceRoot ? escapeSbplString(join(canonRoot, HARNESS_DIR)) : undefined;
-  const denyReads = sensitiveDirs
+  const denySensitive = sensitiveDirs
     .filter(d => !isAncestorPath(d, workspaceRoot) && !isAncestorPath(d, canonRoot))
     .map(d => `(subpath "${escapeSbplString(d)}")`)
     .join(' ');
-  const denyReadClause = denyReads ? `(deny file-read* ${denyReads})` : '';
+  const denyReadClause = denySensitive ? `(deny file-read* ${denySensitive})` : '';
+  const denySensitiveWriteClause = denySensitive ? `(deny file-write* ${denySensitive})` : '';
   const netClause = allowNetwork ? '' : '(deny network*)';
   const allowWsWriteClause = canonWsEsc
     ? `(subpath "${wsEsc}") (subpath "${canonWsEsc}")`
@@ -80,8 +84,8 @@ export function buildSeatbeltProfile(workspaceRoot: string, allowNetwork: boolea
   const denyHarnessWriteClause = canonHarnessEsc
     ? `(deny file-write* (subpath "${harnessEsc}"))(deny file-write* (subpath "${canonHarnessEsc}"))`
     : `(deny file-write* (subpath "${harnessEsc}"))`;
-  // SBPL is last-match-wins: deny .harness/ reads AND writes AFTER allowing workspace writes so sandboxed shell commands cannot read or tamper with grantbound.db/policies/receipts/checkpoints.
-  return `(version 1)(allow default)${netClause}${denyReadClause}${denyHarnessReadClause}(deny file-write* (subpath "/"))(allow file-write* ${allowWsWriteClause} (subpath "/tmp") (subpath "/private/tmp"))${denyHarnessWriteClause}`;
+  // SBPL is last-match-wins: deny sensitive dirs and .harness/ writes AFTER allowing workspace writes so $HOME workspaces cannot overwrite ~/.ssh, ~/.config/grantbound, or .harness/grantbound.db.
+  return `(version 1)(allow default)${netClause}${denyReadClause}${denyHarnessReadClause}(deny file-write* (subpath "/"))(allow file-write* ${allowWsWriteClause} (subpath "/tmp") (subpath "/private/tmp"))${denySensitiveWriteClause}${denyHarnessWriteClause}`;
 }
 
 function isAncestorPath(candidate: string, target: string): boolean {
@@ -110,7 +114,19 @@ export function detectOsSandbox(): OsSandboxKind {
   if (process.platform === 'linux') {
     const res = spawnSync(
       'bwrap',
-      ['--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp', '--unshare-net', '--', 'true'],
+      [
+        '--ro-bind', '/', '/',
+        '--dev', '/dev',
+        '--unshare-pid',
+        '--unshare-ipc',
+        '--proc', '/proc',
+        '--tmpfs', '/tmp',
+        '--unshare-net',
+        '--die-with-parent',
+        '--new-session',
+        '--',
+        'true',
+      ],
       { stdio: 'ignore' },
     );
     if (res.status === 0) {
@@ -131,9 +147,39 @@ export function detectOsSandbox(): OsSandboxKind {
 
 export function buildBwrapArgs(workspaceRoot: string, targetBin: string, targetArgs: string[], allowNetwork: boolean): string[] {
   const maskArgs: string[] = [];
+  const seenMasked = new Set<string>();
+  const addMask = (pathToMask: string, kind: 'dir' | 'file') => {
+    if (seenMasked.has(pathToMask)) return;
+    seenMasked.add(pathToMask);
+    if (kind === 'dir') {
+      maskArgs.push('--tmpfs', pathToMask, '--remount-ro', pathToMask);
+    } else {
+      maskArgs.push('--ro-bind', '/dev/null', pathToMask);
+    }
+  };
   for (const dir of getSensitiveHostDirs()) {
-    if (existsSync(dir) && !isAncestorPath(dir, workspaceRoot)) {
-      maskArgs.push('--tmpfs', dir);
+    if (!existsSync(dir) || isAncestorPath(dir, workspaceRoot)) continue;
+    const canon = canonicalizePath(dir);
+    if (isAncestorPath(canon, workspaceRoot)) continue;
+    try {
+      const st = statSync(canon);
+      if (st.isDirectory()) {
+        addMask(canon, 'dir');
+        if (dir !== canon) {
+          try {
+            if (lstatSync(dir).isDirectory()) addMask(dir, 'dir');
+          } catch { /* ignore */ }
+        }
+      } else if (st.isFile()) {
+        addMask(canon, 'file');
+        if (dir !== canon) {
+          try {
+            if (lstatSync(dir).isFile()) addMask(dir, 'file');
+          } catch { /* ignore */ }
+        }
+      }
+    } catch {
+      // Ignore transient stat failure
     }
   }
   const harnessDirPath = join(workspaceRoot, HARNESS_DIR);
@@ -141,13 +187,18 @@ export function buildBwrapArgs(workspaceRoot: string, targetBin: string, targetA
   return [
     '--ro-bind', '/', '/',
     '--dev', '/dev',
+    '--unshare-pid',
+    '--unshare-ipc',
     '--proc', '/proc',
     '--tmpfs', '/tmp',
-    ...maskArgs,
     '--bind', workspaceRoot, workspaceRoot,
+    // Mask sensitive host dirs and .harness/ AFTER binding workspaceRoot so $HOME workspaces cannot unmask ~/.ssh or ~/.config/grantbound
+    ...maskArgs,
     ...harnessMaskArgs,
     '--chdir', workspaceRoot,
     ...(allowNetwork ? [] : ['--unshare-net']),
+    '--die-with-parent',
+    '--new-session',
     '--',
     targetBin,
     ...targetArgs,
@@ -271,6 +322,8 @@ export async function runSandboxedCommand(options: SandboxedCommandOptions): Pro
       env,
       detached: process.platform !== 'win32',
     });
+    const stdoutDecoder = new TextDecoder('utf-8', { fatal: false });
+    const stderrDecoder = new TextDecoder('utf-8', { fatal: false });
     let stdout = '';
     let stderr = '';
     let stdoutTruncated = false;
@@ -324,6 +377,18 @@ export async function runSandboxedCommand(options: SandboxedCommandOptions): Pro
       settled = true;
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
+      const tailOut = stdoutDecoder.decode();
+      if (tailOut) {
+        if (stdout.length < MAX_BUFFER_BYTES) stdout += tailOut.slice(0, MAX_BUFFER_BYTES - stdout.length);
+        else stdoutTruncated = true;
+        emitStreaming('stdout', tailOut);
+      }
+      const tailErr = stderrDecoder.decode();
+      if (tailErr) {
+        if (stderr.length < MAX_BUFFER_BYTES) stderr += tailErr.slice(0, MAX_BUFFER_BYTES - stderr.length);
+        else stderrTruncated = true;
+        emitStreaming('stderr', tailErr);
+      }
       flushStreaming();
       const rawOut = stdoutTruncated ? `${stdout}\n[stdout truncated at ${MAX_BUFFER_BYTES} bytes]` : stdout;
       const rawErr = stderrTruncated ? `${stderr}\n[stderr truncated at ${MAX_BUFFER_BYTES} bytes]` : stderr;
@@ -363,8 +428,9 @@ export async function runSandboxedCommand(options: SandboxedCommandOptions): Pro
       finish(124, 'SIGKILL');
     }, timeoutMs);
 
-    child.stdout.on('data', chunk => {
-      const text = String(chunk);
+    child.stdout.on('data', (chunk: Buffer | string) => {
+      const text = typeof chunk === 'string' ? chunk : stdoutDecoder.decode(chunk, { stream: true });
+      if (!text) return;
       if (stdout.length < MAX_BUFFER_BYTES) {
         stdout += text.slice(0, MAX_BUFFER_BYTES - stdout.length);
       } else {
@@ -372,8 +438,9 @@ export async function runSandboxedCommand(options: SandboxedCommandOptions): Pro
       }
       emitStreaming('stdout', text);
     });
-    child.stderr.on('data', chunk => {
-      const text = String(chunk);
+    child.stderr.on('data', (chunk: Buffer | string) => {
+      const text = typeof chunk === 'string' ? chunk : stderrDecoder.decode(chunk, { stream: true });
+      if (!text) return;
       if (stderr.length < MAX_BUFFER_BYTES) {
         stderr += text.slice(0, MAX_BUFFER_BYTES - stderr.length);
       } else {

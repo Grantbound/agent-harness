@@ -97,7 +97,8 @@ export class AnthropicModel implements LanguageModel {
         for (const tc of msg.toolCalls ?? []) {
           let parsed: unknown = {};
           try { parsed = JSON.parse(tc.arguments); } catch { parsed = {}; }
-          blocks.push({ type: 'tool_use', id: tc.id, name: codec.toWire(tc.name), input: parsed });
+          const safeInput = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+          blocks.push({ type: 'tool_use', id: tc.id, name: codec.toWire(tc.name), input: safeInput });
         }
         // Guard against Anthropic's 400 error on empty text blocks
         pushBlocks('assistant', blocks.length ? blocks : [{ type: 'text', text: ' ' }]);
@@ -148,13 +149,24 @@ export class AnthropicModel implements LanguageModel {
     return undefined;
   }
 
-  private async fetchWithRetry(payload: string, signal?: AbortSignal, timeoutMs = 120_000): Promise<Response> {
+  private async fetchWithRetry(
+    payload: string,
+    signal?: AbortSignal,
+    timeoutMs = 120_000,
+    keepStreamController = false,
+  ): Promise<{ res: Response; controller?: AbortController; detach?: () => void }> {
     let lastError: unknown;
     for (let attempt = 0; attempt < ANTHROPIC_MAX_ATTEMPTS; attempt++) {
       let res: Response;
-      const reqSignal = signal
-        ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
-        : AbortSignal.timeout(timeoutMs);
+      const ctrl = new AbortController();
+      const onOuterAbort = () => ctrl.abort(signal?.reason);
+      if (signal) {
+        if (signal.aborted) ctrl.abort(signal.reason);
+        else signal.addEventListener('abort', onOuterAbort, { once: true });
+      }
+      const headersTimer = setTimeout(() => {
+        ctrl.abort(new DOMException('Anthropic response timed out', 'TimeoutError'));
+      }, timeoutMs);
       try {
         res = await fetch(`${this.baseUrl}/v1/messages`, {
           method: 'POST',
@@ -164,9 +176,11 @@ export class AnthropicModel implements LanguageModel {
             'anthropic-version': '2023-06-01',
           },
           body: payload,
-          signal: reqSignal,
+          signal: ctrl.signal,
         });
       } catch (err) {
+        clearTimeout(headersTimer);
+        signal?.removeEventListener('abort', onOuterAbort);
         if (signal?.aborted) throw err;
         lastError = err;
         if (attempt < ANTHROPIC_MAX_ATTEMPTS - 1) {
@@ -175,7 +189,9 @@ export class AnthropicModel implements LanguageModel {
         }
         throw err;
       }
+      clearTimeout(headersTimer);
       if (!res.ok) {
+        signal?.removeEventListener('abort', onOuterAbort);
         const detail = await res.text().catch(() => '');
         const error = new Error(`ANTHROPIC_HTTP_${res.status}: ${detail.slice(0, 500)}`);
         lastError = error;
@@ -186,16 +202,24 @@ export class AnthropicModel implements LanguageModel {
         }
         throw error;
       }
-      return res;
+      if (!keepStreamController) {
+        signal?.removeEventListener('abort', onOuterAbort);
+        return { res };
+      }
+      return { res, controller: ctrl, detach: () => signal?.removeEventListener('abort', onOuterAbort) };
     }
     throw lastError instanceof Error ? lastError : new Error('ANTHROPIC_HTTP_UNKNOWN: request failed');
   }
 
+  withReasoningEffort(_effort?: string): LanguageModel {
+    return this;
+  }
+
   async complete(messages: ChatMessage[], tools: ToolSpec[], signal?: AbortSignal): Promise<AssistantTurn> {
     const { codec, body } = this.buildBody(messages, tools, false);
-    const res = await this.fetchWithRetry(JSON.stringify(body), signal);
+    const { res } = await this.fetchWithRetry(JSON.stringify(body), signal);
     const json = (await res.json()) as {
-      content?: Array<{ type: string; text?: string; id?: string; name?: string; input?: unknown }>;
+      content?: Array<{ type: string; text?: string; thinking?: string; id?: string; name?: string; input?: unknown }>;
       stop_reason?: string;
       usage?: {
         input_tokens?: number;
@@ -205,9 +229,11 @@ export class AnthropicModel implements LanguageModel {
       };
     };
     const textParts: string[] = [];
+    const reasoningParts: string[] = [];
     const toolCalls: ToolCall[] = [];
     for (const block of json.content ?? []) {
       if (block.type === 'text' && block.text) textParts.push(block.text);
+      if (block.type === 'thinking' && block.thinking) reasoningParts.push(block.thinking);
       if (block.type === 'tool_use' && block.name) {
         toolCalls.push({
           id: block.id ?? `tool_${toolCalls.length}`,
@@ -223,13 +249,22 @@ export class AnthropicModel implements LanguageModel {
           cachedTokens: json.usage.cache_read_input_tokens ?? 0,
         }
       : undefined;
-    return { text: textParts.join(''), toolCalls, usage, stopReason: json.stop_reason };
+    const reasoning = reasoningParts.join('');
+    return {
+      text: textParts.join(''),
+      ...(reasoning.length > 0 ? { reasoning } : {}),
+      toolCalls,
+      usage,
+      stopReason: json.stop_reason,
+    };
   }
 
   async stream(messages: ChatMessage[], tools: ToolSpec[], options?: StreamOptions): Promise<AssistantTurn> {
     const { codec, body } = this.buildBody(messages, tools, true);
-    const res = await this.fetchWithRetry(JSON.stringify(body), options?.signal);
+    const timeoutMs = 120_000;
+    const { res, controller, detach } = await this.fetchWithRetry(JSON.stringify(body), options?.signal, timeoutMs, true);
     if (!res.body) {
+      detach?.();
       throw new Error(`ANTHROPIC_HTTP_${res.status}: empty response stream`);
     }
 
@@ -237,6 +272,7 @@ export class AnthropicModel implements LanguageModel {
     const decoder = new TextDecoder();
     let buffer = '';
     let text = '';
+    let reasoning = '';
     let stopReason: string | undefined;
     const toolAcc = new Map<number, { id: string; name: string; json: string }>();
     const usage: TokenUsage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
@@ -271,7 +307,10 @@ export class AnthropicModel implements LanguageModel {
         const delta = ev.delta as { stop_reason?: string } | undefined;
         if (delta?.stop_reason) stopReason = delta.stop_reason;
         const u = ev.usage as { output_tokens?: number } | undefined;
-        if (u?.output_tokens) usage.outputTokens += u.output_tokens;
+        // Anthropic message_delta.usage.output_tokens is cumulative across the message
+        if (typeof u?.output_tokens === 'number') {
+          usage.outputTokens = Math.max(usage.outputTokens, u.output_tokens);
+        }
       } else if (type === 'content_block_start') {
         const idx = Number(ev.index ?? 0);
         const block = ev.content_block as { type?: string; id?: string; name?: string } | undefined;
@@ -285,6 +324,7 @@ export class AnthropicModel implements LanguageModel {
           text += delta.text;
           options?.onTextDelta?.(delta.text);
         } else if (delta?.type === 'thinking_delta' && delta.thinking) {
+          reasoning += delta.thinking;
           options?.onReasoningDelta?.(delta.thinking);
         } else if (delta?.type === 'input_json_delta' && delta.partial_json) {
           const entry = toolAcc.get(idx);
@@ -293,23 +333,43 @@ export class AnthropicModel implements LanguageModel {
       }
     };
 
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() ?? '';
-      for (const rawLine of lines) processLine(rawLine);
-    }
-    buffer += decoder.decode();
-    if (buffer.trim()) {
-      for (const rawLine of buffer.split('\n')) processLine(rawLine);
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    const resetIdleTimer = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        controller?.abort(new DOMException('Anthropic stream idle timeout', 'TimeoutError'));
+      }, timeoutMs);
+    };
+    resetIdleTimer();
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        resetIdleTimer();
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+        for (const rawLine of lines) processLine(rawLine);
+      }
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        for (const rawLine of buffer.split('\n')) processLine(rawLine);
+      }
+    } finally {
+      if (idleTimer) clearTimeout(idleTimer);
+      detach?.();
     }
 
     const toolCalls: ToolCall[] = [...toolAcc.entries()]
       .sort(([a], [b]) => a - b)
       .map(([, entry]) => ({ id: entry.id, name: entry.name, arguments: entry.json || '{}' }));
 
-    return { text, toolCalls, usage, stopReason };
+    return {
+      text,
+      ...(reasoning.length > 0 ? { reasoning } : {}),
+      toolCalls,
+      usage,
+      stopReason,
+    };
   }
 }

@@ -176,8 +176,9 @@ export function applyApprovalMode(grantbound: Grantbound, mode: ApprovalMode, su
       });
     }
   } else if (mode === 'turbo') {
-    // High-priority turbo allow without confirmation obligations, strictly scoped to GUARDED_CAPABILITIES
-    // (never `**`, so unauthorized/restricted capabilities remain denied; still below external-input guard priority 50!)
+    // Workspace-default turbo allow without confirmation obligations, strictly scoped to GUARDED_CAPABILITIES
+    // (never `**`, so unauthorized/restricted capabilities remain denied). Priority 20 matches workspace ask/allowlist
+    // so per-chat ask (28) and allowlist (22) modes always override workspace turbo, and stays below priority-50 guardrails.
     for (const capId of GUARDED_CAPABILITIES) {
       grantbound.policy.replace({
         id: `mode-turbo-${subjectId}-${capId}`,
@@ -186,7 +187,7 @@ export function applyApprovalMode(grantbound: Grantbound, mode: ApprovalMode, su
         operation: 'execute',
         resource: { id: capId },
         obligations: [],
-        priority: 30,
+        priority: 20,
       });
     }
   }
@@ -212,13 +213,12 @@ export function clearSessionApprovalMode(
  * `context.sessionId === sessionId`, strictly below the priority-50 external-input guardrail.
  *
  * Priority hierarchy (all < 50 external-input guardrail):
- * - 10: base capability allow
- * - 20: workspace default mode (ask/allowlist)
+ * - 10: base capability allow (and workspace `autonomous` mode)
+ * - 20: workspace default mode (`ask`, `allowlist`, `turbo`)
  * - 22: per-chat `allowlist` mode (asks unless matched by workspace allowlist [25] or chat allowlist [26])
  * - 25: persisted workspace allowlist rules
  * - 26: per-chat allowlist rules
  * - 28: per-chat `ask` mode (asks on every guarded capability, even if on allowlist)
- * - 30: workspace default `turbo` mode
  * - 32: per-chat `turbo` mode (auto-allows GUARDED_CAPABILITIES only)
  * - 35: per-chat `autonomous` mode (auto-allows all already-granted capabilities for subjectId)
  * - 50: external-input guardrail (always escalates shell/exec/write/edit/revert/subagent to human_review)

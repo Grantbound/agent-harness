@@ -366,11 +366,22 @@ export class OpenAiCompatibleModel implements LanguageModel {
 
     const payloadStr = JSON.stringify(body);
     let response: Response | undefined;
+    let streamAbortCtrl: AbortController | undefined;
+    let detachOuterAbort: (() => void) | undefined;
     let lastError: unknown;
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-      const reqSignal = options?.signal
-        ? AbortSignal.any([options.signal, AbortSignal.timeout(timeoutMs)])
-        : AbortSignal.timeout(timeoutMs);
+      const ctrl = new AbortController();
+      const onOuterAbort = () => ctrl.abort(options?.signal?.reason);
+      if (options?.signal) {
+        if (options.signal.aborted) {
+          ctrl.abort(options.signal.reason);
+        } else {
+          options.signal.addEventListener('abort', onOuterAbort, { once: true });
+        }
+      }
+      const headersTimer = setTimeout(() => {
+        ctrl.abort(new DOMException('Model response headers timed out', 'TimeoutError'));
+      }, timeoutMs);
       try {
         response = await fetch(url, {
           method: 'POST',
@@ -379,9 +390,11 @@ export class OpenAiCompatibleModel implements LanguageModel {
             authorization: `Bearer ${this.options.apiKey}`,
           },
           body: payloadStr,
-          signal: reqSignal,
+          signal: ctrl.signal,
         });
       } catch (err) {
+        clearTimeout(headersTimer);
+        options?.signal?.removeEventListener('abort', onOuterAbort);
         if (options?.signal?.aborted) throw err;
         lastError = err;
         if (attempt < MAX_ATTEMPTS - 1) {
@@ -390,7 +403,9 @@ export class OpenAiCompatibleModel implements LanguageModel {
         }
         throw err;
       }
+      clearTimeout(headersTimer);
       if (!response.ok) {
+        options?.signal?.removeEventListener('abort', onOuterAbort);
         const detail = await response.text().catch(() => '');
         const error = new Error(`MODEL_HTTP_${response.status}: ${detail.slice(0, 500)}`);
         lastError = error;
@@ -401,9 +416,12 @@ export class OpenAiCompatibleModel implements LanguageModel {
         }
         throw error;
       }
+      streamAbortCtrl = ctrl;
+      detachOuterAbort = () => options?.signal?.removeEventListener('abort', onOuterAbort);
       break;
     }
     if (!response || !response.ok || !response.body) {
+      detachOuterAbort?.();
       throw lastError instanceof Error ? lastError : new Error('MODEL_HTTP_UNKNOWN: stream failed');
     }
 
@@ -414,6 +432,7 @@ export class OpenAiCompatibleModel implements LanguageModel {
     let reasoning = '';
     let stopReason: string | undefined;
     const toolAcc = new Map<number, { id: string; name: string; arguments: string; extraContent?: Record<string, unknown> }>();
+    const wireIndexToSlot = new Map<number, number>();
     let usage: TokenUsage | undefined;
 
     const processLine = (rawLine: string) => {
@@ -460,12 +479,16 @@ export class OpenAiCompatibleModel implements LanguageModel {
       for (const tc of delta.tool_calls ?? []) {
         let idx: number;
         if (tc.index !== undefined) {
-          const cur = toolAcc.get(tc.index);
+          const mappedIdx = wireIndexToSlot.get(tc.index);
+          const baseIdx = mappedIdx ?? tc.index;
+          const cur = toolAcc.get(baseIdx);
           if (cur && tc.id && cur.id && cur.id !== tc.id) {
-            // Provider reused index for a distinct tool call id; allocate a new slot
+            // Provider reused index for a distinct tool call id; allocate a new slot and remap follow-up chunks
             idx = toolAcc.size;
+            wireIndexToSlot.set(tc.index, idx);
           } else {
-            idx = tc.index;
+            idx = baseIdx;
+            if (mappedIdx === undefined) wireIndexToSlot.set(tc.index, idx);
           }
         } else if (tc.id) {
           const matched = [...toolAcc.entries()].find(([, e]) => e.id === tc.id);
@@ -482,17 +505,32 @@ export class OpenAiCompatibleModel implements LanguageModel {
       }
     };
 
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() ?? '';
-      for (const rawLine of lines) processLine(rawLine);
-    }
-    buffer += decoder.decode();
-    if (buffer.trim()) {
-      for (const rawLine of buffer.split('\n')) processLine(rawLine);
+    // Activity-resetting idle timeout so active long-running generations are never cut off mid-stream
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    const resetIdleTimer = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        streamAbortCtrl?.abort(new DOMException('Model stream idle timeout', 'TimeoutError'));
+      }, timeoutMs);
+    };
+    resetIdleTimer();
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        resetIdleTimer();
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+        for (const rawLine of lines) processLine(rawLine);
+      }
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        for (const rawLine of buffer.split('\n')) processLine(rawLine);
+      }
+    } finally {
+      if (idleTimer) clearTimeout(idleTimer);
+      detachOuterAbort?.();
     }
 
     const toolCalls: ToolCall[] = [...toolAcc.entries()]
@@ -557,6 +595,8 @@ export function resolveModelConfig(overrides?: Partial<ModelConfig>, workspaceRo
     };
   }
 
+  const hasExplicitBaseUrl = Boolean(overrides && Object.prototype.hasOwnProperty.call(overrides, 'baseUrl') && overrides.baseUrl !== undefined);
+
   if (provider === 'anthropic') {
     const apiKey =
       overrides?.apiKey
@@ -570,15 +610,20 @@ export function resolveModelConfig(overrides?: Partial<ModelConfig>, workspaceRo
     const maxTokens = typeof rawAnthropicMaxOut === 'number' && Number.isFinite(rawAnthropicMaxOut) && rawAnthropicMaxOut > 0
       ? Math.floor(rawAnthropicMaxOut)
       : undefined;
+    const baseUrl = hasExplicitBaseUrl
+      ? (overrides!.baseUrl!.trim() || 'https://api.anthropic.com')
+      : (process.env.ANTHROPIC_BASE_URL ?? (saved.provider === 'anthropic' ? saved.baseUrl : undefined) ?? 'https://api.anthropic.com');
     return {
       provider: 'anthropic',
       apiKey,
-      baseUrl: overrides?.baseUrl ?? process.env.ANTHROPIC_BASE_URL ?? (saved.provider === 'anthropic' ? saved.baseUrl : undefined) ?? 'https://api.anthropic.com',
+      baseUrl,
       model: overrides?.model ?? process.env.ANTHROPIC_MODEL ?? (saved.provider === 'anthropic' ? saved.model : undefined) ?? 'claude-opus-5-5',
       ...(maxTokens ? { maxTokens } : {}),
     };
   }
-  const baseUrl = overrides?.baseUrl ?? process.env.OPENAI_BASE_URL ?? (saved.provider !== 'anthropic' ? saved.baseUrl : undefined) ?? 'https://api.openai.com/v1';
+  const baseUrl = hasExplicitBaseUrl
+    ? (overrides!.baseUrl!.trim() || 'https://api.openai.com/v1')
+    : (process.env.OPENAI_BASE_URL ?? (saved.provider !== 'anthropic' ? saved.baseUrl : undefined) ?? 'https://api.openai.com/v1');
   const isLoopback = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i.test(baseUrl.trim());
   const apiKey =
     overrides?.apiKey

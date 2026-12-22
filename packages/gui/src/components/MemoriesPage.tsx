@@ -20,6 +20,7 @@ interface MemoriesPageProps {
   onReadSkill?: (name: string) => Promise<SkillContentDto>;
   onSaveSkill?: (name: string, content: string) => Promise<SkillContentDto>;
   onDeleteSkill?: (name: string) => Promise<void>;
+  initialTab?: MemoryTab;
 }
 
 type MemoryTab = 'facts' | 'progress' | 'instructions' | 'skills';
@@ -43,8 +44,9 @@ export function MemoriesPage({
   onReadSkill,
   onSaveSkill,
   onDeleteSkill,
+  initialTab,
 }: MemoriesPageProps) {
-  const [tab, setTab] = useState<MemoryTab>('facts');
+  const [tab, setTab] = useState<MemoryTab>(initialTab ?? 'facts');
   const [rawJsonMode, setRawJsonMode] = useState(false);
 
   // Key-value facts editor
@@ -69,6 +71,7 @@ export function MemoriesPage({
   // Skills editor state
   const [skillEditorOpen, setSkillEditorOpen] = useState(false);
   const [skillName, setSkillName] = useState('');
+  const [skillPath, setSkillPath] = useState('');
   const [skillIsNew, setSkillIsNew] = useState(false);
   const [skillContent, setSkillContent] = useState('');
   const [skillBusy, setSkillBusy] = useState(false);
@@ -84,6 +87,10 @@ export function MemoriesPage({
   const [saPrompt, setSaPrompt] = useState('');
   const [saBusy, setSaBusy] = useState(false);
   const [confirmDeleteSubagent, setConfirmDeleteSubagent] = useState<string | null>(null);
+
+  const statusTimerRef = useRef<number | null>(null);
+  const skillLoadSeqRef = useRef(0);
+  const subagentLoadSeqRef = useRef(0);
 
   const memoryRecord = toRecord(memorySnapshot?.memory);
   const memoryEntries = Object.entries(memoryRecord).filter(([k]) => k !== '_deprecated');
@@ -106,10 +113,20 @@ export function MemoriesPage({
     }
   }, [instructions]);
 
+  useEffect(() => {
+    return () => {
+      if (statusTimerRef.current !== null) window.clearTimeout(statusTimerRef.current);
+    };
+  }, []);
+
   const flashStatus = (msg: string) => {
     setErrorMsg(null);
     setStatusMsg(msg);
-    window.setTimeout(() => setStatusMsg(null), 2600);
+    if (statusTimerRef.current !== null) window.clearTimeout(statusTimerRef.current);
+    statusTimerRef.current = window.setTimeout(() => {
+      statusTimerRef.current = null;
+      setStatusMsg(null);
+    }, 2600);
   };
 
   const handleSaveEntry = async (e: React.FormEvent) => {
@@ -226,24 +243,32 @@ export function MemoriesPage({
   // Skills handlers
   const handleOpenSkill = async (name: string) => {
     if (!onReadSkill) return;
+    const seq = ++skillLoadSeqRef.current;
     setErrorMsg(null);
     setSkillBusy(true);
     try {
       const sk = await onReadSkill(name);
+      if (seq !== skillLoadSeqRef.current) return;
       setSkillName(sk.name);
+      setSkillPath(sk.path);
       setSkillContent(sk.content);
       setSkillIsNew(false);
       setSkillEditorOpen(true);
     } catch (err) {
+      if (seq !== skillLoadSeqRef.current) return;
       setErrorMsg(err instanceof Error ? err.message : `Failed to load skill "${name}".`);
     } finally {
-      setSkillBusy(false);
+      if (seq === skillLoadSeqRef.current) {
+        setSkillBusy(false);
+      }
     }
   };
 
   const handleNewSkill = () => {
+    skillLoadSeqRef.current += 1;
     setErrorMsg(null);
     setSkillName('');
+    setSkillPath('');
     setSkillContent('---\nname: my-skill\ndescription: Short description of what this skill guides\n---\n\n# Instructions\n\nDescribe the workflow and constraints here.\n');
     setSkillIsNew(true);
     setSkillEditorOpen(true);
@@ -283,6 +308,7 @@ export function MemoriesPage({
 
   // Subagents handlers
   const openNewSubagent = () => {
+    subagentLoadSeqRef.current += 1;
     setErrorMsg(null);
     setSubagentEditing(null);
     setSaName('');
@@ -294,6 +320,7 @@ export function MemoriesPage({
   };
 
   const openEditSubagent = async (sa: SubagentDto) => {
+    const seq = ++subagentLoadSeqRef.current;
     setErrorMsg(null);
     setSubagentEditing(sa.name);
     setSaName(sa.name);
@@ -305,11 +332,13 @@ export function MemoriesPage({
     if (onGetSubagent) {
       try {
         const full = await onGetSubagent(sa.name);
+        if (seq !== subagentLoadSeqRef.current) return;
         setSaPrompt(full.promptText ?? '');
         setSaDisplayName(full.displayName ?? '');
         setSaModel(full.model ?? '');
         setSaAllow(full.allow.join(', '));
       } catch (err) {
+        if (seq !== subagentLoadSeqRef.current) return;
         setErrorMsg(err instanceof Error ? err.message : `Failed to load subagent "${sa.name}".`);
       }
     }
@@ -679,7 +708,9 @@ export function MemoriesPage({
                     />
                   </label>
                   <div className="form-footer">
-                    <span className="muted-tiny">Saved to <code>.harness/skills/{skillName || '<name>'}/SKILL.md</code></span>
+                    <span className="muted-tiny">
+                      Saved to <code>{(!skillIsNew && skillPath) ? skillPath : `.harness/skills/${skillName || '<name>'}/SKILL.md`}</code>
+                    </span>
                     <button type="submit" className="btn primary" disabled={skillBusy || !skillName.trim()}>
                       {skillBusy ? 'Saving…' : 'Save Skill'}
                     </button>

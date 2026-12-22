@@ -112,19 +112,30 @@ INSTALLED_MODE=""
 # 1. Try prebuilt native Single Executable App (SEA) from GitHub Releases (bundles Node 22+, zero system Node needed)
 if [ "$FORCE_BUNDLE" != "1" ]; then
   SEA_ASSET="grantbound-${OS}-${ARCH}.tar.gz"
-  RELEASE_BASE="https://github.com/${REPO}/releases/latest/download"
+  if [ -n "${GRANTBOUND_VERSION:-}" ]; then
+    TAG="${GRANTBOUND_VERSION}"
+    case "$TAG" in
+      v*) ;;
+      *) TAG="v${TAG}" ;;
+    esac
+    RELEASE_BASE="https://github.com/${REPO}/releases/download/${TAG}"
+  else
+    RELEASE_BASE="https://github.com/${REPO}/releases/latest/download"
+  fi
   if curl --proto '=https' --tlsv1.2 -fsSL "${RELEASE_BASE}/${SEA_ASSET}" -o "${TMP_DIR}/${SEA_ASSET}" 2>/dev/null; then
     echo "Downloaded native release ${SEA_ASSET}..."
     if ! curl --proto '=https' --tlsv1.2 -fsSL "${RELEASE_BASE}/checksums.txt" -o "${TMP_DIR}/checksums.txt" 2>/dev/null; then
       echo "Error: Failed to download checksums.txt for ${SEA_ASSET}; refusing unverified install." >&2
       exit 1
     fi
-    EXPECTED="$(grep "[[:space:]]${SEA_ASSET}\$" "${TMP_DIR}/checksums.txt" | awk '{print $1}' | head -n 1 || true)"
+    EXPECTED="$(awk -v f="$SEA_ASSET" '{name=$2; sub(/^\*/, "", name); if (name == f) { print $1; exit }}' "${TMP_DIR}/checksums.txt" || true)"
     verify_sha256 "${TMP_DIR}/${SEA_ASSET}" "$EXPECTED"
+    STAGE_DIR="${TMP_DIR}/stage"
+    mkdir -p "$STAGE_DIR" "$BIN_DIR" "$(dirname "$SHARE_DIR")"
+    tar -xzf "${TMP_DIR}/${SEA_ASSET}" -C "$STAGE_DIR"
+    chmod +x "${STAGE_DIR}/grantbound"
     rm -rf "$SHARE_DIR"
-    mkdir -p "$SHARE_DIR" "$BIN_DIR"
-    tar -xzf "${TMP_DIR}/${SEA_ASSET}" -C "$SHARE_DIR"
-    chmod +x "${SHARE_DIR}/grantbound"
+    mv "$STAGE_DIR" "$SHARE_DIR"
     if [ "$OS" = "darwin" ] && command -v xattr >/dev/null 2>&1; then
       xattr -dr com.apple.quarantine "$SHARE_DIR" 2>/dev/null || true
     fi
@@ -164,14 +175,16 @@ if [ -z "$INSTALLED_MODE" ]; then
     echo "Error: Failed to download SHA-256 checksum from ${SHA_URL}; refusing unverified install." >&2
     exit 1
   fi
-  EXPECTED="$(awk '{print $1}' "${TMP_DIR}/${BUNDLE_ASSET}.sha256")"
+  EXPECTED="$(awk '{print $1; exit}' "${TMP_DIR}/${BUNDLE_ASSET}.sha256")"
   verify_sha256 "${TMP_DIR}/${BUNDLE_ASSET}" "$EXPECTED"
 
+  STAGE_DIR="${TMP_DIR}/stage"
+  mkdir -p "$STAGE_DIR" "$BIN_DIR" "$(dirname "$SHARE_DIR")"
+  tar -xzf "${TMP_DIR}/${BUNDLE_ASSET}" -C "$STAGE_DIR"
+  chmod +x "${STAGE_DIR}/grantbound"
+  printf '%s\n' "$NODE_BIN" > "${STAGE_DIR}/.node-path"
   rm -rf "$SHARE_DIR"
-  mkdir -p "$SHARE_DIR" "$BIN_DIR"
-  tar -xzf "${TMP_DIR}/${BUNDLE_ASSET}" -C "$SHARE_DIR"
-  chmod +x "${SHARE_DIR}/grantbound"
-  printf '%s\n' "$NODE_BIN" > "${SHARE_DIR}/.node-path"
+  mv "$STAGE_DIR" "$SHARE_DIR"
   ln -sf "${SHARE_DIR}/grantbound" "${BIN_DIR}/grantbound"
   ln -sf "${SHARE_DIR}/grantbound" "${BIN_DIR}/gb"
   INSTALLED_MODE="bundle"

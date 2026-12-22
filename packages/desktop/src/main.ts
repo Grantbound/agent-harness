@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { app, BrowserWindow, dialog, ipcMain, Menu, Notification, screen, session, shell, type MenuItemConstructorOptions } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, Notification, screen, session, shell, type MenuItemConstructorOptions, type WebContents } from 'electron';
 import { loadUserConfig, userConfigDir, type ApprovalMode } from '@grantbound/harness-engine';
 import {
   HarnessSessionController,
@@ -58,7 +58,8 @@ function loadSavedWindowState(): SavedWindowState {
 
 function saveWindowState(win: BrowserWindow): void {
   try {
-    const bounds = win.getBounds();
+    if (win.isDestroyed()) return;
+    const bounds = win.getNormalBounds();
     const state: SavedWindowState = {
       x: bounds.x,
       y: bounds.y,
@@ -95,14 +96,21 @@ function hydrateShellPath(): void {
   const candidates: string[] = [];
 
   const shellPath = process.env.SHELL || (process.platform === 'darwin' ? '/bin/zsh' : '/bin/sh');
+  const startMarker = '__GB_PATH_START__';
+  const endMarker = '__GB_PATH_END__';
   try {
-    const out = execFileSync(shellPath, ['-ilc', 'printf "%s" "$PATH"'], {
+    const rawOut = execFileSync(shellPath, ['-ilc', `printf "${startMarker}%s${endMarker}" "$PATH"`], {
       encoding: 'utf8',
       timeout: 1500,
       stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
-    if (out) {
-      candidates.push(...out.split(delimiter));
+    });
+    const startIdx = rawOut.lastIndexOf(startMarker);
+    const endIdx = startIdx >= 0 ? rawOut.indexOf(endMarker, startIdx + startMarker.length) : -1;
+    const extracted = startIdx >= 0 && endIdx > startIdx
+      ? rawOut.slice(startIdx + startMarker.length, endIdx).trim()
+      : '';
+    if (extracted) {
+      candidates.push(...extracted.split(delimiter));
     }
   } catch {
     // Fall back to common paths below if login shell probe fails
@@ -142,8 +150,8 @@ function resolveGuiDir(): string {
   const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
   const candidates = [
     ...(resourcesPath ? [join(resourcesPath, 'gui')] : []),
-    resolve(here, '../../../gui/dist'),
     resolve(here, '../../gui/dist'),
+    resolve(here, '../../../gui/dist'),
   ];
   const found = candidates.find(dir => existsSync(join(dir, 'index.html')));
   if (!found) {
@@ -169,7 +177,11 @@ let mainWindow: BrowserWindow | undefined;
 const openWindows = new Set<BrowserWindow>();
 let unsubNotifications: (() => void) | undefined;
 
-function activeTargetWindow(): BrowserWindow | undefined {
+function activeTargetWindow(sender?: WebContents): BrowserWindow | undefined {
+  if (sender) {
+    const fromSender = BrowserWindow.fromWebContents(sender);
+    if (fromSender && !fromSender.isDestroyed()) return fromSender;
+  }
   return BrowserWindow.getFocusedWindow() ?? mainWindow ?? [...openWindows][0];
 }
 
@@ -194,7 +206,7 @@ function isSafeExternalUrl(candidateUrl: string): boolean {
 function attachApprovalNotifications(controller: HarnessSessionController): void {
   unsubNotifications?.();
   unsubNotifications = controller.subscribe(event => {
-    const anyFocused = [...openWindows].some(w => w.isFocused());
+    const anyFocused = [...openWindows].some(w => !w.isDestroyed() && w.isFocused());
     if (event.type === 'approval_required' && !anyFocused && Notification.isSupported()) {
       const note = new Notification({
         title: 'Grantbound Approval Required',
@@ -212,11 +224,35 @@ function attachApprovalNotifications(controller: HarnessSessionController): void
   });
 }
 
+function isTrustedReleaseUrl(candidateUrl: string | undefined): boolean {
+  if (!candidateUrl) return false;
+  try {
+    const parsed = new URL(candidateUrl);
+    return parsed.protocol === 'https:'
+      && parsed.hostname === 'github.com'
+      && parsed.pathname.startsWith('/Grantbound/agent-harness/');
+  } catch {
+    return false;
+  }
+}
+
+async function seedStudioSessionCookie(serverUrl: string, token: string): Promise<void> {
+  await session.defaultSession.cookies.set({
+    url: serverUrl,
+    name: 'gb_session',
+    value: encodeURIComponent(token),
+    httpOnly: true,
+    sameSite: 'strict',
+    path: '/',
+  });
+}
+
 async function ensureWorkspaceBackend(workspaceDir: string): Promise<string> {
   if (activeServer && activeAuthToken) {
     const ctrl = await activeServer.switchWorkspace(workspaceDir);
     currentWorkspace = ctrl.workspace.root;
-    return `${activeServer.url}/?token=${activeAuthToken}`;
+    await seedStudioSessionCookie(activeServer.url, activeAuthToken);
+    return `${activeServer.url}/`;
   }
 
   const userCfg = await loadUserConfig();
@@ -243,12 +279,13 @@ async function ensureWorkspaceBackend(workspaceDir: string): Promise<string> {
   activeServer = server;
   activeAuthToken = authToken;
   currentWorkspace = controller.workspace.root;
-  return `${server.url}/?token=${authToken}`;
+  await seedStudioSessionCookie(server.url, authToken);
+  return `${server.url}/`;
 }
 
 async function createStudioWindow(initialWorkspace: string, options: { offsetFrom?: BrowserWindow } = {}): Promise<BrowserWindow> {
   const launchUrl = activeServer && activeAuthToken && options.offsetFrom
-    ? `${activeServer.url}/?token=${activeAuthToken}`
+    ? (await seedStudioSessionCookie(activeServer.url, activeAuthToken), `${activeServer.url}/`)
     : await ensureWorkspaceBackend(initialWorkspace);
   const iconPath = resolveAppIconPath();
   if (iconPath && process.platform === 'darwin') {
@@ -260,7 +297,7 @@ async function createStudioWindow(initialWorkspace: string, options: { offsetFro
   }
 
   const saved = loadSavedWindowState();
-  const offsetBounds = options.offsetFrom ? options.offsetFrom.getBounds() : undefined;
+  const offsetBounds = options.offsetFrom && !options.offsetFrom.isDestroyed() ? options.offsetFrom.getBounds() : undefined;
   const win = new BrowserWindow({
     x: offsetBounds ? offsetBounds.x + 28 : saved.x,
     y: offsetBounds ? offsetBounds.y + 28 : saved.y,
@@ -276,6 +313,7 @@ async function createStudioWindow(initialWorkspace: string, options: { offsetFro
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      webviewTag: false,
     },
   });
 
@@ -303,17 +341,35 @@ async function createStudioWindow(initialWorkspace: string, options: { offsetFro
     mainWindow = win;
   });
 
-  // M2: Restrict webContents navigation strictly to the active local Studio server origin
-  win.webContents.on('will-navigate', (event, targetUrl) => {
-    if (!isTrustedStudioUrl(targetUrl)) {
-      event.preventDefault();
-      if (isSafeExternalUrl(targetUrl)) {
-        void shell.openExternal(targetUrl);
-      }
+  // Register closed listener BEFORE loadURL so early close/rejection never leaks openWindows
+  openWindows.add(win);
+  mainWindow = win;
+  win.on('closed', () => {
+    if (saveTimer) clearTimeout(saveTimer);
+    openWindows.delete(win);
+    if (mainWindow === win) {
+      mainWindow = [...openWindows][0];
     }
   });
 
-  // M2: Deny new Electron windows; open validated external http(s) links in the OS browser
+  // Never allow embedded <webview> attachments
+  win.webContents.on('will-attach-webview', event => {
+    event.preventDefault();
+  });
+
+  // Restrict top-level and subframe navigation strictly to the active local Studio server origin
+  win.webContents.on('will-navigate', (event, targetUrl) => {
+    if (!isTrustedStudioUrl(targetUrl)) {
+      event.preventDefault();
+    }
+  });
+  win.webContents.on('will-frame-navigate', details => {
+    if (!isTrustedStudioUrl(details.url)) {
+      details.preventDefault();
+    }
+  });
+
+  // Deny new Electron windows; open validated external http(s) links in the OS browser
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (isSafeExternalUrl(url)) {
       void shell.openExternal(url);
@@ -321,15 +377,7 @@ async function createStudioWindow(initialWorkspace: string, options: { offsetFro
     return { action: 'deny' };
   });
 
-  openWindows.add(win);
-  mainWindow = win;
   await win.loadURL(launchUrl);
-  win.on('closed', () => {
-    openWindows.delete(win);
-    if (mainWindow === win) {
-      mainWindow = [...openWindows][0];
-    }
-  });
   return win;
 }
 
@@ -350,7 +398,7 @@ async function checkForUpdates(): Promise<void> {
     }
     const data = (await res.json()) as { tag_name?: string; html_url?: string; name?: string };
     const latestTag = (data.tag_name ?? '').trim();
-    const releaseUrl = data.html_url && isSafeExternalUrl(data.html_url) ? data.html_url : RELEASES_WEB_URL;
+    const releaseUrl = isTrustedReleaseUrl(data.html_url) ? data.html_url! : RELEASES_WEB_URL;
     if (latestTag && compareSemver(latestTag, currentVersion) > 0) {
       const choice = await dialog.showMessageBox(target, {
         type: 'info',
@@ -389,7 +437,7 @@ async function checkForUpdates(): Promise<void> {
 }
 
 ipcMain.handle('grantbound:pick-directory', async (event, title?: unknown) => {
-  const targetWin = activeTargetWindow();
+  const targetWin = activeTargetWindow(event.sender);
   if (!targetWin || !isTrustedStudioUrl(event.senderFrame?.url)) return null;
   const result = await dialog.showOpenDialog(targetWin, {
     title: typeof title === 'string' && title.trim() ? title.trim() : 'Select Folder',
@@ -400,7 +448,7 @@ ipcMain.handle('grantbound:pick-directory', async (event, title?: unknown) => {
 });
 
 ipcMain.handle('grantbound:open-workspace', async event => {
-  const targetWin = activeTargetWindow();
+  const targetWin = activeTargetWindow(event.sender);
   if (!targetWin || !isTrustedStudioUrl(event.senderFrame?.url)) return { canceled: true };
   const result = await dialog.showOpenDialog(targetWin, {
     title: 'Select Workspace Directory',
@@ -419,7 +467,7 @@ ipcMain.handle('grantbound:open-workspace', async event => {
 });
 
 ipcMain.handle('grantbound:switch-workspace', async (event, workspaceDir: unknown) => {
-  const targetWin = activeTargetWindow();
+  const targetWin = activeTargetWindow(event.sender);
   if (!targetWin || !isTrustedStudioUrl(event.senderFrame?.url)) {
     throw new Error('Unauthorized IPC origin');
   }
@@ -440,7 +488,7 @@ ipcMain.handle('grantbound:switch-workspace', async (event, workspaceDir: unknow
   return { workspace: target };
 });
 
-function resolveInitialWorkspace(): string {
+async function resolveInitialWorkspace(): Promise<string> {
   if (process.env.GRANTBOUND_WORKSPACE) return process.env.GRANTBOUND_WORKSPACE;
   const cwd = process.cwd();
   const isUnusableRoot =
@@ -448,13 +496,24 @@ function resolveInitialWorkspace(): string {
     || cwd === '/'
     || cwd === homedir()
     || cwd.startsWith('/Applications')
-    || /^[A-Za-z]:\\(Windows|Program Files)/i.test(cwd);
-  if (isUnusableRoot) {
-    const defaultDir = join(homedir(), 'GrantboundWorkspace');
-    mkdirSync(defaultDir, { recursive: true });
-    return defaultDir;
+    || cwd.startsWith('/tmp/.mount_')
+    || /^[A-Za-z]:\\(Windows|Program Files|Users\\[^\\]+\\AppData\\Local\\Programs)/i.test(cwd);
+  if (!isUnusableRoot) {
+    return cwd;
   }
-  return cwd;
+  try {
+    const cfg = await loadUserConfig();
+    for (const recent of cfg.recentWorkspaces ?? []) {
+      if (recent && existsSync(recent)) {
+        return recent;
+      }
+    }
+  } catch {
+    // ignore unreadable config
+  }
+  const defaultDir = join(homedir(), 'GrantboundWorkspace');
+  mkdirSync(defaultDir, { recursive: true });
+  return defaultDir;
 }
 
 function setupApplicationMenu(initialWorkspace: string): void {
@@ -462,18 +521,26 @@ function setupApplicationMenu(initialWorkspace: string): void {
   const openFolderAction = async () => {
     const targetWin = activeTargetWindow();
     if (!targetWin) return;
-    const result = await dialog.showOpenDialog(targetWin, {
-      title: 'Select Workspace Directory',
-      properties: ['openDirectory', 'createDirectory'],
-    });
-    if (result.canceled || !result.filePaths[0]) return;
-    const target = result.filePaths[0];
-    if (activeServer) {
-      const ctrl = await activeServer.switchWorkspace(target);
-      currentWorkspace = ctrl.workspace.root;
-    } else {
-      const launchUrl = await ensureWorkspaceBackend(target);
-      await targetWin.loadURL(launchUrl);
+    try {
+      const result = await dialog.showOpenDialog(targetWin, {
+        title: 'Select Workspace Directory',
+        properties: ['openDirectory', 'createDirectory'],
+      });
+      if (result.canceled || !result.filePaths[0]) return;
+      const target = result.filePaths[0];
+      if (activeServer) {
+        const ctrl = await activeServer.switchWorkspace(target);
+        currentWorkspace = ctrl.workspace.root;
+      } else {
+        const launchUrl = await ensureWorkspaceBackend(target);
+        await targetWin.loadURL(launchUrl);
+      }
+    } catch (err) {
+      await dialog.showMessageBox(targetWin, {
+        type: 'error',
+        title: 'Unable to Open Folder',
+        message: err instanceof Error ? err.message : String(err),
+      }).catch(() => {});
     }
   };
 
@@ -503,7 +570,9 @@ function setupApplicationMenu(initialWorkspace: string): void {
           label: 'New Window',
           accelerator: 'CmdOrCtrl+Shift+N',
           click: () => {
-            void createStudioWindow(currentWorkspace ?? initialWorkspace, { offsetFrom: activeTargetWindow() });
+            void createStudioWindow(currentWorkspace ?? initialWorkspace, { offsetFrom: activeTargetWindow() }).catch(err => {
+              dialog.showErrorBox('Grantbound Studio', err instanceof Error ? err.message : String(err));
+            });
           },
         },
         {
@@ -566,21 +635,32 @@ function setupApplicationMenu(initialWorkspace: string): void {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
-app.whenReady().then(async () => {
-  hydrateShellPath();
-  const initialWorkspace = resolveInitialWorkspace();
-  setupApplicationMenu(initialWorkspace);
-  session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
-    const url = webContents.getURL();
-    callback(isTrustedStudioUrl(url) && permission === 'media');
+app.whenReady()
+  .then(async () => {
+    hydrateShellPath();
+    const initialWorkspace = await resolveInitialWorkspace();
+    setupApplicationMenu(initialWorkspace);
+    session.defaultSession.setPermissionCheckHandler((webContents, permission) => {
+      if (!webContents) return false;
+      return isTrustedStudioUrl(webContents.getURL()) && permission === 'media';
+    });
+    session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
+      const url = webContents.getURL();
+      callback(isTrustedStudioUrl(url) && permission === 'media');
+    });
+    await createStudioWindow(initialWorkspace);
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) {
+        void createStudioWindow(currentWorkspace ?? initialWorkspace).catch(err => {
+          dialog.showErrorBox('Grantbound Studio', err instanceof Error ? err.message : String(err));
+        });
+      }
+    });
+  })
+  .catch(err => {
+    dialog.showErrorBox('Grantbound Studio Failed to Start', err instanceof Error ? err.message : String(err));
+    app.exit(1);
   });
-  await createStudioWindow(initialWorkspace);
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      void createStudioWindow(currentWorkspace ?? initialWorkspace);
-    }
-  });
-});
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') {
@@ -591,6 +671,9 @@ app.on('window-all-closed', () => {
 let isQuitting = false;
 app.on('before-quit', event => {
   if (isQuitting) return;
+  for (const win of openWindows) {
+    saveWindowState(win);
+  }
   unsubNotifications?.();
   unsubNotifications = undefined;
   if (activeServer) {
@@ -599,9 +682,8 @@ app.on('before-quit', event => {
     const srv = activeServer;
     activeServer = undefined;
     const ctrl = srv.getController();
-    void srv
-      .close()
-      .catch(() => {})
+    const closeTimeout = new Promise<void>(resolve => setTimeout(resolve, 2000));
+    void Promise.race([srv.close().catch(() => {}), closeTimeout])
       .finally(() => {
         try {
           ctrl.close();

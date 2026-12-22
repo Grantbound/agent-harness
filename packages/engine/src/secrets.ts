@@ -5,7 +5,7 @@ import {
   randomBytes,
 } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import type { Grantbound } from '@grantbound/core';
 import { HARNESS_DIR } from './constants.js';
@@ -125,9 +125,16 @@ async function ensureMasterKey(env: NodeJS.ProcessEnv = process.env): Promise<Bu
   }
   const key = randomBytes(32);
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  await writeFile(path, `${key.toString('hex')}\n`, { encoding: 'utf8', mode: 0o600 });
-  try { await chmod(path, 0o600); } catch { /* ignore */ }
-  return key;
+  try {
+    await writeFile(path, `${key.toString('hex')}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    try { await chmod(path, 0o600); } catch { /* ignore */ }
+    return key;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') {
+      return decodeMasterKey(await readFile(path, 'utf8'));
+    }
+    throw err;
+  }
 }
 
 function encryptSecret(key: Buffer, plaintext: string): { iv: string; tag: string; ciphertext: string } {
@@ -172,11 +179,16 @@ function readVaultSync(path: string, options: { strict?: boolean } = {}): Secret
 async function atomicWriteFile(path: string, content: string, mode?: number): Promise<void> {
   await mkdir(dirname(path), { recursive: true, ...(mode !== undefined ? { mode: 0o700 } : {}) });
   const tmpPath = `${path}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
-  await writeFile(tmpPath, content, { encoding: 'utf8', ...(mode !== undefined ? { mode } : {}) });
-  if (mode !== undefined) {
-    try { await chmod(tmpPath, mode); } catch { /* ignore */ }
+  try {
+    await writeFile(tmpPath, content, { encoding: 'utf8', ...(mode !== undefined ? { mode } : {}) });
+    if (mode !== undefined) {
+      try { await chmod(tmpPath, mode); } catch { /* ignore */ }
+    }
+    await rename(tmpPath, path);
+  } catch (err) {
+    await unlink(tmpPath).catch(() => {});
+    throw err;
   }
-  await rename(tmpPath, path);
 }
 
 async function writeVault(path: string, vault: SecretVaultFile): Promise<void> {
@@ -214,6 +226,17 @@ function secretAllowsTarget(allow: string[], target: string): boolean {
   return false;
 }
 
+function applyRedactionEntries(text: string, entries: Array<{ name: string; value: string }>): string {
+  if (!text || entries.length === 0) return text;
+  let output = text;
+  for (const { name, value } of entries) {
+    if (output.includes(value)) {
+      output = output.split(value).join(`[REDACTED:SECRET:${name}]`);
+    }
+  }
+  return output;
+}
+
 export class SecretManager {
   private redactionCache?: {
     signature: string;
@@ -221,11 +244,18 @@ export class SecretManager {
     maxLen: number;
   };
   private registeredCup?: Grantbound;
+  private writeQueue: Promise<unknown> = Promise.resolve();
 
   constructor(
     private readonly workspaceRoot?: string,
     private readonly env: NodeJS.ProcessEnv = process.env,
   ) {}
+
+  private enqueueWrite<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.writeQueue.then(fn, fn);
+    this.writeQueue = next.then(() => undefined, () => undefined);
+    return next;
+  }
 
   private invalidateRedactionCache(): void {
     this.redactionCache = undefined;
@@ -233,8 +263,20 @@ export class SecretManager {
 
   private vaultCacheSignature(): string {
     const scopes: SecretScope[] = this.workspaceRoot ? ['workspace', 'global'] : ['global'];
-    return scopes
-      .map(scope => {
+    const keySig = this.env.GRANTBOUND_MASTER_KEY
+      ? `env:${createHash('sha256').update(this.env.GRANTBOUND_MASTER_KEY).digest('hex').slice(0, 12)}`
+      : (() => {
+          const kp = masterKeyPath(this.env);
+          try {
+            const st = statSync(kp);
+            return `key:${st.mtimeMs}:${st.size}`;
+          } catch {
+            return 'key:missing';
+          }
+        })();
+    return [
+      keySig,
+      ...scopes.map(scope => {
         const p = secretVaultPath(scope, this.workspaceRoot, this.env);
         try {
           const st = statSync(p);
@@ -242,8 +284,8 @@ export class SecretManager {
         } catch {
           return `${p}:missing`;
         }
-      })
-      .join('|');
+      }),
+    ].join('|');
   }
 
   async setSecret(
@@ -251,33 +293,35 @@ export class SecretManager {
     value: string,
     options: { scope?: SecretScope; allow?: string[] } = {},
   ): Promise<SecretMetadata> {
-    const validName = assertSafeVarName(name);
-    const scope: SecretScope = options.scope ?? (this.workspaceRoot ? 'workspace' : 'global');
-    const path = secretVaultPath(scope, this.workspaceRoot, this.env);
-    const key = await ensureMasterKey(this.env);
-    const vault = readVaultSync(path, { strict: true });
-    const prevAllow = vault.secrets[validName]?.allow ?? [];
-    const allow = options.allow ?? prevAllow;
-    const encrypted = encryptSecret(key, value);
-    const updatedAt = new Date().toISOString();
-    vault.secrets[validName] = {
-      name: validName,
-      allow,
-      updatedAt,
-      ...encrypted,
-    };
-    await writeVault(path, vault);
-    this.invalidateRedactionCache();
-    if (this.registeredCup) {
-      this.registerSecretResources(this.registeredCup);
-    }
-    return {
-      name: validName,
-      scope,
-      allow,
-      updatedAt,
-      hint: `encrypted (${value.length} chars)`,
-    };
+    return this.enqueueWrite(async () => {
+      const validName = assertSafeVarName(name);
+      const scope: SecretScope = options.scope ?? (this.workspaceRoot ? 'workspace' : 'global');
+      const path = secretVaultPath(scope, this.workspaceRoot, this.env);
+      const key = await ensureMasterKey(this.env);
+      const vault = readVaultSync(path, { strict: true });
+      const prevAllow = vault.secrets[validName]?.allow ?? [];
+      const allow = options.allow ?? prevAllow;
+      const encrypted = encryptSecret(key, value);
+      const updatedAt = new Date().toISOString();
+      vault.secrets[validName] = {
+        name: validName,
+        allow,
+        updatedAt,
+        ...encrypted,
+      };
+      await writeVault(path, vault);
+      this.invalidateRedactionCache();
+      if (this.registeredCup) {
+        this.registerSecretResources(this.registeredCup);
+      }
+      return {
+        name: validName,
+        scope,
+        allow,
+        updatedAt,
+        hint: `encrypted (${value.length} chars)`,
+      };
+    });
   }
 
   async updateSecretTargets(
@@ -285,44 +329,48 @@ export class SecretManager {
     allow: string[],
     scope: SecretScope = this.workspaceRoot ? 'workspace' : 'global',
   ): Promise<SecretMetadata | null> {
-    const validName = assertSafeVarName(name);
-    const path = secretVaultPath(scope, this.workspaceRoot, this.env);
-    const vault = readVaultSync(path, { strict: true });
-    const existing = vault.secrets[validName];
-    if (!existing) return null;
-    const cleanAllow = allow.map(s => s.trim()).filter(Boolean);
-    const updatedAt = new Date().toISOString();
-    vault.secrets[validName] = {
-      ...existing,
-      allow: cleanAllow,
-      updatedAt,
-    };
-    await writeVault(path, vault);
-    this.invalidateRedactionCache();
-    if (this.registeredCup) {
-      this.registerSecretResources(this.registeredCup);
-    }
-    return {
-      name: validName,
-      scope,
-      allow: cleanAllow,
-      updatedAt,
-      hint: 'encrypted (AES-256-GCM)',
-    };
+    return this.enqueueWrite(async () => {
+      const validName = assertSafeVarName(name);
+      const path = secretVaultPath(scope, this.workspaceRoot, this.env);
+      const vault = readVaultSync(path, { strict: true });
+      const existing = vault.secrets[validName];
+      if (!existing) return null;
+      const cleanAllow = allow.map(s => s.trim()).filter(Boolean);
+      const updatedAt = new Date().toISOString();
+      vault.secrets[validName] = {
+        ...existing,
+        allow: cleanAllow,
+        updatedAt,
+      };
+      await writeVault(path, vault);
+      this.invalidateRedactionCache();
+      if (this.registeredCup) {
+        this.registerSecretResources(this.registeredCup);
+      }
+      return {
+        name: validName,
+        scope,
+        allow: cleanAllow,
+        updatedAt,
+        hint: 'encrypted (AES-256-GCM)',
+      };
+    });
   }
 
   async deleteSecret(name: string, scope: SecretScope = this.workspaceRoot ? 'workspace' : 'global'): Promise<boolean> {
-    const validName = assertValidVarName(name);
-    const path = secretVaultPath(scope, this.workspaceRoot, this.env);
-    const vault = readVaultSync(path, { strict: true });
-    if (!(validName in vault.secrets)) return false;
-    delete vault.secrets[validName];
-    await writeVault(path, vault);
-    this.invalidateRedactionCache();
-    if (this.registeredCup && !this.listSecrets().some(s => s.name === validName)) {
-      this.registeredCup.unregister(`secret:${validName}`);
-    }
-    return true;
+    return this.enqueueWrite(async () => {
+      const validName = assertValidVarName(name);
+      const path = secretVaultPath(scope, this.workspaceRoot, this.env);
+      const vault = readVaultSync(path, { strict: true });
+      if (!(validName in vault.secrets)) return false;
+      delete vault.secrets[validName];
+      await writeVault(path, vault);
+      this.invalidateRedactionCache();
+      if (this.registeredCup && !this.listSecrets().some(s => s.name === validName)) {
+        this.registeredCup.unregister(`secret:${validName}`);
+      }
+      return true;
+    });
   }
 
   listSecrets(): SecretMetadata[] {
@@ -426,36 +474,47 @@ export class SecretManager {
     return this.redactionCache?.maxLen ?? 0;
   }
 
+  /** Snapshot decrypted secret values once for high-throughput streaming redaction (zero statSync per chunk). */
+  createRedactor(): { redact: (text: string) => string; maxLen: number } {
+    const entries = this.allSecretValuesForRedaction();
+    const maxLen = this.redactionCache?.maxLen ?? 0;
+    if (entries.length === 0) {
+      return { redact: (text: string) => text, maxLen: 0 };
+    }
+    return {
+      redact: (text: string) => applyRedactionEntries(text, entries),
+      maxLen,
+    };
+  }
+
   /** Scrub any stored secret value out of tool observations, stdout, or stderr before returning to the model. */
   redactText(text: string): string {
     if (!text) return text;
-    let output = text;
-    for (const { name, value } of this.allSecretValuesForRedaction()) {
-      if (output.includes(value)) {
-        output = output.split(value).join(`[REDACTED:SECRET:${name}]`);
-      }
-    }
-    return output;
+    return applyRedactionEntries(text, this.allSecretValuesForRedaction());
   }
 
   // ---- Plain (non-secret) variables ----
 
   async setVar(name: string, value: string, scope: SecretScope = this.workspaceRoot ? 'workspace' : 'global'): Promise<void> {
-    const validName = assertSafeVarName(name);
-    const path = varStorePath(scope, this.workspaceRoot, this.env);
-    const vars = readVarsSync(path);
-    vars[validName] = value;
-    await writeVars(path, vars);
+    return this.enqueueWrite(async () => {
+      const validName = assertSafeVarName(name);
+      const path = varStorePath(scope, this.workspaceRoot, this.env);
+      const vars = readVarsSync(path);
+      vars[validName] = value;
+      await writeVars(path, vars);
+    });
   }
 
   async deleteVar(name: string, scope: SecretScope = this.workspaceRoot ? 'workspace' : 'global'): Promise<boolean> {
-    const validName = assertValidVarName(name);
-    const path = varStorePath(scope, this.workspaceRoot, this.env);
-    const vars = readVarsSync(path);
-    if (!(validName in vars)) return false;
-    delete vars[validName];
-    await writeVars(path, vars);
-    return true;
+    return this.enqueueWrite(async () => {
+      const validName = assertValidVarName(name);
+      const path = varStorePath(scope, this.workspaceRoot, this.env);
+      const vars = readVarsSync(path);
+      if (!(validName in vars)) return false;
+      delete vars[validName];
+      await writeVars(path, vars);
+      return true;
+    });
   }
 
   listVars(): Array<{ name: string; value: string; scope: SecretScope }> {

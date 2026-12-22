@@ -301,6 +301,7 @@ export interface SessionReverseResultDto {
   ok: boolean;
   sessionId: string;
   reversed: ReceiptDto[];
+  reversedReceiptIds?: string[];
   conflicts: Array<{
     receiptId: string;
     path?: string;
