@@ -404,4 +404,60 @@ test('harness.subagent.run supports 1-step inline creation with prompt + allow a
   }
 });
 
+test('harness.subagent.run defaults ephemeral inline subagents to low reasoningEffort and respects explicit override', async () => {
+  const workspace = await tmpWorkspace();
+  const store = openGrantboundStore(workspace);
+  try {
+    const { grantbound, coder, runtime } = createHarnessCup(workspace, { store, approvalMode: 'autonomous' });
+    const observedEfforts: Array<string | undefined> = [];
+
+    const makeModel = (effort?: string) => ({
+      withReasoningEffort(nextEffort: string) {
+        return makeModel(nextEffort);
+      },
+      async complete() {
+        observedEfforts.push(effort);
+        return { text: `done(${effort ?? 'default'})`, toolCalls: [] };
+      },
+    });
+    runtime.model = makeModel();
+
+    // Ephemeral inline subagent without explicit reasoningEffort -> defaults to 'low'
+    const r1 = await grantbound.executeWithResult({
+      subject: coder,
+      capability: 'harness.subagent.run',
+      input: {
+        name: 'ephem-low',
+        prompt: 'Concise worker.',
+        allow: ['workspace.read'],
+        goal: 'Quick summary',
+      },
+      purpose: 'coding',
+      context: { purpose: 'coding', channel: 'cli' },
+    });
+    assert.equal(r1.receipt.status, 'succeeded');
+
+    // Explicit reasoningEffort: 'high' overrides default
+    const r2 = await grantbound.executeWithResult({
+      subject: coder,
+      capability: 'harness.subagent.run',
+      input: {
+        name: 'ephem-high',
+        prompt: 'Deep reviewer.',
+        allow: ['workspace.read'],
+        reasoningEffort: 'high',
+        goal: 'Deep audit',
+      },
+      purpose: 'coding',
+      context: { purpose: 'coding', channel: 'cli' },
+    });
+    assert.equal(r2.receipt.status, 'succeeded');
+
+    assert.deepEqual(observedEfforts, ['low', 'high']);
+  } finally {
+    store.close();
+  }
+});
+
+
 

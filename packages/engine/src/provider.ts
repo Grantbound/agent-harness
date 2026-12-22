@@ -34,6 +34,7 @@ export interface StreamOptions {
 export interface LanguageModel {
   complete(messages: ChatMessage[], tools: ToolSpec[], signal?: AbortSignal): Promise<AssistantTurn>;
   stream?(messages: ChatMessage[], tools: ToolSpec[], options?: StreamOptions): Promise<AssistantTurn>;
+  withReasoningEffort?(effort: string): LanguageModel;
 }
 
 interface OpenAiToolCall {
@@ -189,6 +190,10 @@ export class OpenAiCompatibleModel implements LanguageModel {
       maxTokens?: number;
     },
   ) {}
+
+  withReasoningEffort(effort: string): LanguageModel {
+    return new OpenAiCompatibleModel({ ...this.options, reasoningEffort: effort });
+  }
 
   async complete(messages: ChatMessage[], tools: ToolSpec[], signal?: AbortSignal): Promise<AssistantTurn> {
     const url = `${this.options.baseUrl.replace(/\/$/, '')}/chat/completions`;

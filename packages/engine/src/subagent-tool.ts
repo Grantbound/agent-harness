@@ -187,6 +187,8 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
       const goal = str(rec, 'goal').trim();
       const inlinePrompt = str(rec, 'prompt').trim();
       const persistInline = rec.persist === true;
+      const rawEffort = str(rec, 'reasoningEffort').trim().toLowerCase();
+      const explicitEffort = rawEffort === 'low' || rawEffort === 'medium' || rawEffort === 'high' ? rawEffort : undefined;
       if (!name) throw new Error('SUBAGENT_NAME_REQUIRED');
       if (!goal) throw new Error('SUBAGENT_GOAL_REQUIRED');
       const grantbound = runtime.grantbound;
@@ -265,6 +267,10 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
         } catch { /* ignore */ }
         return '';
       };
+      // Default subagent workers to 'low' reasoning effort unless explicitly overridden programmatically
+      // or via GRANTBOUND_SUBAGENT_REASONING_EFFORT (e.g. 'default', 'medium', 'high').
+      const envEffort = (process.env.GRANTBOUND_SUBAGENT_REASONING_EFFORT ?? '').trim().toLowerCase();
+      const reasoningEffort = explicitEffort ?? (envEffort || 'low');
       emitSubProgress(`[${name}] starting subagent run…\n`, 'status');
       const result = await runNamedSubagent({
         workspace,
@@ -278,6 +284,7 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
         secrets: runtime.secrets,
         maxTurns,
         inlineSpec,
+        reasoningEffort,
         parentSessionId: ctxSessionId ?? (typeof context.requestId === 'string' ? context.requestId : undefined),
         initialProvenance: context.provenance,
         callbacks: {

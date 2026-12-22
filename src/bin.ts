@@ -20,8 +20,6 @@ import {
   type SecretScope,
   type UserConfig,
 } from '@grantbound/harness-engine';
-import { HarnessSessionController, startHarnessServer } from '@grantbound/harness-server';
-import { runHarnessTui } from '@grantbound/harness-tui';
 
 declare const __GRANTBOUND_PKG_VERSION__: string | undefined;
 
@@ -550,6 +548,7 @@ if (verb === 'serve' || verb === 'ui') {
     : (optionalFlag('--token') ?? process.env.GRANTBOUND_SERVER_TOKEN ?? randomBytes(24).toString('hex'));
   const staticDir = resolveGuiDistDir();
 
+  const { HarnessSessionController, startHarnessServer } = await import('@grantbound/harness-server');
   const controller = await HarnessSessionController.create({
     workspaceDir,
     approvalMode: mode,
@@ -578,6 +577,7 @@ if (verb === 'serve' || verb === 'ui') {
   const userCfg = await loadUserConfig();
   const workspaceDir = flagValue('--workspace', flagValue('-C', process.cwd()));
   const mode = flagValue('--mode', userCfg.approvalMode ?? 'ask') as ApprovalMode;
+  const { runHarnessTui } = await import('@grantbound/harness-tui');
   await runHarnessTui({ workspaceDir, approvalMode: mode, osSandbox: userCfg.osSandbox ?? 'auto' });
   process.exit(0);
 } else if (verb === '-p' || verb === '--print') {

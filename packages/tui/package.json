@@ -24,7 +24,7 @@
     "check": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@grantbound/core": "git+https://github.com/Grantbound/grantbound.git#a8ac10e8e003180bddf2e5cac28e17a71dcbfced",
+    "@grantbound/core": "git+https://github.com/Grantbound/grantbound.git#648b2c26a7b1918022be31914a1ca2224b9b0598",
     "@grantbound/harness-engine": "*",
     "@grantbound/harness-server": "*",
     "ink": "^5.1.0",

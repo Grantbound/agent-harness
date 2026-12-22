@@ -39,6 +39,8 @@ export async function runNamedSubagent(options: {
   signal?: AbortSignal;
   /** Optional ephemeral spec + prompt so 1-step inline subagents run without polluting .harness/agents/. */
   inlineSpec?: { spec: SubagentSpec; prompt: string };
+  /** Optional reasoning effort tier ('low' | 'medium' | 'high') to curb subagent thinking-token overhead. */
+  reasoningEffort?: string;
 }): Promise<RunNamedSubagentResult> {
   await ensureHarnessLayout(options.workspace);
   const { spec, prompt } = options.inlineSpec ?? await loadSubagent(options.workspace, options.name);
@@ -105,7 +107,10 @@ export async function runNamedSubagent(options: {
     state.prompt = prompt;
     const session = new SessionLog(options.workspace, childSessionId, options.store, sub.id);
     const maxTurns = Math.max(1, Math.min(options.maxTurns ?? DEFAULT_MAX_TURNS, DEFAULT_MAX_TURNS));
-    const effectiveModel = spec.model ? (createModel({ model: spec.model }) ?? options.model) : options.model;
+    const baseModel = spec.model ? (createModel({ model: spec.model }) ?? options.model) : options.model;
+    const effectiveModel = options.reasoningEffort && typeof baseModel.withReasoningEffort === 'function'
+      ? baseModel.withReasoningEffort(options.reasoningEffort)
+      : baseModel;
     const result = await runAgentLoop({
       grantbound: options.grantbound,
       coder: sub,

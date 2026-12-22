@@ -191,7 +191,7 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
       },
     }),
     capabilityBase('workspace.edit', {
-      description: 'Replace one exact occurrence of oldString with newString in a file. CRITICAL: oldString must match the current file text verbatim (including whitespace) and be unique. ALWAYS call workspace.read first to verify the exact text before editing.',
+      description: 'Replace exact unique text in a file. Pass either (oldString, newString) for one edit or an atomic `edits` array of `{ oldString, newString }` hunks for multiple edits in a single turn. oldString must match the file text verbatim and be unique.',
       risk: 'medium',
       sideEffects: ['filesystem_write'],
       reversibility: 'reversible',
@@ -199,11 +199,23 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
       uiHints: { label: 'Edit File', group: 'workspace', previewFormat: 'diff' },
       inputSchema: {
         type: 'object',
-        required: ['path', 'oldString', 'newString'],
+        required: ['path'],
         properties: {
           path: { type: 'string', description: 'Workspace-relative path to the file to edit.' },
-          oldString: { type: 'string', description: 'Exact text to find, matched verbatim; must be unique in the file.' },
+          oldString: { type: 'string', description: 'Exact text to find (for single-hunk edit), matched verbatim; must be unique in the file.' },
           newString: { type: 'string', description: 'Replacement text for the single matched occurrence.' },
+          edits: {
+            type: 'array',
+            description: 'Optional list of sequential `{ oldString, newString }` replacements applied atomically in one turn.',
+            items: {
+              type: 'object',
+              required: ['oldString', 'newString'],
+              properties: {
+                oldString: { type: 'string' },
+                newString: { type: 'string' },
+              },
+            },
+          },
         },
       },
       handler: async (input: unknown, context: ExecutionContext) => {
@@ -219,7 +231,15 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
         }
         let res: { path: string; replacements: number };
         try {
-          res = await workspace.editText(path, str(rec, 'oldString'), str(rec, 'newString'));
+          if (Array.isArray(rec.edits) && rec.edits.length > 0) {
+            const batch = (rec.edits as unknown[]).map(item => {
+              const e = asRecord(item);
+              return { oldString: str(e, 'oldString'), newString: str(e, 'newString') };
+            });
+            res = await workspace.editTextBatch(path, batch);
+          } else {
+            res = await workspace.editText(path, str(rec, 'oldString'), str(rec, 'newString'));
+          }
         } catch (err) {
           await runtime?.checkpoints?.remove(context.requestId);
           throw err;

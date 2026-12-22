@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type {
   ActorType,
   AuthorizedCapability,
@@ -218,6 +219,8 @@ export async function runAgentLoop(options: {
   const provenanceKey = () => [...sessionProvenance].sort().join(',');
   const usage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
   const unlockedDeferredTools = new Set<string>(options.initialActiveTools ?? []);
+  const dynamicUnlockedCaps = new Set<string>();
+  const recentReads = new Map<string, { turn: number; msgIndex: number; hash: string }>();
   const deferredApprovals: DeferredApprovalCall[] = [];
 
   // Register approval callback so in-process subagents spawned during this session inherit human approval prompts
@@ -242,7 +245,9 @@ export async function runAgentLoop(options: {
         goal,
         context: ctx,
       });
-      const visibleCaps = filterCapabilities ? view.capabilities.filter(filterCapabilities) : view.capabilities;
+      const visibleCaps = filterCapabilities
+        ? view.capabilities.filter(cap => filterCapabilities(cap) || dynamicUnlockedCaps.has(cap.id))
+        : view.capabilities;
       const byId = new Map<string, AuthorizedCapability>();
       const availableTokens = new Map<string, string>();
       for (const cap of visibleCaps) {
@@ -267,7 +272,16 @@ export async function runAgentLoop(options: {
         const activeList = allTools.filter((t, idx) => idx < Math.min(12, toolDeferralThreshold) || unlockedDeferredTools.has(t.name));
         tools = [searchTool, ...activeList];
       }
-      return { view, byId, availableTokens, allTools, tools, provenanceKey: pKey, contextGuard: Boolean(ctx.externalInputGuardrail) };
+      return {
+        view,
+        byId,
+        availableTokens,
+        allTools,
+        tools,
+        provenanceKey: pKey,
+        contextGuard: Boolean(ctx.externalInputGuardrail),
+        unlockedCapsCount: dynamicUnlockedCaps.size,
+      };
     };
 
     let projectedView = await projectView();
@@ -277,6 +291,7 @@ export async function runAgentLoop(options: {
         projectedView.view.policyVersion !== grantbound.policy.version()
         || projectedView.provenanceKey !== provenanceKey()
         || projectedView.contextGuard !== ctxGuard
+        || projectedView.unlockedCapsCount !== dynamicUnlockedCaps.size
       ) {
         projectedView = await projectView();
       }
@@ -332,6 +347,9 @@ export async function runAgentLoop(options: {
         messages,
         compactionMaxTokens ? { maxTokens: compactionMaxTokens } : undefined,
       );
+      if (compacted.compacted || compacted.messages !== messages) {
+        recentReads.clear();
+      }
       if (compacted.compacted) {
         messages.splice(0, messages.length, ...compacted.messages);
         const summaryMsg = compacted.messages[2]?.content ?? '';
@@ -475,26 +493,31 @@ export async function runAgentLoop(options: {
           continue;
         }
 
-        // Group contiguous read-only tool calls (2+) or distinct harness.subagent.run calls (2+) to run concurrently
+        // Group contiguous read-only calls + distinct harness.subagent.run calls to run concurrently.
+        // Keep filesystem writes sequential so receipt order and checkpoint eviction/LIFO stay deterministic.
         const batch: ToolCall[] = [firstCall];
-        if (await isParallelSafeReadOnly(firstCall)) {
-          while (i + batch.length < turnToolCalls.length && (await isParallelSafeReadOnly(turnToolCalls[i + batch.length]!))) {
-            batch.push(turnToolCalls[i + batch.length]!);
-          }
-        } else {
-          const firstSub = await isParallelSafeSubagentRun(firstCall);
-          if (firstSub) {
-            const seenSubagents = new Set<string>([firstSub]);
-            while (i + batch.length < turnToolCalls.length) {
-              const nextSub = await isParallelSafeSubagentRun(turnToolCalls[i + batch.length]!);
-              if (!nextSub || seenSubagents.has(nextSub)) break;
-              seenSubagents.add(nextSub);
-              batch.push(turnToolCalls[i + batch.length]!);
+        const firstIsReadOnly = await isParallelSafeReadOnly(firstCall);
+        const firstSub = firstIsReadOnly ? null : await isParallelSafeSubagentRun(firstCall);
+        if (firstIsReadOnly || firstSub) {
+          const seenSubagents = new Set<string>(firstSub ? [firstSub] : []);
+          while (i + batch.length < turnToolCalls.length) {
+            const candidate = turnToolCalls[i + batch.length]!;
+            if (await isParallelSafeReadOnly(candidate)) {
+              batch.push(candidate);
+              continue;
             }
+            const nextSub = await isParallelSafeSubagentRun(candidate);
+            if (nextSub && !seenSubagents.has(nextSub)) {
+              seenSubagents.add(nextSub);
+              batch.push(candidate);
+              continue;
+            }
+            break;
           }
         }
         i += batch.length;
 
+        const msgCountBeforeBatch = messages.length;
         let batchResults: Array<{ call: ToolCall; failed: boolean; deferred?: DeferredApprovalCall }>;
         if (batch.length > 1) {
           const perCallMessages: ChatMessage[][] = batch.map(() => []);
@@ -553,6 +576,67 @@ export async function runAgentLoop(options: {
           batchResults = [{ call, failed: outcome.failed, deferred: outcome.deferred }];
         }
 
+        // Maintain per-session unchanged-file read deduplication cache
+        for (const { call, failed } of batchResults) {
+          if (
+            call.name === 'workspace.bash'
+            || call.name === 'workspace.exec'
+            || call.name === 'harness.subagent.run'
+            || call.name === 'workspace.revert'
+          ) {
+            recentReads.clear();
+          } else if (call.name === 'workspace.write' || call.name === 'workspace.edit') {
+            const parsed = parseArgs(call.arguments);
+            const rawPath = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>).path : undefined;
+            if (typeof rawPath === 'string' && rawPath.trim()) {
+              try {
+                recentReads.delete(workspace.resolvePath(rawPath.trim()));
+              } catch {
+                recentReads.clear();
+              }
+            } else {
+              recentReads.clear();
+            }
+          } else if (call.name === 'workspace.read' && !failed) {
+            const parsed = parseArgs(call.arguments);
+            const rawPath = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>).path : undefined;
+            if (typeof rawPath === 'string' && rawPath.trim()) {
+              let normPath: string | undefined;
+              try {
+                normPath = workspace.resolvePath(rawPath.trim());
+              } catch {
+                normPath = undefined;
+              }
+              if (normPath) {
+                for (let mIdx = msgCountBeforeBatch; mIdx < messages.length; mIdx++) {
+                  const m = messages[mIdx];
+                  if (m?.role === 'tool' && m.toolCallId === call.id) {
+                    if (m.content.length > 200) {
+                      const hash = createHash('sha256').update(m.content, 'utf8').digest('hex');
+                      const prev = recentReads.get(normPath);
+                      if (
+                        prev
+                        && prev.hash === hash
+                        && messages[prev.msgIndex]?.role === 'tool'
+                        && !messages[prev.msgIndex]!.content.startsWith('Old tool output:')
+                      ) {
+                        m.content = JSON.stringify({
+                          path: rawPath.trim(),
+                          unchangedSinceTurn: prev.turn,
+                          note: 'Unchanged since earlier read; content is already in context above.',
+                        });
+                      } else {
+                        recentReads.set(normPath, { turn, msgIndex: mIdx, hash });
+                      }
+                    }
+                    break;
+                  }
+                }
+              }
+            }
+          }
+        }
+
         for (const { call, failed, deferred } of batchResults) {
           if (deferred) {
             deferredApprovals.push(deferred);
@@ -577,6 +661,17 @@ export async function runAgentLoop(options: {
           } else {
             consecutiveFailures = 0;
             lastFailureSignature = '';
+          }
+        }
+      }
+
+      // Dynamically unlock harness.artifact.read once any truncated observation creates an artifact
+      if (!dynamicUnlockedCaps.has('harness.artifact.read')) {
+        for (let mIdx = msgCountBeforeTools; mIdx < messages.length; mIdx++) {
+          const m = messages[mIdx];
+          if (m?.role === 'tool' && /\.harness[/\\]artifacts[/\\]/.test(m.content)) {
+            dynamicUnlockedCaps.add('harness.artifact.read');
+            break;
           }
         }
       }

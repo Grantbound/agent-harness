@@ -86,12 +86,35 @@ export function buildSystemPrompt(
     : '';
   const progressPreview = formatProgressTail(state.progress);
   const memoryPreview = formatMemoryPreview(state.memory);
+  // Keep invariant instructions at the top so consecutive runs and parallel subagents share
+  // the longest possible static prefix for provider-side KV prompt caching.
   const sections = [
     state.prompt.trim() || 'You are a coding agent.',
     '',
+    '## Tool rules',
+    'Use workspace.* tools for files and commands. Prefer workspace.edit (supports single oldString/newString or multi-hunk `edits` array) for surgical changes; use workspace.write when creating or rewriting a whole file.',
+    'Batch independent read/search/write/edit tool calls in the same turn to minimize round-trips. Do not re-read files you just wrote or already read in this session unless modified externally.',
+    'Do not invoke `npx` for uninstalled packages or write duplicate throwaway scripts to test trivial single-file edits; when iterating on a single module, run its targeted test file first, and do not claim tests pass unless you ran them and saw them succeed.',
+    'Only call `harness.memory.*` tools when the user explicitly requests memory/progress updates or when persisted memory is truncated; do not perform unprompted end-of-task memory or progress bookkeeping.',
+    'Large outputs may be truncated to `.harness/artifacts/<name>.txt`; call `harness.artifact.read` if needed.',
+  ];
+  if (isSubagent) {
+    sections.push(
+      'You are a focused specialist subagent. Work ONLY inside your assigned files/directory—do not read unrelated sibling services or run workspace-wide test suites. Emit ALL new-file `workspace.write` calls for your directory in a SINGLE turn rather than one file per turn, run ONLY your assigned directory test command once, and return a concise 2-5 line summary of exact root causes and changes.',
+    );
+  } else {
+    sections.push(
+      '',
+      '## Subagents',
+      'You can create reusable subagents with `harness.subagent.create` or spawn ephemeral specialists in 1 step via `harness.subagent.run` (pass inline `prompt` and `allow`; set `persist: true` only when creating a reusable persona; multiple `harness.subagent.run` calls for distinct names in the same turn run in parallel, and read-only subagents can run alongside disjoint local tool calls). Do not nest `harness subagent run` inside workspace.bash.',
+      'Use a SINGLE parallel wave of subagents when optimal: when debugging, auditing, or refactoring 3+ existing independent directories/services/packages with separate tests (so each worker keeps a small focused context and fixes/verifies concurrently), or when the user explicitly requests subagents or an isolated review. Do NOT read all services yourself first—inspect the top-level layout, spawn 1 worker per independent directory in parallel (with `allow` including `workspace.bash` if it needs to run its own tests), then run final verification once. For greenfield boilerplate scaffolding or tightly coupled single-app builds without explicit subagent isolation requirements, prefer batching `workspace.write` calls directly in one cache-warm context.',
+    );
+  }
+  sections.push(
+    '',
     '## Workspace',
     `${workspaceRoot} (${process.platform}, Node ${process.version})`,
-  ];
+  );
   if (agents) {
     sections.push('', '## AGENTS.md', agents);
   }
@@ -103,25 +126,6 @@ export function buildSystemPrompt(
       '',
       '## Sub-agent specs',
       formatCappedCatalog(skillCatalogText(state.subagents), SUBAGENT_CATALOG_CHAR_CAP, state.subagents.length),
-    );
-  }
-  sections.push(
-    '',
-    '## Tool rules',
-    'Use workspace.* tools for files and commands. Prefer workspace.edit for surgical changes; use workspace.write when rewriting a whole file.',
-    'Batch independent read/search/edit tool calls in the same turn to minimize round-trips. Do not re-read files you just wrote or already read in this session unless modified externally.',
-    'Do not invoke `npx` for uninstalled packages or write duplicate throwaway scripts to test trivial single-file edits; when iterating on a single module, run its targeted test file first, and do not claim tests pass unless you ran them and saw them succeed.',
-    'Only call `harness.memory.*` tools when the user explicitly requests memory/progress updates or when persisted memory is truncated; do not perform unprompted end-of-task memory or progress bookkeeping.',
-    'Large outputs may be truncated to `.harness/artifacts/<name>.txt`; call `harness.artifact.read` if needed.',
-  );
-  if (isSubagent) {
-    sections.push('You are a focused specialist subagent. Work ONLY inside your assigned files/directory, verify your assigned test command once, and return a concise 2-5 line summary of exact root causes and changes.');
-  } else {
-    sections.push(
-      '',
-      '## Subagents',
-      'You can create reusable subagents with `harness.subagent.create` or spawn ephemeral specialists in 1 step via `harness.subagent.run` (pass inline `prompt` and `allow`; set `persist: true` only when creating a reusable persona; multiple `harness.subagent.run` calls for distinct names in the same turn run in parallel). Do not nest `harness subagent run` inside workspace.bash.',
-      'Use a SINGLE parallel wave of subagents when optimal: when the task spans 3+ independent directories/services/packages with separate tests or audits (so each worker keeps a small focused context, fixes/verifies its own directory concurrently, and returns a concise summary), or when the user requests subagents or an isolated review. Do NOT read all services yourself first—inspect the top-level layout, spawn 1 worker per independent directory in parallel (with `allow` including `workspace.bash` if it needs to run its own tests), then run final verification and synthesize once. For small or tightly coupled single-app builds, work directly in one cache-warm context.',
     );
   }
   if (memoryPreview) {

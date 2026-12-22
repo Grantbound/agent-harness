@@ -2115,6 +2115,8 @@ export class HarnessSessionController {
         const hasFeatures = Array.isArray(state.featureList) && state.featureList.length > 0;
         const mentionsMemory = /\b(memory|progress|remember|persist)\b/i.test(options.prompt);
         const mentionsAudit = /\b(audit|receipt|receipts|history|checkpoint|checkpoints|undo|revert|verify|chain|grantbound\.db)\b/i.test(options.prompt);
+        const mentionsSubagentCreate = /\b(subagent|sub-agent|specialist|persona|reusable agent)\b/i.test(options.prompt);
+        const mentionsArtifact = /\bartifact/i.test(options.prompt);
         const filterCapabilities = (cap: { id: string }): boolean => {
           if (cap.id === 'workspace.revert') return false;
           if (cap.id === 'harness.skill.read' && state.skills.length === 0) return false;
@@ -2125,6 +2127,8 @@ export class HarnessSessionController {
           if ((cap.id === 'harness.memory.write_json' || cap.id === 'harness.memory.append_progress') && !mentionsMemory) {
             return false;
           }
+          if (cap.id === 'harness.subagent.create' && !mentionsSubagentCreate) return false;
+          if (cap.id === 'harness.artifact.read' && !mentionsArtifact) return false;
           if (cap.id === 'harness.audit.query' && !mentionsAudit) return false;
           return true;
         };

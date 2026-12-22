@@ -80,3 +80,20 @@ test('maskObservations preserves small tool outputs when minCharsToMask is set',
   assert.equal(tools[2]?.content, 'latest output');
 });
 
+test('system prompt orders static rules before dynamic workspace/AGENTS/progress sections', () => {
+  const prompt = buildSystemPrompt(state, '/tmp/ws', 'implement feature');
+  const rulesIdx = prompt.indexOf('## Tool rules');
+  const workspaceIdx = prompt.indexOf('## Workspace');
+  const agentsIdx = prompt.indexOf('## AGENTS.md');
+  const progressIdx = prompt.indexOf('## Progress');
+  const goalIdx = prompt.indexOf('## Goal');
+  assert.ok(rulesIdx >= 0 && workspaceIdx > rulesIdx, 'Tool rules should precede Workspace');
+  assert.ok(agentsIdx > workspaceIdx, 'AGENTS.md should follow Workspace');
+  assert.ok(progressIdx > agentsIdx, 'Progress should follow AGENTS.md');
+  assert.ok(goalIdx > progressIdx, 'Goal should follow Progress');
+
+  const subPrompt = buildSystemPrompt(state, '/tmp/ws', 'sub goal', { isSubagent: true });
+  assert.match(subPrompt, /Emit ALL new-file `workspace\.write` calls for your directory in a SINGLE turn/i);
+});
+
+

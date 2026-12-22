@@ -37,3 +37,25 @@ test('edit fails when the old string is missing', async () => {
   await writeFile(join(ws.root, 'n.txt'), 'hello', 'utf8');
   await assert.rejects(ws.editText('n.txt', 'missing', 'x'), /OLD_STRING_NOT_FOUND/);
 });
+
+test('editTextBatch applies multiple hunks atomically and rolls back on failure', async () => {
+  const ws = await tempWorkspace();
+  await ws.writeText('batch.txt', 'alpha = 1\nbeta = 2\ngamma = 3\n');
+  const ok = await ws.editTextBatch('batch.txt', [
+    { oldString: 'alpha = 1', newString: 'alpha = 10' },
+    { oldString: 'gamma = 3', newString: 'gamma = 30' },
+  ]);
+  assert.equal(ok.replacements, 2);
+  assert.equal(await ws.readText('batch.txt'), 'alpha = 10\nbeta = 2\ngamma = 30\n');
+
+  // If the second hunk fails, the first hunk must not be persisted to disk
+  await assert.rejects(
+    ws.editTextBatch('batch.txt', [
+      { oldString: 'alpha = 10', newString: 'alpha = 999' },
+      { oldString: 'nonexistent', newString: 'boom' },
+    ]),
+    /OLD_STRING_NOT_FOUND/,
+  );
+  assert.equal(await ws.readText('batch.txt'), 'alpha = 10\nbeta = 2\ngamma = 30\n');
+});
+

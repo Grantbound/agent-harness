@@ -280,6 +280,8 @@ export async function runCli(argv: string[], write: (text: string) => void = tex
     const hasFeatures = Array.isArray(state.featureList) && state.featureList.length > 0;
     const mentionsMemory = /\b(memory|progress|remember|persist)\b/i.test(goalPrompt);
     const mentionsAudit = /\b(audit|receipt|receipts|history|checkpoint|checkpoints|undo|revert|verify|chain|grantbound\.db)\b/i.test(goalPrompt);
+    const mentionsSubagentCreate = /\b(subagent|sub-agent|specialist|persona|reusable agent)\b/i.test(goalPrompt);
+    const mentionsArtifact = /\bartifact/i.test(goalPrompt);
     const filterCapabilities = allToolsFlag
       ? undefined
       : (cap: { id: string }): boolean => {
@@ -294,6 +296,8 @@ export async function runCli(argv: string[], write: (text: string) => void = tex
           if ((cap.id === 'harness.memory.write_json' || cap.id === 'harness.memory.append_progress') && !mentionsMemory) {
             return false;
           }
+          if (cap.id === 'harness.subagent.create' && !mentionsSubagentCreate) return false;
+          if (cap.id === 'harness.artifact.read' && !mentionsArtifact) return false;
           if (cap.id === 'harness.audit.query' && !mentionsAudit) return false;
           return true;
         };

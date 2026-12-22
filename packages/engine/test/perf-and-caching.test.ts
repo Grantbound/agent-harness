@@ -246,3 +246,279 @@ test('buildBwrapArgs mounts --tmpfs /tmp before --bind workspace.root and masks 
   }
 });
 
+test('runAgentLoop runs mixed read-only tools and distinct subagent runs concurrently', async () => {
+  const dir = join(tmpdir(), `gb-par-mixed-${randomUUID()}`);
+  await mkdir(dir, { recursive: true });
+  try {
+    const workspace = new Workspace(dir);
+    const gb = createGrantbound();
+    const coder = subject('agent:coder', { type: 'agent' });
+
+    let inFlight = 0;
+    let peakMixed = 0;
+
+    gb.register(
+      defineCapability({
+        id: 'test.read',
+        operation: 'execute',
+        version: '1.0',
+        sensitivity: 'confidential',
+        schema: { type: 'object' },
+        outputSchema: { type: 'object' },
+        idempotency: 'none',
+        reversibility: 'reversible',
+        risk: 'low',
+        description: 'Read tool',
+        inputSchema: { type: 'object', properties: { n: { type: 'number' } } },
+        confirmation: 'none',
+        sideEffects: [],
+        handler: async (input: unknown) => {
+          inFlight += 1;
+          peakMixed = Math.max(peakMixed, inFlight);
+          await new Promise(r => setTimeout(r, 35));
+          inFlight -= 1;
+          return { ok: true, input };
+        },
+      }),
+    );
+    gb.register(
+      defineCapability({
+        id: 'harness.subagent.run',
+        operation: 'execute',
+        version: '1.0',
+        sensitivity: 'confidential',
+        schema: { type: 'object' },
+        outputSchema: { type: 'object' },
+        idempotency: 'none',
+        reversibility: 'irreversible',
+        risk: 'medium',
+        description: 'Subagent run',
+        inputSchema: { type: 'object', required: ['name'], properties: { name: { type: 'string' } } },
+        confirmation: 'none',
+        sideEffects: ['subagent_execution'],
+        handler: async (input: unknown) => {
+          inFlight += 1;
+          peakMixed = Math.max(peakMixed, inFlight);
+          await new Promise(r => setTimeout(r, 35));
+          inFlight -= 1;
+          return { name: (input as { name: string }).name, text: 'ok' };
+        },
+      }),
+    );
+    gb.policy.allow({
+      id: 'allow-mixed',
+      principal: { id: 'agent:coder' },
+      operation: 'execute',
+      resource: { id: '*' },
+      priority: 10,
+    });
+
+    let turn = 0;
+    const model: LanguageModel = {
+      async complete() {
+        turn += 1;
+        if (turn === 1) {
+          return {
+            text: '',
+            toolCalls: [
+              { id: 'r1', name: 'test.read', arguments: JSON.stringify({ n: 1 }) },
+              { id: 'sub1', name: 'harness.subagent.run', arguments: JSON.stringify({ name: 'worker-a' }) },
+              { id: 'sub2', name: 'harness.subagent.run', arguments: JSON.stringify({ name: 'worker-b' }) },
+            ],
+          };
+        }
+        return { text: 'done', toolCalls: [] };
+      },
+    };
+
+    const session = new SessionLog(workspace, 'par-mixed-test');
+    const state: HarnessState = { prompt: 'Test.', progress: '', memory: {}, featureList: [], skills: [], subagents: [], agentsMd: '' };
+    const res = await runAgentLoop({ grantbound: gb, coder, workspace, state, model, goal: 'Run mixed batch', maxTurns: 4, session });
+    assert.equal(res.stopReason, 'model_halt');
+    assert.ok(peakMixed >= 3, `Expected read + 2 distinct subagents to run in parallel (peakMixed=${peakMixed})`);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('runAgentLoop deduplicates unchanged workspace.read observations and invalidates on edit', async () => {
+  const dir = join(tmpdir(), `gb-read-dedup-${randomUUID()}`);
+  await mkdir(dir, { recursive: true });
+  try {
+    const workspace = new Workspace(dir);
+    const body = 'export const value = 1;\n' + '// filler line\n'.repeat(30);
+    await workspace.writeText('src.ts', body);
+
+    const gb = createGrantbound();
+    const coder = subject('agent:coder', { type: 'agent' });
+    gb.register(
+      defineCapability({
+        id: 'workspace.read',
+        operation: 'execute',
+        version: '1.0',
+        sensitivity: 'confidential',
+        schema: { type: 'object' },
+        outputSchema: { type: 'object' },
+        idempotency: 'none',
+        reversibility: 'reversible',
+        risk: 'low',
+        description: 'Read file',
+        inputSchema: { type: 'object', required: ['path'], properties: { path: { type: 'string' } } },
+        confirmation: 'none',
+        sideEffects: [],
+        handler: async (input: unknown) => {
+          const { path } = input as { path: string };
+          return { path, content: await workspace.readText(path) };
+        },
+      }),
+    );
+    gb.register(
+      defineCapability({
+        id: 'workspace.edit',
+        operation: 'execute',
+        version: '1.0',
+        sensitivity: 'confidential',
+        schema: { type: 'object' },
+        outputSchema: { type: 'object' },
+        idempotency: 'none',
+        reversibility: 'reversible',
+        risk: 'medium',
+        description: 'Edit file',
+        inputSchema: { type: 'object', required: ['path', 'oldString', 'newString'], properties: { path: { type: 'string' }, oldString: { type: 'string' }, newString: { type: 'string' } } },
+        confirmation: 'none',
+        sideEffects: ['filesystem_write'],
+        handler: async (input: unknown) => {
+          const { path, oldString, newString } = input as { path: string; oldString: string; newString: string };
+          return workspace.editText(path, oldString, newString);
+        },
+      }),
+    );
+    gb.policy.allow({
+      id: 'allow-read-edit',
+      principal: { id: 'agent:coder' },
+      operation: 'execute',
+      resource: { id: '*' },
+      priority: 10,
+    });
+
+    let turn = 0;
+    const seenToolContents: string[] = [];
+    const model: LanguageModel = {
+      async complete(messages) {
+        turn += 1;
+        const lastTool = [...messages].reverse().find(m => m.role === 'tool');
+        if (lastTool) seenToolContents.push(lastTool.content);
+        if (turn === 1) {
+          return { text: '', toolCalls: [{ id: 'r1', name: 'workspace.read', arguments: JSON.stringify({ path: 'src.ts' }) }] };
+        }
+        if (turn === 2) {
+          return { text: '', toolCalls: [{ id: 'r2', name: 'workspace.read', arguments: JSON.stringify({ path: 'src.ts' }) }] };
+        }
+        if (turn === 3) {
+          return { text: '', toolCalls: [{ id: 'e1', name: 'workspace.edit', arguments: JSON.stringify({ path: 'src.ts', oldString: 'value = 1', newString: 'value = 2' }) }] };
+        }
+        if (turn === 4) {
+          return { text: '', toolCalls: [{ id: 'r3', name: 'workspace.read', arguments: JSON.stringify({ path: 'src.ts' }) }] };
+        }
+        return { text: 'done', toolCalls: [] };
+      },
+    };
+
+    const session = new SessionLog(workspace, 'read-dedup-test');
+    const state: HarnessState = { prompt: 'Test.', progress: '', memory: {}, featureList: [], skills: [], subagents: [], agentsMd: '' };
+    const res = await runAgentLoop({ grantbound: gb, coder, workspace, state, model, goal: 'Read twice, edit, read again', maxTurns: 6, session });
+    assert.equal(res.stopReason, 'model_halt');
+    assert.equal(seenToolContents[0], body);
+    assert.match(seenToolContents[1] ?? '', /unchangedSinceTurn/);
+    assert.match(seenToolContents[3] ?? '', /export const value = 2;/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('runAgentLoop dynamically unlocks harness.artifact.read when a tool output creates an artifact', async () => {
+  const dir = join(tmpdir(), `gb-art-unlock-${randomUUID()}`);
+  await mkdir(dir, { recursive: true });
+  try {
+    const workspace = new Workspace(dir);
+    const gb = createGrantbound();
+    const coder = subject('agent:coder', { type: 'agent' });
+    gb.register(
+      defineCapability({
+        id: 'workspace.bash',
+        operation: 'execute',
+        version: '1.0',
+        sensitivity: 'confidential',
+        schema: { type: 'object' },
+        outputSchema: { type: 'object' },
+        idempotency: 'none',
+        reversibility: 'irreversible',
+        risk: 'high',
+        description: 'Run bash',
+        inputSchema: { type: 'object' },
+        confirmation: 'none',
+        sideEffects: ['command_execution'],
+        handler: async () => ({ observation: 'exitCode=0\n[output truncated -> .harness/artifacts/bash-1.txt]' }),
+      }),
+    );
+    gb.register(
+      defineCapability({
+        id: 'harness.artifact.read',
+        operation: 'execute',
+        version: '1.0',
+        sensitivity: 'confidential',
+        schema: { type: 'object' },
+        outputSchema: { type: 'object' },
+        idempotency: 'none',
+        reversibility: 'reversible',
+        risk: 'low',
+        description: 'Read artifact',
+        inputSchema: { type: 'object' },
+        confirmation: 'none',
+        sideEffects: [],
+        handler: async () => ({ content: 'artifact slice' }),
+      }),
+    );
+    gb.policy.allow({
+      id: 'allow-all',
+      principal: { id: 'agent:coder' },
+      operation: 'execute',
+      resource: { id: '*' },
+      priority: 10,
+    });
+
+    const offeredToolSets: string[][] = [];
+    let turn = 0;
+    const model: LanguageModel = {
+      async complete(_messages, tools) {
+        offeredToolSets.push(tools.map(t => t.name));
+        turn += 1;
+        if (turn === 1) {
+          return { text: '', toolCalls: [{ id: 'b1', name: 'workspace.bash', arguments: '{}' }] };
+        }
+        return { text: 'done', toolCalls: [] };
+      },
+    };
+
+    const session = new SessionLog(workspace, 'art-unlock-test');
+    const state: HarnessState = { prompt: 'Test.', progress: '', memory: {}, featureList: [], skills: [], subagents: [], agentsMd: '' };
+    const res = await runAgentLoop({
+      grantbound: gb,
+      coder,
+      workspace,
+      state,
+      model,
+      goal: 'Run command',
+      maxTurns: 4,
+      session,
+      filterCapabilities: cap => cap.id !== 'harness.artifact.read',
+    });
+    assert.equal(res.stopReason, 'model_halt');
+    assert.equal(offeredToolSets[0]?.includes('harness.artifact.read'), false);
+    assert.equal(offeredToolSets[1]?.includes('harness.artifact.read'), true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+

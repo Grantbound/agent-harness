@@ -193,6 +193,27 @@ export class Workspace {
     return { path: input, replacements };
   }
 
+  async editTextBatch(
+    input: string,
+    edits: Array<{ oldString: string; newString: string }>,
+  ): Promise<{ path: string; replacements: number }> {
+    if (!Array.isArray(edits) || edits.length === 0) throw new Error('EDITS_REQUIRED');
+    let next = await this.readText(input);
+    let totalReplacements = 0;
+    for (let idx = 0; idx < edits.length; idx++) {
+      const { oldString, newString } = edits[idx]!;
+      if (oldString === '') throw new Error(`OLD_STRING_REQUIRED:${idx}`);
+      const parts = next.split(oldString);
+      const count = parts.length - 1;
+      if (count === 0) throw new Error(`OLD_STRING_NOT_FOUND:${idx}`);
+      if (count > 1) throw new Error(`OLD_STRING_NOT_UNIQUE:${count}:${idx}`);
+      next = parts.join(newString);
+      totalReplacements += count;
+    }
+    await this.writeText(input, next);
+    return { path: input, replacements: totalReplacements };
+  }
+
   rel(abs: string): string {
     const rel = relative(this.root, abs);
     return rel === '' ? '.' : rel;
