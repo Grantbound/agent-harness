@@ -1,6 +1,6 @@
 {
   "name": "@grantbound/harness-desktop",
-  "version": "1.1.4",
+  "version": "1.2.0",
   "description": "Installable desktop app (macOS/Windows/Linux) for Grantbound Studio running HarnessSessionController in-process.",
   "author": "Grantbound <hello@grantbound.com>",
   "homepage": "https://grantbound.com",

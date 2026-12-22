@@ -52,7 +52,7 @@ function resolveCliVersion(): string {
   } catch {
     // ignore and use fallback
   }
-  return '1.1.4';
+  return '1.2.0';
 }
 
 const CLI_VERSION = resolveCliVersion();
