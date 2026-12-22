@@ -902,6 +902,362 @@ code,
   color: var(--muted);
 }
 
+/* Grouped & Collapsible Agent Tool Actions */
+.tool-group {
+  border: 1px solid var(--border-soft);
+  background: var(--surface-alt);
+  border-radius: 10px;
+  padding: 6px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tool-group-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tool-group-toggle {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: none;
+  background: transparent;
+  padding: 2px 0;
+  cursor: pointer;
+  text-align: left;
+  color: var(--text-2);
+  font-size: 12.5px;
+}
+
+.tool-group-toggle:hover {
+  color: var(--text);
+}
+
+.tool-group-headline {
+  font-weight: 500;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tool-group-detail {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.tool-group-badge {
+  flex-shrink: 0;
+}
+
+.tool-group-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.tool-group-list .tool-row {
+  background: var(--surface);
+}
+
+.tool-group-thought {
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--border-soft);
+}
+
+/* Compact Subagent Links in Chat (details live in Subagents sidebar) */
+.subagent-link-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.subagent-link-card {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-soft);
+  background: var(--surface-alt);
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.subagent-link-card:hover {
+  border-color: var(--accent);
+  background: var(--surface);
+}
+
+.subagent-link-card.status-running {
+  border-color: rgba(245, 158, 11, 0.35);
+}
+
+.subagent-link-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.subagent-link-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+}
+
+.subagent-link-sub {
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.subagent-link-cta {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--accent);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* Subagents Sidebar Drawer */
+.subagents-drawer {
+  width: 340px;
+}
+
+.subagent-drawer-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.subagent-run-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.subagent-run-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border-soft);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.subagent-run-tab:hover,
+.subagent-run-tab.active {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.subagent-run-tab-name {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.subagent-run-tab-bg {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--muted);
+}
+
+.subagent-inspector-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.subagent-inspector-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.subagent-inspector-name {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.subagent-inspector-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+
+.subagent-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.subagent-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.subagent-section-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.subagent-goal-text {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+
+.subagent-cap-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.cap-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-family: var(--mono);
+  font-size: 11px;
+  border: 1px solid var(--border-soft);
+  background: var(--surface);
+  color: var(--text-2);
+}
+
+.cap-pill.risk-low {
+  border-color: rgba(34, 197, 94, 0.35);
+  color: var(--allow);
+}
+
+.cap-pill.risk-medium {
+  border-color: rgba(245, 158, 11, 0.4);
+  color: var(--warn);
+}
+
+.cap-pill.risk-high {
+  border-color: rgba(239, 68, 68, 0.4);
+  color: var(--danger);
+}
+
+.subagent-guardrail-note {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--warn);
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: rgba(245, 158, 11, 0.08);
+  border: 1px solid rgba(245, 158, 11, 0.25);
+}
+
+.subagent-output-box {
+  background: var(--surface);
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 12.5px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.subagent-log-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 260px;
+  overflow-y: auto;
+  background: var(--surface);
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  padding: 8px;
+}
+
+.subagent-log-row {
+  display: flex;
+  gap: 8px;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.subagent-log-row.kind-error {
+  color: var(--danger);
+}
+
+.subagent-log-time {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.subagent-log-text {
+  font-family: var(--mono);
+  word-break: break-word;
+}
+
+.header-pill.subagents-live {
+  border-color: rgba(245, 158, 11, 0.45);
+}
+
+.pill-count.live {
+  background: rgba(245, 158, 11, 0.16);
+  color: var(--warn);
+}
+
+.pulse-dot {
+  animation: gbPulse 1.4s ease-in-out infinite;
+}
+
+@keyframes gbPulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
 /* Reasoning block */
 .reasoning-block {
   border: 1px solid var(--border-soft);

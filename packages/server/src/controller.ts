@@ -96,6 +96,7 @@ import {
   type SessionMeta,
   type SessionSummary,
   type SkillIndexEntry,
+  type SubagentRunRecord,
   type SubagentSpec,
   type ThinkingLevel,
   type TranscribeResult,
@@ -156,6 +157,7 @@ export type HarnessStreamEvent =
   | { type: 'view_dismissed'; viewId: string }
   | { type: 'view_invalidated'; event: ViewInvalidationEvent }
   | { type: 'queue_updated'; sessionId: string; queue: QueuedMessageDto[] }
+  | { type: 'subagent_run_updated'; sessionId?: string; run: SubagentRunRecord }
   | { type: 'run_finished'; sessionId: string; result: StreamLoopResult; modelId?: string; modelLabel?: string; thinkingLevel?: ThinkingLevel }
   | { type: 'workspace_changed'; workspace: string; workspaceName: string; mode: ApprovalMode }
   | { type: 'error'; sessionId?: string; message: string };
@@ -265,6 +267,7 @@ interface PendingApproval {
   sessionId: string;
   request: ApprovalRequest;
   resolve: (res: ApprovalResponse) => void;
+  detached?: boolean;
 }
 
 export interface ControllerOptions {
@@ -305,8 +308,13 @@ const CAPABILITY_FRIENDLY_NAMES: Record<string, string> = {
   'workspace.exec': 'Execute Script',
   'workspace.git_status': 'Git Status',
   'workspace.git_diff': 'Git Diff',
+  'workspace.git_log': 'Git Log',
+  'web.fetch': 'Fetch Web Page',
+  'web.search': 'Search Web',
   'harness.subagent.create': 'Create Subagent',
   'harness.subagent.run': 'Delegate Subagent',
+  'harness.subagent.status': 'Subagent Status',
+  'harness.subagent.cancel': 'Cancel Subagent',
 };
 
 function friendlyTarget(id: string): string {
@@ -540,6 +548,7 @@ export class HarnessSessionController {
   private readonly listeners = new Set<(event: HarnessStreamEvent) => void>();
   private readonly views: AgentGeneratedView[] = [];
   private readonly unsubView: () => void;
+  private readonly unsubSubagentJobs?: () => void;
   private postEditCommand?: string;
   private verifyOnStopCommand?: string;
   private defaultMaxTurns?: number;
@@ -584,8 +593,48 @@ export class HarnessSessionController {
       void this.store.saveView?.(view).catch(() => {});
       this.emit({ type: 'view_emitted', view });
     };
+    this.runtime.requestApproval = (sessionId, req, signal) =>
+      this.enqueueApproval(sessionId, req, signal, true);
     this.unsubView = this.grantbound.subscribeView(event => {
       this.emit({ type: 'view_invalidated', event });
+    });
+    this.unsubSubagentJobs = this.runtime.subagentJobs?.subscribe(run => {
+      this.emit({
+        type: 'subagent_run_updated',
+        ...(run.parentSessionId ? { sessionId: run.parentSessionId } : {}),
+        run,
+      });
+    });
+  }
+
+  private enqueueApproval(
+    sessionId: string,
+    req: ApprovalRequest,
+    signal?: AbortSignal,
+    detached = false,
+  ): Promise<ApprovalResponse> {
+    return new Promise<ApprovalResponse>(resolve => {
+      if (signal?.aborted) {
+        resolve({ approved: false, reason: detached ? 'Subagent cancelled' : 'Session cancelled' });
+        return;
+      }
+      const onAbort = () => {
+        if (this.pendingApprovals.delete(req.requestId)) {
+          this.emit({ type: 'approval_resolved', sessionId, requestId: req.requestId, approved: false });
+          resolve({ approved: false, reason: detached ? 'Subagent cancelled' : 'Session cancelled' });
+        }
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      this.pendingApprovals.set(req.requestId, {
+        sessionId,
+        request: req,
+        detached,
+        resolve: res => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve(res);
+        },
+      });
+      this.emit({ type: 'approval_required', sessionId, approval: req });
     });
   }
 
@@ -601,6 +650,7 @@ export class HarnessSessionController {
       store,
       approvalMode: mode,
       osSandbox: options.osSandbox ?? 'auto',
+      defaultSubagentBackground: true,
       ...(options.checkpointOptions ? { checkpointOptions: options.checkpointOptions } : {}),
     });
     // Snapshot all default built-in policies before hydrating user/persisted policies
@@ -2748,15 +2798,28 @@ export class HarnessSessionController {
     const ac = this.activeControllers.get(sessionId);
     if (!ac) return false;
     ac.abort();
-    // Immediately unblock any pending approvals belonging to this session
+    // Immediately unblock any non-detached pending approvals belonging to this parent chat turn.
+    // Detached background subagents keep running and keep their own approval prompts alive.
     for (const [reqId, pending] of this.pendingApprovals) {
-      if (pending.sessionId === sessionId) {
+      if (pending.sessionId === sessionId && !pending.detached) {
         this.pendingApprovals.delete(reqId);
         this.emit({ type: 'approval_resolved', sessionId, requestId: reqId, approved: false });
         pending.resolve({ approved: false, reason: 'Session cancelled' });
       }
     }
     return true;
+  }
+
+  listSubagentRuns(sessionId?: string): SubagentRunRecord[] {
+    return this.runtime.subagentJobs?.list(sessionId ? { parentSessionId: sessionId } : undefined) ?? [];
+  }
+
+  getSubagentRun(runId: string): SubagentRunRecord | undefined {
+    return this.runtime.subagentJobs?.get(runId);
+  }
+
+  cancelSubagentRun(runId: string): boolean {
+    return this.runtime.subagentJobs?.cancel(runId) ?? false;
   }
 
   isSessionRunning(sessionId: string): boolean {
@@ -3054,11 +3117,16 @@ export class HarnessSessionController {
         // Reconstruct prior conversation messages & persisted provenance when continuing an existing sessionId.
         // Always omit options.prompt from the system message so multi-turn sessions keep a byte-identical
         // system prompt prefix for KV prompt caching across turns.
-        let initialProvenance: string[] | undefined;
+        const provenanceSet = new Set<string>();
         const priorMeta = await this.store.getSessionMeta(this.coder.id, sessionId).catch(() => undefined);
         if (priorMeta?.provenance && priorMeta.provenance.length > 0) {
-          initialProvenance = priorMeta.provenance;
+          for (const tag of priorMeta.provenance) provenanceSet.add(tag);
         }
+        const sessionSubagentRuns = this.listSubagentRuns(sessionId);
+        for (const run of sessionSubagentRuns) {
+          for (const tag of run.provenance) provenanceSet.add(tag);
+        }
+        const initialProvenance = provenanceSet.size > 0 ? [...provenanceSet] : undefined;
         const history: ChatMessage[] = [];
         if (options.sessionId) {
           const priorEvents = await this.store.readSessionRaw(this.coder.id, sessionId).catch(() => []);
@@ -3096,15 +3164,20 @@ export class HarnessSessionController {
         ];
 
         const basePrompt = options.prompt.trim();
-        const modelPrompt = resolvedAtts.promptContext
-          ? `${basePrompt || 'Please inspect the attached file(s).'}${resolvedAtts.promptContext}`
-          : basePrompt;
+        const subagentSummaryContext = sessionSubagentRuns.length > 0
+          ? `\n\n[Background subagents for this chat (call harness.subagent.status for full output or to wait): ${sessionSubagentRuns
+              .slice(0, 8)
+              .map(r => `${r.name} (${r.runId}): ${r.status}${r.turns ? `, ${r.turns} turns` : ''}${r.status === 'completed' && r.text ? ` — ${r.text.replace(/\s+/g, ' ').slice(0, 140)}` : ''}`)
+              .join('; ')}]`
+          : '';
+        const modelPrompt = `${resolvedAtts.promptContext ? `${basePrompt || 'Please inspect the attached file(s).'}${resolvedAtts.promptContext}` : basePrompt}${subagentSummaryContext}`;
 
         const memoryTruncated = isMemoryPreviewTruncated(state.memory);
         const hasFeatures = Array.isArray(state.featureList) && state.featureList.length > 0;
         const mentionsMemory = /\b(memory|progress|remember|persist)\b/i.test(basePrompt);
         const mentionsAudit = /\b(audit|receipt|receipts|history|checkpoint|checkpoints|undo|revert|verify|chain|grantbound\.db)\b/i.test(basePrompt);
-        const mentionsSubagentCreate = /\b(subagent|sub-agent|specialist|persona|reusable agent)\b/i.test(basePrompt);
+        const mentionsSubagent = /\b(subagent|sub-agent|specialist|persona|reusable agent|background|worker)\b/i.test(basePrompt);
+        const hasSubagentRuns = sessionSubagentRuns.length > 0 || this.listSubagentRuns().length > 0;
         const mentionsArtifact = /\bartifact/i.test(basePrompt);
         const filterCapabilities = (cap: { id: string }): boolean => {
           if (cap.id === 'workspace.revert') return false;
@@ -3116,7 +3189,10 @@ export class HarnessSessionController {
           if ((cap.id === 'harness.memory.write_json' || cap.id === 'harness.memory.append_progress') && !mentionsMemory) {
             return false;
           }
-          if (cap.id === 'harness.subagent.create' && !mentionsSubagentCreate) return false;
+          if (cap.id === 'harness.subagent.create' && !mentionsSubagent) return false;
+          if ((cap.id === 'harness.subagent.status' || cap.id === 'harness.subagent.cancel') && !hasSubagentRuns && !mentionsSubagent) {
+            return false;
+          }
           if (cap.id === 'harness.artifact.read' && !mentionsArtifact) return false;
           if (cap.id === 'harness.audit.query' && !mentionsAudit) return false;
           return true;
@@ -3158,29 +3234,7 @@ export class HarnessSessionController {
             onProvenanceAdded: async provenance => {
               await this.store.upsertSessionMeta(this.coder.id, sessionId, { provenance }).catch(() => {});
             },
-            onApprovalRequired: req =>
-              new Promise<ApprovalResponse>(resolve => {
-                if (ac.signal.aborted) {
-                  resolve({ approved: false, reason: 'Session cancelled' });
-                  return;
-                }
-                const onAbort = () => {
-                  if (this.pendingApprovals.delete(req.requestId)) {
-                    this.emit({ type: 'approval_resolved', sessionId, requestId: req.requestId, approved: false });
-                    resolve({ approved: false, reason: 'Session cancelled' });
-                  }
-                };
-                ac.signal.addEventListener('abort', onAbort, { once: true });
-                this.pendingApprovals.set(req.requestId, {
-                  sessionId,
-                  request: req,
-                  resolve: res => {
-                    ac.signal.removeEventListener('abort', onAbort);
-                    resolve(res);
-                  },
-                });
-                this.emit({ type: 'approval_required', sessionId, approval: req });
-              }),
+            onApprovalRequired: req => this.enqueueApproval(sessionId, req, ac.signal, false),
           },
         });
         if (result.provenance && result.provenance.length > 0) {
@@ -3250,6 +3304,8 @@ export class HarnessSessionController {
     this.queuedMessages.clear();
     this.pendingImmediateDispatch.clear();
     this.unsubView();
+    this.unsubSubagentJobs?.();
+    this.runtime.subagentJobs?.cancelAll();
     if (this.voiceInstallAbort) {
       this.voiceInstallAbort.abort();
       this.voiceInstallAbort = null;

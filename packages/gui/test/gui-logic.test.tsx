@@ -10,8 +10,10 @@ import {
   eventsToFeed,
   extractThinkBlocks,
   formatTokenCount,
+  groupFeedItems,
   suggestCommandPrefix,
   summarizeToolAction,
+  summarizeToolGroup,
 } from '../src/api';
 import { ChatView } from '../src/components/ChatView';
 import { MarkdownContent } from '../src/components/Markdown';
@@ -56,6 +58,14 @@ test('GUI api helpers format rules, command prefixes, paths, think blocks, token
     summarizeToolAction('workspace.write', JSON.stringify({ path: 'src/app.ts' })),
     'Write file src/app.ts',
   );
+  assert.equal(
+    summarizeToolAction('web.search', JSON.stringify({ query: 'grantbound policy' })),
+    'Search web "grantbound policy"',
+  );
+  assert.equal(
+    summarizeToolAction('web.fetch', JSON.stringify({ url: 'https://example.com/docs' })),
+    'Fetch web page https://example.com/docs',
+  );
 
   const feed = eventsToFeed(
     [
@@ -69,6 +79,45 @@ test('GUI api helpers format rules, command prefixes, paths, think blocks, token
   assert.equal(feed[1]?.reversible, true);
   assert.equal(feed[2]?.text, 'Done!');
   assert.equal(feed[2]?.reasoning, 'plan');
+
+  // Tool grouping & subagent link extraction
+  const grouped = groupFeedItems([
+    { id: 'u1', kind: 'user', text: 'Inspect and research' },
+    { id: 't1', kind: 'tool', text: 'Read file a.ts', toolName: 'workspace.read', toolStatus: 'succeeded' },
+    { id: 'r1', kind: 'assistant', text: '', reasoning: 'Checking b.ts next' },
+    { id: 't2', kind: 'tool', text: 'Read file b.ts', toolName: 'workspace.read', toolStatus: 'succeeded' },
+    { id: 't3', kind: 'tool', text: 'Search code "foo"', toolName: 'workspace.grep', toolStatus: 'succeeded' },
+    {
+      id: 'sub1',
+      kind: 'tool',
+      callId: 'c-sub1',
+      text: 'Run subagent web-researcher',
+      toolName: 'harness.subagent.run',
+      toolArgs: JSON.stringify({ name: 'web-researcher', goal: 'Search docs', background: true }),
+      toolOutput: JSON.stringify({ runId: 'sub_abc123', status: 'running', background: true }),
+      toolStatus: 'succeeded',
+      subagentRunId: 'sub_abc123',
+    },
+    { id: 'a1', kind: 'assistant', text: 'All set.' },
+  ]);
+  assert.equal(grouped.length, 4);
+  assert.equal(grouped[0]?.kind, 'item');
+  assert.equal(grouped[1]?.kind, 'tool_group');
+  if (grouped[1]?.kind === 'tool_group') {
+    assert.equal(grouped[1].items.length, 3);
+    assert.deepEqual(grouped[1].thoughts, ['Checking b.ts next']);
+    const summary = summarizeToolGroup(grouped[1].items);
+    assert.equal(summary.headline, 'Used 3 tools');
+    assert.match(summary.detail, /Read file ×2/);
+    assert.match(summary.detail, /Search code/);
+  }
+  assert.equal(grouped[2]?.kind, 'subagent_links');
+  if (grouped[2]?.kind === 'subagent_links') {
+    assert.equal(grouped[2].links.length, 1);
+    assert.equal(grouped[2].links[0]?.name, 'web-researcher');
+    assert.equal(grouped[2].links[0]?.runId, 'sub_abc123');
+  }
+  assert.equal(grouped[3]?.kind, 'item');
 });
 
 test('MarkdownContent renders GFM tables, blockquotes, horizontal rules, h4, strikethrough, nested lists, and balanced-paren URLs', () => {
@@ -165,8 +214,32 @@ test('GenerativeViewCard renders table, card, checklist, diff, form views and di
   assert.match(formHtml, /Review &amp; Run/);
 });
 
-test('ChatView renders token usage badge, collapsible reasoning, live subagent tail, and clean streaming without <think> tags', () => {
-  const html = renderToStaticMarkup(
+test('ChatView groups tool calls into collapsible block, renders subagents as sidebar links (not inline logs), and shows Subagents sidebar drawer', () => {
+  const sampleRuns = [
+    {
+      runId: 'sub_research_1',
+      name: 'reviewer',
+      subjectId: 'agent:sub:reviewer',
+      parentSessionId: 'sess-1',
+      parentCallId: 'c-sub-1',
+      goal: 'Audit API docs using web.fetch',
+      allow: ['web.search', 'web.fetch', 'workspace.read'],
+      background: true,
+      status: 'running' as const,
+      startedAt: '2026-01-01T00:00:00Z',
+      updatedAt: '2026-01-01T00:00:05Z',
+      turns: 2,
+      activeTool: 'web.fetch https://example.com/api',
+      provenance: ['untrusted_external'],
+      delegationIds: ['del-1'],
+      logs: [
+        { at: '2026-01-01T00:00:01Z', kind: 'tool_start' as const, toolName: 'web.fetch', summary: '→ web.fetch https://example.com/api' },
+      ],
+    },
+  ];
+
+  // Default chat view (drawer closed): subagent shows ONLY as compact sidebar link, NOT inline log dump; multiple tool calls collapse into 1 group
+  const chatHtml = renderToStaticMarkup(
     React.createElement(ChatView, {
       workspaceName: 'demo-repo',
       sessionId: 'sess-1',
@@ -176,8 +249,21 @@ test('ChatView renders token usage badge, collapsible reasoning, live subagent t
       modelLabel: 'openai · gpt-6.2-sol',
       modelConfigured: true,
       isRunning: true,
+      subagentRuns: sampleRuns,
       feed: [
-        { id: 't1', kind: 'tool', text: 'Run subagent reviewer', toolName: 'harness.subagent.run', toolStatus: 'running', toolOutput: '[reviewer] turn 1\n[reviewer] → workspace.read src/app.ts\n' },
+        { id: 't1', kind: 'tool', text: 'Read file src/a.ts', toolName: 'workspace.read', toolStatus: 'succeeded' },
+        { id: 't2', kind: 'tool', text: 'Run shell command: npm test', toolName: 'workspace.bash', toolStatus: 'running', toolOutput: 'PASS unit-1\nPASS unit-2\n' },
+        {
+          id: 's1',
+          kind: 'tool',
+          callId: 'c-sub-1',
+          text: 'Run subagent reviewer',
+          toolName: 'harness.subagent.run',
+          toolArgs: JSON.stringify({ name: 'reviewer', goal: 'Audit API docs', background: true }),
+          toolStatus: 'succeeded',
+          toolOutput: '[reviewer] turn 1\n[reviewer] → secret inline log should stay in sidebar\n',
+          subagentRunId: 'sub_research_1',
+        },
         { id: 'a1', kind: 'assistant', text: 'Final summary', reasoning: 'Detailed thought steps' },
       ],
       streamingText: '<think>working out edge cases</think>Next answer chunk',
@@ -190,6 +276,7 @@ test('ChatView renders token usage badge, collapsible reasoning, live subagent t
       sessionUsage: { inputTokens: 12400, outputTokens: 1800, cachedTokens: 6200 },
       onSendPrompt: async () => {},
       onCancelRun: async () => {},
+      onCancelSubagentRun: async () => {},
       onChangeChatMode: async () => {},
       onRenameChat: async () => {},
       onResolveApproval: async () => {},
@@ -201,12 +288,63 @@ test('ChatView renders token usage badge, collapsible reasoning, live subagent t
       onOpenVoiceSettings: () => {},
     }),
   );
-  assert.match(html, /12\.4k in · 1\.8k out · 50% cache/);
-  assert.match(html, /Thought process/);
-  assert.match(html, /tool-live-tail/);
-  assert.match(html, /\[reviewer\] → workspace\.read src\/app\.ts/);
-  assert.match(html, /Next answer chunk/);
-  assert.doesNotMatch(html, /&lt;think&gt;/);
+  assert.match(chatHtml, /12\.4k in · 1\.8k out · 50% cache/);
+  assert.match(chatHtml, /Thought process/);
+  // Grouped tool block renders once with live tail for bash tool
+  assert.match(chatHtml, /tool-group/);
+  assert.match(chatHtml, /Running: Run shell command: npm test/);
+  assert.match(chatHtml, /PASS unit-2/);
+  // Subagent appears as compact link to sidebar — NOT inline log output
+  assert.match(chatHtml, /subagent-link-card/);
+  assert.match(chatHtml, /Subagent: reviewer/);
+  assert.match(chatHtml, /View in sidebar →/);
+  assert.match(chatHtml, /1 active/);
+  assert.doesNotMatch(chatHtml, /secret inline log should stay in sidebar/);
+  assert.match(chatHtml, /Next answer chunk/);
+  assert.doesNotMatch(chatHtml, /&lt;think&gt;/);
+
+  // Subagents sidebar drawer open: displays permissions, guardrail, activity logs, and Stop button
+  const drawerHtml = renderToStaticMarkup(
+    React.createElement(ChatView, {
+      workspaceName: 'demo-repo',
+      sessionId: 'sess-1',
+      sessionTitle: 'Refactor API',
+      chatMode: 'ask',
+      allowlistCount: 0,
+      modelLabel: 'openai · gpt-6.2-sol',
+      modelConfigured: true,
+      isRunning: false,
+      subagentRuns: sampleRuns,
+      initialRightDrawer: 'subagents',
+      feed: [],
+      streamingText: '',
+      streamingReasoning: '',
+      approvals: [],
+      views: [],
+      humanView: null,
+      receipts: [],
+      sessionReceipts: [],
+      onSendPrompt: async () => {},
+      onCancelRun: async () => {},
+      onCancelSubagentRun: async () => {},
+      onChangeChatMode: async () => {},
+      onRenameChat: async () => {},
+      onResolveApproval: async () => {},
+      onReverseReceipt: async () => {},
+      onReverseSession: async () => null,
+      onRunViewAction: async () => {},
+      onOpenAllowlistSettings: () => {},
+      onOpenModelSettings: () => {},
+      onOpenVoiceSettings: () => {},
+    }),
+  );
+  assert.match(drawerHtml, /subagents-drawer/);
+  assert.match(drawerHtml, /Audit API docs using web\.fetch/);
+  assert.match(drawerHtml, /web\.search/);
+  assert.match(drawerHtml, /web\.fetch/);
+  assert.match(drawerHtml, /Priority-50 external-input guardrail active/);
+  assert.match(drawerHtml, /→ web\.fetch https:\/\/example\.com\/api/);
+  assert.match(drawerHtml, /Stop subagent/);
 });
 
 test('SettingsPage defaults OS sandbox to auto, exposes quick provider presets & engine hooks, and hides Undo on reversed receipts', () => {

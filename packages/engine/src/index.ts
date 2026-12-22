@@ -35,8 +35,27 @@ export {
   subagentSubject,
   subagentSubjectId,
   DEFAULT_SUBAGENT_ALLOW,
+  SUBAGENT_TOOL_PROFILES,
   type SubagentSpec,
+  type SubagentToolProfile,
 } from './subagent.js';
+export {
+  SubagentJobManager,
+  type SubagentRunStatus,
+  type SubagentRunLogEntry,
+  type SubagentRunRecord,
+  type SubagentJobListener,
+} from './subagent-jobs.js';
+export {
+  webCapabilities,
+  validatePublicWebUrl,
+  extractHtmlContent,
+  parseDuckDuckGoHtmlResults,
+  isBlockedIpAddress,
+  isBlockedWebHostname,
+  type WebToolNetworkOverrides,
+  type WebSearchResultItem,
+} from './web-tools.js';
 export {
   runAgentLoop,
   type LoopResult,

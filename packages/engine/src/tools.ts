@@ -1,6 +1,8 @@
+import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { lstat, readFile, realpath } from 'node:fs/promises';
+import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, join, relative } from 'node:path';
+import { promisify } from 'node:util';
 import './sqlite-warning.js';
 import {
   defineCapability,
@@ -17,8 +19,40 @@ import { loadHarnessState } from './harness-state.js';
 import { capObservationSync } from './observations.js';
 import { artifactResourceId, registerFileArtifact, registerViewResource, type AgentGeneratedView } from './resources.js';
 import type { HarnessRuntime } from './runtime.js';
-import { runSandboxedCommand } from './sandbox.js';
+import { runSandboxedCommand, scrubEnv } from './sandbox.js';
 import type { Workspace } from './workspace.js';
+
+const execFileAsync = promisify(execFile);
+const SAFE_GIT_REF_RE = /^[a-zA-Z0-9._/~^@+-]+$/;
+const LIST_SKIP_DIRS = new Set(['.git', '.harness', 'node_modules']);
+
+async function runReadOnlyGit(workspace: Workspace, args: string[], signal?: AbortSignal): Promise<{ stdout: string; stderr: string }> {
+  try {
+    const { stdout, stderr } = await execFileAsync('git', ['--no-pager', ...args], {
+      cwd: workspace.root,
+      env: scrubEnv(process.env),
+      maxBuffer: 2 * 1024 * 1024,
+      timeout: 15_000,
+      signal,
+    });
+    return { stdout: String(stdout ?? ''), stderr: String(stderr ?? '') };
+  } catch (err) {
+    const e = err as { code?: string | number; stderr?: string; message?: string };
+    const detail = (e.stderr ?? e.message ?? 'git command failed').trim();
+    throw new Error(`GIT_READ_FAILED: ${detail}`);
+  }
+}
+
+function assertSafeGitRef(ref: string): string {
+  const clean = ref.trim();
+  if (!clean || clean.startsWith('-') || clean.includes('..') && !/^[a-zA-Z0-9._/~^@+-]+\.\.\.?[a-zA-Z0-9._/~^@+-]+$/.test(clean)) {
+    throw new Error(`INVALID_GIT_REF: "${ref}"`);
+  }
+  if (!SAFE_GIT_REF_RE.test(clean)) {
+    throw new Error(`INVALID_GIT_REF: "${ref}"`);
+  }
+  return clean;
+}
 
 const FORBIDDEN_VIEW_ACTION_CAPABILITIES = new Set<string>([
   'workspace.bash',
@@ -421,6 +455,174 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
         const rawText = hits.join('\n');
         const text = runtime?.secrets ? runtime.secrets.redactText(rawText) : rawText;
         return { hits: await capObservationSync(text, workspace, `grep-${context.requestId}`) };
+      },
+    }),
+    capabilityBase('workspace.list', {
+      description: 'List files and subdirectories in a workspace directory (read-only, skips .git/.harness/node_modules). Lower-risk alternative to workspace.bash ls/find.',
+      risk: 'low',
+      sideEffects: [],
+      reversibility: 'reversible',
+      uiHints: { label: 'List Directory', group: 'workspace', previewFormat: 'table' },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Optional workspace-relative directory path (defaults to workspace root).' },
+          maxDepth: { type: 'number', description: 'Optional traversal depth (1 to 3, default 1).' },
+          maxEntries: { type: 'number', description: 'Optional entry cap (default 200, max 500).' },
+        },
+      },
+      handler: async (input: unknown) => {
+        const rec = asRecord(input);
+        const relDir = str(rec, 'path').trim();
+        const maxDepthRaw = rec.maxDepth;
+        const maxDepth = typeof maxDepthRaw === 'number' && Number.isFinite(maxDepthRaw)
+          ? Math.max(1, Math.min(Math.floor(maxDepthRaw), 3))
+          : 1;
+        const maxEntriesRaw = rec.maxEntries;
+        const maxEntries = typeof maxEntriesRaw === 'number' && Number.isFinite(maxEntriesRaw)
+          ? Math.max(1, Math.min(Math.floor(maxEntriesRaw), 500))
+          : 200;
+        const canonRoot = await workspace.getCanonicalRoot();
+        if (relDir) {
+          assertNotHarnessControlPath(workspace, relDir, canonRoot);
+        }
+        const startAbs = relDir ? await workspace.resolveExisting(relDir) : canonRoot;
+        if (relDir && isHarnessControlPath(workspace, startAbs, canonRoot)) {
+          throw new Error('HARNESS_INTERNAL_PATH_DENIED: use dedicated harness.* capabilities instead of direct .harness/ file access');
+        }
+        const entries: Array<{ path: string; name: string; kind: 'file' | 'dir'; sizeBytes?: number }> = [];
+        let truncated = false;
+        const walk = async (dirAbs: string, relPrefix: string, depth: number): Promise<void> => {
+          const dirents = await readdir(dirAbs, { withFileTypes: true });
+          dirents.sort((a, b) => a.name.localeCompare(b.name));
+          for (const entry of dirents) {
+            if (LIST_SKIP_DIRS.has(entry.name)) continue;
+            if (entries.length >= maxEntries) {
+              truncated = true;
+              return;
+            }
+            const nextRel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+            const nextAbs = join(dirAbs, entry.name);
+            if (entry.isDirectory()) {
+              entries.push({ path: nextRel, name: entry.name, kind: 'dir' });
+              if (depth < maxDepth) {
+                await walk(nextAbs, nextRel, depth + 1);
+              }
+            } else if (entry.isFile()) {
+              const st = await stat(nextAbs).catch(() => null);
+              entries.push({ path: nextRel, name: entry.name, kind: 'file', ...(st ? { sizeBytes: st.size } : {}) });
+            }
+          }
+        };
+        await walk(startAbs, relDir.replace(/^\/+|\/+$/g, ''), 1);
+        return { path: relDir || '.', entries, truncated };
+      },
+    }),
+    capabilityBase('workspace.git_status', {
+      description: 'Read-only Git working tree status (branch, staged, modified, and untracked files) without shell access.',
+      risk: 'low',
+      sideEffects: [],
+      reversibility: 'reversible',
+      uiHints: { label: 'Git Status', group: 'workspace', previewFormat: 'markdown' },
+      inputSchema: { type: 'object', properties: {} },
+      handler: async (_input: unknown, context: ExecutionContext) => {
+        const { stdout } = await runReadOnlyGit(workspace, ['status', '--porcelain=v1', '-b'], context.signal);
+        const lines = stdout.split(/\r?\n/).filter(Boolean);
+        let branch = '';
+        const files: Array<{ status: string; path: string }> = [];
+        for (const line of lines) {
+          if (line.startsWith('## ')) {
+            branch = line.slice(3).trim();
+            continue;
+          }
+          const statusCode = line.slice(0, 2);
+          const filePath = line.slice(3).trim();
+          if (filePath.startsWith('.harness/') || filePath === '.harness') continue;
+          files.push({ status: statusCode, path: filePath });
+        }
+        return { branch, clean: files.length === 0, files };
+      },
+    }),
+    capabilityBase('workspace.git_diff', {
+      description: 'Read-only Git diff for the workspace or a specific path/ref without shell access.',
+      risk: 'low',
+      sideEffects: [],
+      reversibility: 'reversible',
+      uiHints: { label: 'Git Diff', group: 'workspace', previewFormat: 'diff' },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Optional workspace-relative file or directory path to filter the diff.' },
+          staged: { type: 'boolean', description: 'When true, show staged changes (--cached).' },
+          base: { type: 'string', description: 'Optional git ref or range (e.g. "HEAD~1", "main...HEAD").' },
+          statOnly: { type: 'boolean', description: 'When true, return only the --stat summary.' },
+        },
+      },
+      handler: async (input: unknown, context: ExecutionContext) => {
+        const rec = asRecord(input);
+        const relPath = str(rec, 'path').trim();
+        const staged = rec.staged === true;
+        const statOnly = rec.statOnly === true;
+        const base = str(rec, 'base').trim();
+        const args = ['diff'];
+        if (staged) args.push('--cached');
+        if (statOnly) args.push('--stat');
+        if (base) args.push(assertSafeGitRef(base));
+        if (relPath) {
+          const canonRoot = await workspace.getCanonicalRoot();
+          assertNotHarnessControlPath(workspace, relPath, canonRoot);
+          args.push('--', relPath);
+        } else {
+          args.push('--', '.', ':(exclude).harness');
+        }
+        const { stdout } = await runReadOnlyGit(workspace, args, context.signal);
+        const redacted = runtime?.secrets ? runtime.secrets.redactText(stdout) : stdout;
+        return {
+          ...(relPath ? { path: relPath } : {}),
+          staged,
+          ...(base ? { base } : {}),
+          diff: await capObservationSync(redacted, workspace, `git-diff-${context.requestId}`),
+        };
+      },
+    }),
+    capabilityBase('workspace.git_log', {
+      description: 'Read-only Git commit history (subject, hash, author, date) without shell access.',
+      risk: 'low',
+      sideEffects: [],
+      reversibility: 'reversible',
+      uiHints: { label: 'Git Log', group: 'workspace', previewFormat: 'table' },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          limit: { type: 'number', description: 'Maximum commits to return (default 10, cap 50).' },
+          path: { type: 'string', description: 'Optional workspace-relative path filter.' },
+          ref: { type: 'string', description: 'Optional git ref to start from (default HEAD).' },
+        },
+      },
+      handler: async (input: unknown, context: ExecutionContext) => {
+        const rec = asRecord(input);
+        const limitRaw = rec.limit;
+        const limit = typeof limitRaw === 'number' && Number.isFinite(limitRaw)
+          ? Math.max(1, Math.min(Math.floor(limitRaw), 50))
+          : 10;
+        const relPath = str(rec, 'path').trim();
+        const ref = str(rec, 'ref').trim();
+        const args = ['log', `-n`, String(limit), '--format=%H%x1f%h%x1f%an%x1f%aI%x1f%s'];
+        if (ref) args.push(assertSafeGitRef(ref));
+        if (relPath) {
+          const canonRoot = await workspace.getCanonicalRoot();
+          assertNotHarnessControlPath(workspace, relPath, canonRoot);
+          args.push('--', relPath);
+        }
+        const { stdout } = await runReadOnlyGit(workspace, args, context.signal);
+        const commits = stdout
+          .split(/\r?\n/)
+          .filter(Boolean)
+          .map(line => {
+            const [hash, shortHash, author, date, subject] = line.split('\x1f');
+            return { hash: hash ?? '', shortHash: shortHash ?? '', author: author ?? '', date: date ?? '', subject: subject ?? '' };
+          });
+        return { count: commits.length, commits };
       },
     }),
     capabilityBase('workspace.bash', {

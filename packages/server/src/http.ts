@@ -983,6 +983,7 @@ export async function startHarnessServer(
             mode: controller.getMode(filterSessionId),
             policyVersion: controller.grantbound.policy.version(),
             runningSessionIds: controller.listRunningSessions(),
+            subagentRuns: controller.listSubagentRuns(filterSessionId),
           })}\n\n`,
         );
         const client: SseClient = { res, filterSessionId };
@@ -2014,6 +2015,30 @@ export async function startHarnessServer(
           }
           return;
         }
+      }
+      if (method === 'GET' && path === '/api/subagent-runs') {
+        const sessionFilter = urlObj.searchParams.get('sessionId')?.trim() || undefined;
+        sendJson(req, res, 200, { runs: controller.listSubagentRuns(sessionFilter) }, allowedOrigins);
+        return;
+      }
+      const subagentRunCancelMatch = path.match(/^\/api\/subagent-runs\/([^/]+)\/cancel$/);
+      if (method === 'POST' && subagentRunCancelMatch) {
+        const runId = safeDecodeParam(subagentRunCancelMatch[1]!);
+        const cancelled = controller.cancelSubagentRun(runId);
+        const run = controller.getSubagentRun(runId);
+        sendJson(req, res, run ? 200 : 404, { cancelled, ...(run ? { run } : { error: 'subagent run not found' }) }, allowedOrigins);
+        return;
+      }
+      const subagentRunItemMatch = path.match(/^\/api\/subagent-runs\/([^/]+)$/);
+      if (method === 'GET' && subagentRunItemMatch) {
+        const runId = safeDecodeParam(subagentRunItemMatch[1]!);
+        const run = controller.getSubagentRun(runId);
+        if (!run) {
+          sendJson(req, res, 404, { error: 'subagent run not found' }, allowedOrigins);
+          return;
+        }
+        sendJson(req, res, 200, { run }, allowedOrigins);
+        return;
       }
       const skillItemMatch = path.match(/^\/api\/skills\/([^/]+)$/);
       if (skillItemMatch) {

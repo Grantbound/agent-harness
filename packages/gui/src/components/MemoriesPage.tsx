@@ -828,8 +828,38 @@ export function MemoriesPage({
                       <input
                         value={saAllow}
                         onChange={e => setSaAllow(e.target.value)}
-                        placeholder="workspace.read, workspace.glob, workspace.grep"
+                        placeholder="web.search, web.fetch, workspace.read, workspace.glob, workspace.grep"
                       />
+                      <div className="row-actions" style={{ marginTop: 6, flexWrap: 'wrap', gap: 6 }}>
+                        <button
+                          type="button"
+                          className="btn subtle tiny"
+                          onClick={() => setSaAllow('workspace.read, workspace.list, workspace.glob, workspace.grep, workspace.git_status, workspace.git_diff, workspace.git_log')}
+                        >
+                          Read-only
+                        </button>
+                        <button
+                          type="button"
+                          className="btn subtle tiny"
+                          onClick={() => setSaAllow('web.search, web.fetch, workspace.read, workspace.list, workspace.glob, workspace.grep')}
+                        >
+                          Web Research
+                        </button>
+                        <button
+                          type="button"
+                          className="btn subtle tiny"
+                          onClick={() => setSaAllow('workspace.read, workspace.list, workspace.glob, workspace.grep, workspace.git_status, workspace.git_diff, workspace.write, workspace.edit')}
+                        >
+                          Code Editor (no shell)
+                        </button>
+                        <button
+                          type="button"
+                          className="btn subtle tiny"
+                          onClick={() => setSaAllow('workspace.read, workspace.list, workspace.glob, workspace.grep, workspace.git_status, workspace.git_diff, workspace.write, workspace.edit, workspace.bash')}
+                        >
+                          Builder (+bash)
+                        </button>
+                      </div>
                     </label>
                     <label className="field">
                       <span>Model override <em className="muted">(optional)</em></span>

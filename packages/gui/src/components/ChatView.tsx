@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   apiFetch,
   attachmentRawUrl,
@@ -7,9 +7,12 @@ import {
   formatCapabilityLabel,
   formatRelativeTime,
   formatTokenCount,
+  groupFeedItems,
   suggestCommandPrefix,
+  summarizeToolGroup,
   uploadAttachmentFile,
   workspaceRawUrl,
+  type SubagentLinkInfo,
 } from '../api';
 import {
   startBrowserSpeechRecognition,
@@ -35,6 +38,7 @@ import {
   type QueuedMessageDto,
   type ReceiptDto,
   type SessionReverseResultDto,
+  type SubagentRunDto,
   type ThinkingLevel,
   type TokenUsageDto,
   type VoiceConfigDto,
@@ -92,6 +96,8 @@ interface ChatViewProps {
   sessionReceipts?: ReceiptDto[];
   sessionUsage?: TokenUsageDto;
   queuedMessages?: QueuedMessageDto[];
+  subagentRuns?: SubagentRunDto[];
+  initialRightDrawer?: 'none' | 'activity' | 'files' | 'subagents';
   onSendPrompt: (
     prompt: string,
     options?: {
@@ -103,6 +109,7 @@ interface ChatViewProps {
   onRemoveQueuedMessage?: (queueId: string) => Promise<void>;
   onSendQueuedNow?: (queueId: string) => Promise<void>;
   onCancelRun: () => Promise<void>;
+  onCancelSubagentRun?: (runId: string) => Promise<void>;
   onChangeChatMode: (mode: ApprovalMode) => Promise<void>;
   onRenameChat: (title: string) => Promise<void>;
   onResolveApproval: (
@@ -487,6 +494,185 @@ const ToolActivityRow = React.memo(function ToolActivityRow({
   );
 });
 
+function capabilityRiskTone(capId: string): 'low' | 'medium' | 'high' {
+  if (capId === 'workspace.bash' || capId === 'workspace.exec' || capId.startsWith('harness.subagent.')) return 'high';
+  if (capId === 'workspace.write' || capId === 'workspace.edit' || capId === 'workspace.revert' || capId === 'harness.memory.write_json') {
+    return 'medium';
+  }
+  return 'low';
+}
+
+const ToolActionGroup = React.memo(function ToolActionGroup({
+  items,
+  thoughts,
+  undoingReceiptId,
+  onUndo,
+}: {
+  items: FeedItem[];
+  thoughts: string[];
+  undoingReceiptId: string | null;
+  onUndo: (receiptId: string) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const summary = useMemo(() => summarizeToolGroup(items), [items]);
+  const liveTail = !expanded && summary.runningItem?.toolOutput
+    ? summary.runningItem.toolOutput.trimEnd().split('\n').filter(Boolean).slice(-2).join('\n')
+    : '';
+  const singleReversible = items.length === 1 && items[0]?.reversible && items[0]?.receiptId ? items[0] : null;
+
+  return (
+    <div className={`tool-group status-${summary.status}`}>
+      <div className="tool-group-bar">
+        <button
+          type="button"
+          className="tool-group-toggle"
+          aria-expanded={expanded}
+          onClick={() => setExpanded(v => !v)}
+        >
+          {expanded ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
+          <span className={`tool-dot status-${summary.status}`} />
+          <span className="tool-group-headline">{summary.headline}</span>
+          {summary.detail && <span className="tool-group-detail">{summary.detail}</span>}
+          {thoughts.length > 0 && (
+            <span className="badge tool-group-badge">
+              {thoughts.length} thought{thoughts.length === 1 ? '' : 's'}
+            </span>
+          )}
+          {summary.reversibleCount > 1 && (
+            <span className="badge tool-group-badge">{summary.reversibleCount} editable</span>
+          )}
+          <span className={`tool-status-label status-${summary.status}`}>
+            {summary.status === 'running'
+              ? 'Running…'
+              : summary.status === 'succeeded'
+                ? 'Done'
+                : summary.failedCount > 1
+                  ? `${summary.failedCount} issues`
+                  : summary.status}
+          </span>
+        </button>
+
+        {singleReversible && (
+          <button
+            type="button"
+            className="mini-undo-btn"
+            disabled={undoingReceiptId === singleReversible.receiptId}
+            title="Undo this file change via Grantbound checkpoint"
+            onClick={() => onUndo(singleReversible.receiptId!)}
+          >
+            <UndoIcon size={12} /> {undoingReceiptId === singleReversible.receiptId ? 'Undoing…' : 'Undo'}
+          </button>
+        )}
+      </div>
+
+      {liveTail && (
+        <pre className="code tool-live-tail" style={{ margin: '6px 0 0', fontSize: '11px', opacity: 0.85 }}>
+          <code>{liveTail}</code>
+        </pre>
+      )}
+
+      {expanded && (
+        <div className="tool-group-list">
+          {thoughts.map((thought, idx) => (
+            <div key={`thought-${idx}`} className="tool-group-thought">
+              <div className="tool-detail-label">Thought</div>
+              <pre className="reasoning-text">{thought}</pre>
+            </div>
+          ))}
+          {items.map(item => (
+            <ToolActivityRow
+              key={item.id}
+              item={item}
+              undoing={Boolean(item.receiptId && undoingReceiptId === item.receiptId)}
+              onUndo={onUndo}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+});
+
+function matchSubagentRunForLink(
+  link: SubagentLinkInfo,
+  runs: SubagentRunDto[],
+  sessionId: string | null,
+): SubagentRunDto | undefined {
+  if (link.runId) {
+    const byId = runs.find(r => r.runId === link.runId);
+    if (byId) return byId;
+  }
+  if (link.callId) {
+    const byCall = runs.find(r => r.parentCallId === link.callId);
+    if (byCall) return byCall;
+  }
+  if (sessionId) {
+    const bySessionAndName = runs.find(r => r.parentSessionId === sessionId && r.name === link.name);
+    if (bySessionAndName) return bySessionAndName;
+  }
+  return runs.find(r => r.name === link.name);
+}
+
+function subagentStatusText(status: SubagentRunDto['status'] | FeedItem['toolStatus'], background?: boolean, turns?: number): string {
+  if (status === 'running') return background ? 'Running in background' : 'Running';
+  if (status === 'completed' || status === 'succeeded') {
+    return turns && turns > 0 ? `Completed · ${turns} turn${turns === 1 ? '' : 's'}` : 'Completed';
+  }
+  if (status === 'cancelled') return 'Cancelled';
+  if (status === 'denied') return 'Denied';
+  return 'Failed';
+}
+
+const SubagentLinkGroup = React.memo(function SubagentLinkGroup({
+  links,
+  subagentRuns,
+  sessionId,
+  onOpenSubagentSidebar,
+}: {
+  links: SubagentLinkInfo[];
+  subagentRuns: SubagentRunDto[];
+  sessionId: string | null;
+  onOpenSubagentSidebar: (runId?: string) => void;
+}) {
+  return (
+    <div className="subagent-link-group" role="region" aria-label="Subagent activity links">
+      {links.map(link => {
+        const matched = matchSubagentRunForLink(link, subagentRuns, sessionId);
+        const status = matched?.status ?? (link.toolStatus === 'succeeded' ? 'completed' : link.toolStatus ?? 'completed');
+        const isBackground = matched?.background ?? link.background;
+        const turns = matched?.turns;
+        const dotClass = status === 'running'
+          ? 'status-running'
+          : status === 'completed'
+            ? 'status-succeeded'
+            : 'status-failed';
+        return (
+          <button
+            key={link.itemId}
+            type="button"
+            className={`subagent-link-card status-${status}`}
+            onClick={() => onOpenSubagentSidebar(matched?.runId ?? link.runId)}
+            title={`Open subagent "${link.name}" in sidebar`}
+          >
+            <span className={`tool-dot ${dotClass}`} />
+            <span className="subagent-link-main">
+              <span className="subagent-link-title">
+                <strong>Subagent: {matched?.displayName || link.name}</strong>
+                {isBackground && <span className="badge">background</span>}
+              </span>
+              <span className="subagent-link-sub">
+                {subagentStatusText(status, isBackground, turns)}
+                {matched?.activeTool && status === 'running' ? ` · ${matched.activeTool}` : ''}
+              </span>
+            </span>
+            <span className="subagent-link-cta">View in sidebar →</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+});
+
 const AssistantFeedBubble = React.memo(function AssistantFeedBubble({
   item,
   onOpenFile,
@@ -555,10 +741,13 @@ export function ChatView({
   sessionReceipts,
   sessionUsage,
   queuedMessages = [],
+  subagentRuns = [],
+  initialRightDrawer = 'none',
   onSendPrompt,
   onRemoveQueuedMessage,
   onSendQueuedNow,
   onCancelRun,
+  onCancelSubagentRun,
   onChangeChatMode,
   onRenameChat,
   onResolveApproval,
@@ -579,8 +768,11 @@ export function ChatView({
   const [modeInfoOpen, setModeInfoOpen] = useState(false);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [thinkingMenuOpen, setThinkingMenuOpen] = useState(false);
-  const [rightDrawer, setRightDrawer] = useState<'none' | 'activity' | 'files'>('none');
+  const [rightDrawer, setRightDrawer] = useState<'none' | 'activity' | 'files' | 'subagents'>(initialRightDrawer);
   const [activityScope, setActivityScope] = useState<'session' | 'all'>('session');
+  const [subagentScope, setSubagentScope] = useState<'session' | 'all'>('session');
+  const [selectedSubagentRunId, setSelectedSubagentRunId] = useState<string | null>(null);
+  const [cancellingSubagentId, setCancellingSubagentId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(sessionTitle);
   const [reasoningOpen, setReasoningOpen] = useState(false);
@@ -1202,6 +1394,42 @@ export function ChatView({
 
   const effectiveSessionReceipts = sessionReceipts ?? [];
   const activeDrawerReceipts = sessionId && activityScope === 'session' ? effectiveSessionReceipts : receipts;
+  const sessionSubagentRuns = useMemo(
+    () => (sessionId ? subagentRuns.filter(r => !r.parentSessionId || r.parentSessionId === sessionId) : subagentRuns),
+    [subagentRuns, sessionId],
+  );
+  const activeDrawerSubagents = sessionId && subagentScope === 'session' ? sessionSubagentRuns : subagentRuns;
+  const runningSubagentCount = subagentRuns.filter(r => r.status === 'running').length;
+  const activeSubagentRun = useMemo(
+    () =>
+      activeDrawerSubagents.find(r => r.runId === selectedSubagentRunId)
+      ?? subagentRuns.find(r => r.runId === selectedSubagentRunId)
+      ?? activeDrawerSubagents[0]
+      ?? subagentRuns[0]
+      ?? null,
+    [activeDrawerSubagents, subagentRuns, selectedSubagentRunId],
+  );
+  const handleOpenSubagentSidebar = useCallback((runId?: string) => {
+    setRightDrawer('subagents');
+    if (runId) {
+      setSelectedSubagentRunId(runId);
+      if (sessionId && !sessionSubagentRuns.some(r => r.runId === runId)) {
+        setSubagentScope('all');
+      }
+    }
+  }, [sessionId, sessionSubagentRuns]);
+  const handleStopSubagent = useCallback(async (runId: string) => {
+    if (!onCancelSubagentRun || cancellingSubagentId) return;
+    setCancellingSubagentId(runId);
+    try {
+      await onCancelSubagentRun(runId);
+    } finally {
+      setCancellingSubagentId(null);
+    }
+  }, [onCancelSubagentRun, cancellingSubagentId]);
+
+  const feedSegments = useMemo(() => groupFeedItems(feed), [feed]);
+
   const reversibleSessionCount = effectiveSessionReceipts.filter(
     r => r.reversibleBy && r.status === 'succeeded' && !r.reversedAt,
   ).length;
@@ -1321,6 +1549,23 @@ export function ChatView({
 
           <button
             type="button"
+            className={`header-pill ${rightDrawer === 'subagents' ? 'active' : ''} ${runningSubagentCount > 0 ? 'subagents-live' : ''}`}
+            onClick={() => setRightDrawer(d => (d === 'subagents' ? 'none' : 'subagents'))}
+            title="Inspect background & recent subagents"
+          >
+            {runningSubagentCount > 0 ? <span className="tool-dot status-running pulse-dot" /> : <SparklesIcon size={14} />}
+            <span>Subagents</span>
+            {(runningSubagentCount > 0 || sessionSubagentRuns.length > 0 || subagentRuns.length > 0) && (
+              <span className={`pill-count ${runningSubagentCount > 0 ? 'live' : ''}`}>
+                {runningSubagentCount > 0
+                  ? `${runningSubagentCount} active`
+                  : (sessionId ? sessionSubagentRuns.length : subagentRuns.length)}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
             className={`header-pill ${rightDrawer === 'activity' ? 'active' : ''}`}
             onClick={() => setRightDrawer(d => (d === 'activity' ? 'none' : 'activity'))}
             title="Toggle recent tool activity & undo history"
@@ -1377,7 +1622,30 @@ export function ChatView({
                 </div>
               ) : (
                 <>
-                  {feed.map(item => {
+                  {feedSegments.map(segment => {
+                    if (segment.kind === 'tool_group') {
+                      return (
+                        <ToolActionGroup
+                          key={segment.id}
+                          items={segment.items}
+                          thoughts={segment.thoughts}
+                          undoingReceiptId={undoingReceiptId}
+                          onUndo={handleToolUndo}
+                        />
+                      );
+                    }
+                    if (segment.kind === 'subagent_links') {
+                      return (
+                        <SubagentLinkGroup
+                          key={segment.id}
+                          links={segment.links}
+                          subagentRuns={subagentRuns}
+                          sessionId={sessionId}
+                          onOpenSubagentSidebar={handleOpenSubagentSidebar}
+                        />
+                      );
+                    }
+                    const item = segment.item;
                     if (item.kind === 'user') {
                       return (
                         <div key={item.id} className="bubble-row user">
@@ -1415,16 +1683,6 @@ export function ChatView({
                             {item.text && <div className="user-bubble-text">{item.text}</div>}
                           </div>
                         </div>
-                      );
-                    }
-                    if (item.kind === 'tool') {
-                      return (
-                        <ToolActivityRow
-                          key={item.id}
-                          item={item}
-                          undoing={Boolean(item.receiptId && undoingReceiptId === item.receiptId)}
-                          onUndo={handleToolUndo}
-                        />
                       );
                     }
                     if (item.kind === 'error') {
@@ -2084,6 +2342,186 @@ export function ChatView({
             </div>
           </div>
         </div>
+
+        {/* Subagents Sidebar Drawer */}
+        {rightDrawer === 'subagents' && (
+          <aside className="activity-drawer subagents-drawer" aria-label="Subagents sidebar">
+            <div className="drawer-header">
+              <div className="subagent-drawer-title">
+                <strong>Subagents ({activeDrawerSubagents.length})</strong>
+                {runningSubagentCount > 0 && (
+                  <span className="badge allow">{runningSubagentCount} running</span>
+                )}
+              </div>
+              <button type="button" className="btn subtle" onClick={() => setRightDrawer('none')}>Close</button>
+            </div>
+            {sessionId && (
+              <div className="drawer-toolbar" style={{ padding: '8px 12px', display: 'flex', flexDirection: 'column', gap: '8px', borderBottom: '1px solid var(--border, #2c2824)' }}>
+                <div className="segmented-control" role="tablist" aria-label="Subagents scope">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={subagentScope === 'session'}
+                    className={subagentScope === 'session' ? 'active' : ''}
+                    onClick={() => setSubagentScope('session')}
+                  >
+                    This chat ({sessionSubagentRuns.length})
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={subagentScope === 'all'}
+                    className={subagentScope === 'all' ? 'active' : ''}
+                    onClick={() => setSubagentScope('all')}
+                  >
+                    All workspace ({subagentRuns.length})
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="drawer-scroll">
+              {activeDrawerSubagents.length === 0 ? (
+                <div className="sidebar-empty">
+                  No subagents have run yet. When the agent spawns a subagent, it runs in the background so you can keep chatting uninterrupted, and its live logs, scoped Grantbound permissions, and output appear here.
+                </div>
+              ) : (
+                <>
+                  <div className="subagent-run-tabs" role="tablist" aria-label="Subagent runs">
+                    {activeDrawerSubagents.map(run => {
+                      const selected = activeSubagentRun?.runId === run.runId;
+                      const dotClass = run.status === 'running'
+                        ? 'status-running'
+                        : run.status === 'completed'
+                          ? 'status-succeeded'
+                          : 'status-failed';
+                      return (
+                        <button
+                          key={run.runId}
+                          type="button"
+                          role="tab"
+                          aria-selected={selected}
+                          className={`subagent-run-tab ${selected ? 'active' : ''}`}
+                          onClick={() => setSelectedSubagentRunId(run.runId)}
+                        >
+                          <span className={`tool-dot ${dotClass}`} />
+                          <span className="subagent-run-tab-name">{run.displayName || run.name}</span>
+                          {run.background && <span className="subagent-run-tab-bg">bg</span>}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {activeSubagentRun && (
+                    <div className="subagent-inspector-body">
+                      <div className="subagent-inspector-head">
+                        <div>
+                          <div className="subagent-inspector-name">
+                            {activeSubagentRun.displayName || activeSubagentRun.name}
+                          </div>
+                          <div className="subagent-inspector-meta">
+                            <span>{activeSubagentRun.background ? 'Background' : 'Inline'}</span>
+                            <span>·</span>
+                            <span>{activeSubagentRun.turns} turn{activeSubagentRun.turns === 1 ? '' : 's'}</span>
+                            <span>·</span>
+                            <span>{formatRelativeTime(activeSubagentRun.startedAt)}</span>
+                          </div>
+                        </div>
+                        <span
+                          className={`badge ${
+                            activeSubagentRun.status === 'completed'
+                              ? 'allow'
+                              : activeSubagentRun.status === 'running'
+                                ? 'warn'
+                                : 'danger'
+                          }`}
+                        >
+                          {activeSubagentRun.status}
+                        </span>
+                      </div>
+
+                      {activeSubagentRun.status === 'running' && onCancelSubagentRun && (
+                        <button
+                          type="button"
+                          className="btn danger-outline full-w"
+                          disabled={cancellingSubagentId === activeSubagentRun.runId}
+                          onClick={() => void handleStopSubagent(activeSubagentRun.runId)}
+                        >
+                          <StopIcon size={12} />{' '}
+                          {cancellingSubagentId === activeSubagentRun.runId ? 'Stopping subagent…' : 'Stop subagent'}
+                        </button>
+                      )}
+
+                      <div className="subagent-section">
+                        <div className="subagent-section-label">Goal</div>
+                        <div className="subagent-goal-text">{activeSubagentRun.goal}</div>
+                      </div>
+
+                      <div className="subagent-section">
+                        <div className="subagent-section-head">
+                          <span className="subagent-section-label">Grantbound Permissions ({activeSubagentRun.allow.length})</span>
+                          <span className="muted-tiny">
+                            {activeSubagentRun.status === 'running' ? 'Attenuated active' : 'Revoked on exit'}
+                          </span>
+                        </div>
+                        <div className="subagent-cap-list">
+                          {activeSubagentRun.allow.map(capId => (
+                            <span key={capId} className={`cap-pill risk-${capabilityRiskTone(capId)}`} title={capId}>
+                              {capId}
+                            </span>
+                          ))}
+                        </div>
+                        {activeSubagentRun.provenance.includes('untrusted_external') && (
+                          <div className="subagent-guardrail-note">
+                            <ShieldIcon size={12} /> Priority-50 external-input guardrail active (untrusted web/external data read).
+                          </div>
+                        )}
+                      </div>
+
+                      {activeSubagentRun.usage && (activeSubagentRun.usage.inputTokens > 0 || activeSubagentRun.usage.outputTokens > 0) && (
+                        <div className="subagent-inspector-meta mono">
+                          Tokens: {formatTokenCount(activeSubagentRun.usage.inputTokens)} in · {formatTokenCount(activeSubagentRun.usage.outputTokens)} out
+                        </div>
+                      )}
+
+                      {activeSubagentRun.error && (
+                        <div className="alert-error" style={{ fontSize: 12 }}>
+                          {activeSubagentRun.error}
+                        </div>
+                      )}
+
+                      {activeSubagentRun.text && (
+                        <div className="subagent-section">
+                          <div className="subagent-section-label">Output</div>
+                          <div className="subagent-output-box">
+                            <MarkdownContent
+                              text={activeSubagentRun.text}
+                              onOpenFile={onReadWorkspaceFile ? handleOpenFileFromMessage : undefined}
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="subagent-section">
+                        <div className="subagent-section-label">Activity Log ({activeSubagentRun.logs.length})</div>
+                        <div className="subagent-log-list">
+                          {activeSubagentRun.logs.map((entry, idx) => (
+                            <div key={`${entry.at}-${idx}`} className={`subagent-log-row kind-${entry.kind}`}>
+                              <span className="subagent-log-time">
+                                {new Date(entry.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+                              </span>
+                              <span className="subagent-log-text">{entry.summary}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          </aside>
+        )}
 
         {/* Optional Slide-Over Activity / Undo Drawer */}
         {rightDrawer === 'activity' && (

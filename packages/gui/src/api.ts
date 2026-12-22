@@ -21,12 +21,20 @@ const CAPABILITY_LABELS: Record<string, string> = {
   'workspace.write': 'Write file',
   'workspace.edit': 'Edit file',
   'workspace.revert': 'Revert file change',
+  'workspace.list': 'List directory',
   'workspace.glob': 'Find files',
   'workspace.grep': 'Search code',
+  'workspace.git_status': 'Git status',
+  'workspace.git_diff': 'Git diff',
+  'workspace.git_log': 'Git log',
   'workspace.bash': 'Run shell command',
   'workspace.exec': 'Execute script',
+  'web.fetch': 'Fetch web page',
+  'web.search': 'Search web',
   'harness.subagent.create': 'Create subagent',
   'harness.subagent.run': 'Run subagent',
+  'harness.subagent.status': 'Check subagent',
+  'harness.subagent.cancel': 'Cancel subagent',
   'harness.memory.append_progress': 'Append progress note',
   'harness.memory.write': 'Save memory',
   'harness.memory.write_json': 'Save memory',
@@ -69,6 +77,14 @@ export function summarizeToolAction(name: string, rawArgs?: string): string {
   if (!rawArgs) return label;
   try {
     const parsed = JSON.parse(rawArgs) as Record<string, unknown>;
+    if (typeof parsed.url === 'string' && parsed.url) {
+      const u = parsed.url.length > 64 ? `${parsed.url.slice(0, 64)}…` : parsed.url;
+      return `${label} ${u}`;
+    }
+    if (typeof parsed.query === 'string' && parsed.query) {
+      const q = parsed.query.length > 64 ? `${parsed.query.slice(0, 64)}…` : parsed.query;
+      return `${label} "${q}"`;
+    }
     if (typeof parsed.path === 'string' && parsed.path) return `${label} ${parsed.path}`;
     if (typeof parsed.command === 'string' && parsed.command) {
       const cmd = parsed.command.length > 64 ? `${parsed.command.slice(0, 64)}…` : parsed.command;
@@ -76,6 +92,7 @@ export function summarizeToolAction(name: string, rawArgs?: string): string {
     }
     if (typeof parsed.pattern === 'string' && parsed.pattern) return `${label} "${parsed.pattern}"`;
     if (typeof parsed.name === 'string' && parsed.name) return `${label} ${parsed.name}`;
+    if (typeof parsed.runId === 'string' && parsed.runId) return `${label} ${parsed.runId}`;
   } catch {
     // ignore invalid JSON
   }
@@ -218,6 +235,7 @@ export function eventsToFeed(events: SessionEventDto[], reversibleReceiptIds: Se
       }
     } else if (ev.kind === 'tool' && ev.name) {
       const argsStr = ev.input !== undefined ? JSON.stringify(ev.input, null, 2) : undefined;
+      const subagentRunId = ev.name === 'harness.subagent.run' ? extractSubagentRunId(ev.observation) : undefined;
       out.push({
         id: `ev-t-${idx}-${ev.receiptId ?? idx}`,
         kind: 'tool',
@@ -229,6 +247,7 @@ export function eventsToFeed(events: SessionEventDto[], reversibleReceiptIds: Se
         toolStatus: ev.status === 'succeeded' ? 'succeeded' : ev.status === 'denied' ? 'denied' : 'failed',
         receiptId: ev.receiptId,
         reversible: Boolean(ev.receiptId && reversibleReceiptIds.has(ev.receiptId)),
+        ...(subagentRunId ? { subagentRunId } : {}),
       });
     } else if (ev.kind === 'denied' && ev.name) {
       out.push({
@@ -242,6 +261,197 @@ export function eventsToFeed(events: SessionEventDto[], reversibleReceiptIds: Se
     }
   });
   return out;
+}
+
+export function extractSubagentRunId(rawOutput?: string): string | undefined {
+  if (!rawOutput) return undefined;
+  try {
+    const parsed = JSON.parse(rawOutput) as Record<string, unknown>;
+    if (typeof parsed.runId === 'string' && parsed.runId.trim()) return parsed.runId.trim();
+  } catch {
+    const m = rawOutput.match(/"runId"\s*:\s*"([^"]+)"/) ?? rawOutput.match(/runId:\s*(sub_[a-zA-Z0-9_-]+)/);
+    if (m?.[1]) return m[1];
+  }
+  return undefined;
+}
+
+export interface SubagentLinkInfo {
+  itemId: string;
+  callId?: string;
+  runId?: string;
+  name: string;
+  goal?: string;
+  background?: boolean;
+  toolStatus?: FeedItem['toolStatus'];
+}
+
+export function extractSubagentLinkInfo(item: FeedItem): SubagentLinkInfo {
+  let name = '';
+  let goal: string | undefined;
+  let background: boolean | undefined;
+  let runId = item.subagentRunId ?? extractSubagentRunId(item.toolOutput);
+  if (item.toolArgs) {
+    try {
+      const parsed = JSON.parse(item.toolArgs) as Record<string, unknown>;
+      if (typeof parsed.name === 'string' && parsed.name.trim()) name = parsed.name.trim();
+      if (typeof parsed.goal === 'string' && parsed.goal.trim()) goal = parsed.goal.trim();
+      if (typeof parsed.background === 'boolean') background = parsed.background;
+    } catch {
+      // ignore invalid JSON
+    }
+  }
+  if (!name && item.text) {
+    name = item.text.replace(/^Run subagent\s+/i, '').trim();
+  }
+  if (!runId && item.toolOutput) {
+    runId = extractSubagentRunId(item.toolOutput);
+  }
+  if (item.toolOutput) {
+    try {
+      const outObj = JSON.parse(item.toolOutput) as Record<string, unknown>;
+      if (typeof outObj.background === 'boolean') background = outObj.background;
+      if (!name && typeof outObj.name === 'string' && outObj.name.trim()) name = outObj.name.trim();
+    } catch {
+      // ignore
+    }
+  }
+  return {
+    itemId: item.id,
+    callId: item.callId,
+    runId,
+    name: name || 'subagent',
+    goal,
+    background,
+    toolStatus: item.toolStatus,
+  };
+}
+
+export type FeedSegment =
+  | { kind: 'item'; id: string; item: FeedItem }
+  | { kind: 'tool_group'; id: string; items: FeedItem[]; thoughts: string[] }
+  | { kind: 'subagent_links'; id: string; links: SubagentLinkInfo[] };
+
+function isSubagentRunFeedItem(item: FeedItem): boolean {
+  return item.kind === 'tool' && item.toolName === 'harness.subagent.run';
+}
+
+function isReasoningOnlyAssistant(item: FeedItem): boolean {
+  return item.kind === 'assistant' && !item.text.trim() && Boolean(item.reasoning?.trim());
+}
+
+/** Group consecutive non-subagent tool calls (and adjacent reasoning-only fragments) into a single
+ * collapsible action block, while extracting harness.subagent.run entries into compact sidebar links. */
+export function groupFeedItems(feed: FeedItem[]): FeedSegment[] {
+  const segments: FeedSegment[] = [];
+
+  for (let i = 0; i < feed.length; i++) {
+    const item = feed[i]!;
+
+    if (isSubagentRunFeedItem(item)) {
+      const link = extractSubagentLinkInfo(item);
+      const prev = segments[segments.length - 1];
+      if (prev && prev.kind === 'subagent_links') {
+        prev.links.push(link);
+      } else {
+        segments.push({ kind: 'subagent_links', id: `sublinks-${item.id}`, links: [link] });
+      }
+      continue;
+    }
+
+    if (item.kind === 'tool') {
+      const prev = segments[segments.length - 1];
+      if (prev && prev.kind === 'tool_group') {
+        prev.items.push(item);
+      } else {
+        segments.push({ kind: 'tool_group', id: `tgroup-${item.id}`, items: [item], thoughts: [] });
+      }
+      continue;
+    }
+
+    // Fold reasoning-only assistant fragments into an adjacent tool group so a multi-step agent turn
+    // stays collapsed in one clean block instead of fragmenting into multiple tool groups.
+    if (isReasoningOnlyAssistant(item)) {
+      const prev = segments[segments.length - 1];
+      const next = feed[i + 1];
+      const nextIsTool = Boolean(next && next.kind === 'tool' && !isSubagentRunFeedItem(next));
+      if (prev && prev.kind === 'tool_group') {
+        prev.thoughts.push(item.reasoning!.trim());
+        continue;
+      }
+      if (nextIsTool) {
+        segments.push({
+          kind: 'tool_group',
+          id: `tgroup-${item.id}`,
+          items: [],
+          thoughts: [item.reasoning!.trim()],
+        });
+        continue;
+      }
+    }
+
+    segments.push({ kind: 'item', id: item.id, item });
+  }
+
+  return segments.filter(seg => seg.kind !== 'tool_group' || seg.items.length > 0 || seg.thoughts.length > 0);
+}
+
+export function summarizeToolGroup(items: FeedItem[]): {
+  headline: string;
+  detail: string;
+  status: 'running' | 'succeeded' | 'denied' | 'failed';
+  reversibleCount: number;
+  failedCount: number;
+  runningItem?: FeedItem;
+} {
+  const runningItem = items.find(i => i.toolStatus === 'running');
+  const failedCount = items.filter(i => i.toolStatus === 'failed' || i.toolStatus === 'denied').length;
+  const reversibleCount = items.filter(i => i.reversible && i.receiptId).length;
+  const status: 'running' | 'succeeded' | 'denied' | 'failed' = runningItem
+    ? 'running'
+    : items.some(i => i.toolStatus === 'failed')
+      ? 'failed'
+      : items.some(i => i.toolStatus === 'denied')
+        ? 'denied'
+        : 'succeeded';
+
+  if (items.length === 1) {
+    const only = items[0]!;
+    return {
+      headline: only.text,
+      detail: '',
+      status,
+      reversibleCount,
+      failedCount,
+      runningItem,
+    };
+  }
+
+  // Summarize breakdown by capability label (e.g. "Read file ×3, Search code, Edit file")
+  const counts = new Map<string, number>();
+  for (const item of items) {
+    const label = item.toolName ? formatCapabilityLabel(item.toolName) : 'Action';
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+  }
+  const parts: string[] = [];
+  for (const [label, count] of counts) {
+    parts.push(count > 1 ? `${label} ×${count}` : label);
+    if (parts.length >= 3) break;
+  }
+  if (counts.size > 3) {
+    parts.push(`+${counts.size - 3} more`);
+  }
+
+  const headline = runningItem
+    ? `Running: ${runningItem.text}`
+    : `Used ${items.length} tool${items.length === 1 ? '' : 's'}`;
+  return {
+    headline,
+    detail: parts.join(' · '),
+    status,
+    reversibleCount,
+    failedCount,
+    runningItem,
+  };
 }
 
 export function basenamePath(fullPath: string): string {

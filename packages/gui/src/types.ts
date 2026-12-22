@@ -530,6 +530,42 @@ export interface SubagentDto {
   promptText?: string;
 }
 
+export type SubagentRunStatus = 'running' | 'completed' | 'failed' | 'cancelled';
+
+export interface SubagentRunLogEntryDto {
+  at: string;
+  kind: 'status' | 'tool_start' | 'tool_end' | 'progress' | 'error';
+  summary: string;
+  toolName?: string;
+  status?: string;
+}
+
+export interface SubagentRunDto {
+  runId: string;
+  name: string;
+  displayName?: string;
+  subjectId: string;
+  parentSessionId?: string;
+  parentCallId?: string;
+  childSessionId?: string;
+  goal: string;
+  allow: string[];
+  background: boolean;
+  status: SubagentRunStatus;
+  startedAt: string;
+  updatedAt: string;
+  finishedAt?: string;
+  turns: number;
+  stopReason?: string;
+  activeTool?: string;
+  text?: string;
+  error?: string;
+  provenance: string[];
+  delegationIds: string[];
+  usage?: TokenUsageDto;
+  logs: SubagentRunLogEntryDto[];
+}
+
 export interface FeedItem {
   id: string;
   kind: 'user' | 'assistant' | 'tool' | 'error';
@@ -540,12 +576,14 @@ export interface FeedItem {
   modelId?: string;
   modelLabel?: string;
   thinkingLevel?: ThinkingLevel;
+  callId?: string;
   toolName?: string;
   toolArgs?: string;
   toolOutput?: string;
   toolStatus?: 'running' | 'succeeded' | 'denied' | 'failed';
   receiptId?: string;
   reversible?: boolean;
+  subagentRunId?: string;
 }
 
 export interface DesktopBridge {

@@ -20,6 +20,56 @@ export const DEFAULT_SUBAGENT_ALLOW: readonly string[] = [
   'harness.features.read',
 ];
 
+export type SubagentToolProfile = 'readonly' | 'research' | 'editor' | 'builder';
+
+/** Curated fine-scoped capability profiles so subagents can get least-privilege
+ * tools (like web.search, web.fetch, workspace.list, workspace.git_*) without
+ * granting high-risk workspace.bash or workspace.exec. */
+export const SUBAGENT_TOOL_PROFILES: Record<SubagentToolProfile, readonly string[]> = {
+  readonly: [
+    'workspace.read',
+    'workspace.list',
+    'workspace.glob',
+    'workspace.grep',
+    'workspace.git_status',
+    'workspace.git_diff',
+    'workspace.git_log',
+    'harness.memory.read',
+    'harness.skill.read',
+    'harness.features.read',
+  ],
+  research: [
+    'web.search',
+    'web.fetch',
+    'workspace.read',
+    'workspace.list',
+    'workspace.glob',
+    'workspace.grep',
+    'harness.memory.read',
+  ],
+  editor: [
+    'workspace.read',
+    'workspace.list',
+    'workspace.glob',
+    'workspace.grep',
+    'workspace.git_status',
+    'workspace.git_diff',
+    'workspace.write',
+    'workspace.edit',
+  ],
+  builder: [
+    'workspace.read',
+    'workspace.list',
+    'workspace.glob',
+    'workspace.grep',
+    'workspace.git_status',
+    'workspace.git_diff',
+    'workspace.write',
+    'workspace.edit',
+    'workspace.bash',
+  ],
+};
+
 export interface SubagentSpec {
   id: string;
   name: string;

@@ -1004,7 +1004,7 @@ async function dispatchTool(options: {
         callbacks.onToolProgress(call.id, chunk);
       }
     },
-    context,
+    context: { ...context, toolCallId: call.id },
   });
 
   // Bind checkpoint to receiptId so grantbound.reverse(receiptId) can restore the file
@@ -1019,7 +1019,7 @@ async function dispatchTool(options: {
     for (const tag of capObj.provenanceTags) sessionProvenance.add(tag);
   }
   if (
-    call.name === 'harness.subagent.run'
+    (call.name === 'harness.subagent.run' || call.name === 'harness.subagent.status')
     && result
     && typeof result === 'object'
     && Array.isArray((result as { provenance?: unknown }).provenance)

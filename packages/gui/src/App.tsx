@@ -1,5 +1,5 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { apiFetch, apiJson, basenamePath, eventsToFeed, extractThinkBlocks, summarizeToolAction } from './api';
+import { apiFetch, apiJson, basenamePath, eventsToFeed, extractSubagentRunId, extractThinkBlocks, summarizeToolAction } from './api';
 import { ChatView } from './components/ChatView';
 import { DeleteProjectModal } from './components/DeleteProjectModal';
 import { Sidebar } from './components/Sidebar';
@@ -39,6 +39,7 @@ import type {
   SkillContentDto,
   StudioSettingsDto,
   SubagentDto,
+  SubagentRunDto,
   ThinkingLevel,
   TokenUsageDto,
   VarDto,
@@ -115,6 +116,7 @@ export function App() {
   const [memorySnapshot, setMemorySnapshot] = useState<MemorySnapshotDto | null>(null);
   const [instructions, setInstructions] = useState<InstructionsSnapshotDto | null>(null);
   const [subagents, setSubagents] = useState<SubagentDto[]>([]);
+  const [subagentRuns, setSubagentRuns] = useState<SubagentRunDto[]>([]);
 
   const [installEvent, setInstallEvent] = useState<BeforeInstallPromptEvent | null>(null);
 
@@ -226,6 +228,7 @@ export function App() {
       mem,
       inst,
       sub,
+      subRuns,
     ] = await Promise.all([
       safeFetch('config', apiJson<StudioSettingsDto>('/api/config'), null),
       safeFetch('sessions', apiJson<{ sessions: SessionSummaryDto[] }>('/api/sessions'), { sessions: [] }),
@@ -254,6 +257,7 @@ export function App() {
       safeFetch('memory', apiJson<MemorySnapshotDto>('/api/memory'), null),
       safeFetch('instructions', apiJson<InstructionsSnapshotDto>('/api/instructions'), null),
       safeFetch('subagents', apiJson<{ subagents: SubagentDto[] }>('/api/subagents'), { subagents: [] }),
+      safeFetch('subagent runs', apiJson<{ runs: SubagentRunDto[] }>('/api/subagent-runs'), { runs: [] }),
     ]);
 
     if (failedEndpoints.length > 0) {
@@ -303,6 +307,7 @@ export function App() {
     setMemorySnapshot(mem);
     setInstructions(inst);
     setSubagents(sub.subagents ?? []);
+    setSubagentRuns(subRuns.runs ?? []);
 
     return { health: h, sessions: nextSessions, receipts: nextReceipts };
   }, []);
@@ -488,6 +493,7 @@ export function App() {
       setStreamingReasoning('');
       setRunningSessions(new Set());
       setQueuedBySession({});
+      setSubagentRuns([]);
       setApprovals([]);
       setViews([]);
       setGlobalError(null);
@@ -636,8 +642,26 @@ export function App() {
           if (Array.isArray(msg.runningSessionIds)) {
             setRunningSessions(new Set(msg.runningSessionIds));
           }
+          if (Array.isArray(msg.subagentRuns)) {
+            setSubagentRuns(msg.subagentRuns as SubagentRunDto[]);
+          }
           if (typeof msg.workspace === 'string' && msg.workspace) {
             lastWorkspacePathRef.current = msg.workspace;
+          }
+        } else if (msg.type === 'subagent_run_updated' && msg.run) {
+          const updatedRun = msg.run as SubagentRunDto;
+          setSubagentRuns(prev => {
+            const next = prev.filter(r => r.runId !== updatedRun.runId);
+            next.push(updatedRun);
+            next.sort((a, b) => {
+              if (a.status === 'running' && b.status !== 'running') return -1;
+              if (b.status === 'running' && a.status !== 'running') return 1;
+              return b.startedAt.localeCompare(a.startedAt);
+            });
+            return next;
+          });
+          if (updatedRun.status !== 'running') {
+            scheduleRuntimeRefresh(false);
           }
         } else if (msg.type === 'workspace_changed') {
           const nextPath = typeof msg.workspace === 'string' ? msg.workspace : undefined;
@@ -694,6 +718,15 @@ export function App() {
           streamingReasoningRef.current = '';
           setStreamingText('');
           setStreamingReasoning('');
+          const nextToolItem: FeedItem = {
+            id: `tool-${msg.callId}`,
+            kind: 'tool',
+            callId: msg.callId,
+            text: summarizeToolAction(msg.name, msg.arguments),
+            toolName: msg.name,
+            toolArgs: msg.arguments,
+            toolStatus: 'running',
+          };
           if (parsedPre.text || combinedReasoning) {
             setFeed(prev => [
               ...prev,
@@ -703,27 +736,10 @@ export function App() {
                 text: parsedPre.text,
                 ...(combinedReasoning ? { reasoning: combinedReasoning } : {}),
               },
-              {
-                id: `tool-${msg.callId}`,
-                kind: 'tool',
-                text: summarizeToolAction(msg.name, msg.arguments),
-                toolName: msg.name,
-                toolArgs: msg.arguments,
-                toolStatus: 'running',
-              },
+              nextToolItem,
             ]);
           } else {
-            setFeed(prev => [
-              ...prev,
-              {
-                id: `tool-${msg.callId}`,
-                kind: 'tool',
-                text: summarizeToolAction(msg.name, msg.arguments),
-                toolName: msg.name,
-                toolArgs: msg.arguments,
-                toolStatus: 'running',
-              },
-            ]);
+            setFeed(prev => [...prev, nextToolItem]);
           }
         } else if (msg.type === 'tool_progress' && msg.sessionId === currentSid) {
           const chunkText = typeof msg.chunk?.text === 'string' ? msg.chunk.text : '';
@@ -740,9 +756,13 @@ export function App() {
           if (msg.sessionId === currentSid) {
             setFeed(prev => {
               const idx = prev.findIndex(item => item.id === `tool-${msg.callId}`);
+              const subagentRunId = msg.name === 'harness.subagent.run'
+                ? extractSubagentRunId(msg.observation)
+                : undefined;
               const updated: FeedItem = {
                 id: `tool-${msg.callId}`,
                 kind: 'tool',
+                callId: msg.callId,
                 text: summarizeToolAction(msg.name, idx >= 0 ? prev[idx]!.toolArgs : undefined),
                 toolName: msg.name,
                 toolArgs: idx >= 0 ? prev[idx]!.toolArgs : undefined,
@@ -755,6 +775,7 @@ export function App() {
                       : 'failed',
                 receiptId: msg.receipt?.id,
                 reversible: Boolean(msg.receipt?.reversibleBy && msg.receipt?.status === 'succeeded' && !msg.receipt?.reversedAt),
+                ...(subagentRunId ? { subagentRunId } : {}),
               };
               if (idx >= 0) {
                 const copy = [...prev];
@@ -1181,6 +1202,21 @@ export function App() {
       });
     } catch (err) {
       reportError(err, 'Failed to stop run');
+    }
+  };
+
+  const handleCancelSubagentRun = async (runId: string) => {
+    try {
+      const res = await apiJson<{ cancelled: boolean; run?: SubagentRunDto }>(
+        `/api/subagent-runs/${encodeURIComponent(runId)}/cancel`,
+        { method: 'POST' },
+      );
+      if (res.run) {
+        const updated = res.run;
+        setSubagentRuns(prev => prev.map(r => (r.runId === updated.runId ? updated : r)));
+      }
+    } catch (err) {
+      reportError(err, 'Failed to stop subagent');
     }
   };
 
@@ -1944,10 +1980,12 @@ export function App() {
             sessionReceipts={sessionReceipts}
             sessionUsage={activeSessionId ? sessionUsage[activeSessionId] : undefined}
             queuedMessages={activeSessionId ? (queuedBySession[activeSessionId] ?? EMPTY_QUEUED) : EMPTY_QUEUED}
+            subagentRuns={subagentRuns}
             onSendPrompt={handleSendPrompt}
             onRemoveQueuedMessage={handleRemoveQueuedMessage}
             onSendQueuedNow={handleSendQueuedNow}
             onCancelRun={handleCancelRun}
+            onCancelSubagentRun={handleCancelSubagentRun}
             onChangeChatMode={handleChangeChatMode}
             onRenameChat={title => (activeSessionId ? handleRenameSession(activeSessionId, title) : Promise.resolve())}
             onResolveApproval={handleResolveApproval}

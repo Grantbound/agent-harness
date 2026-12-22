@@ -11,8 +11,15 @@ import {
 } from './grants.js';
 import type { HarnessRuntime } from './runtime.js';
 import { SecretManager } from './secrets.js';
-import { subagentCreateCapability, subagentRunCapability } from './subagent-tool.js';
+import { SubagentJobManager } from './subagent-jobs.js';
+import {
+  subagentCancelCapability,
+  subagentCreateCapability,
+  subagentRunCapability,
+  subagentStatusCapability,
+} from './subagent-tool.js';
 import { codingCapabilities } from './tools.js';
+import { webCapabilities } from './web-tools.js';
 import type { Workspace } from './workspace.js';
 
 export type { HarnessRuntime } from './runtime.js';
@@ -47,6 +54,7 @@ export interface CreateHarnessCupOptions {
   confirmationKey?: string;
   osSandbox?: 'auto' | 'strict' | 'off';
   checkpointOptions?: CheckpointManagerOptions;
+  defaultSubagentBackground?: boolean;
 }
 
 export function createHarnessCup(
@@ -72,6 +80,8 @@ export function createHarnessCup(
     secrets,
     approvalMode,
     osSandbox: opts.osSandbox ?? 'auto',
+    subagentJobs: new SubagentJobManager(),
+    defaultSubagentBackground: opts.defaultSubagentBackground ?? false,
   };
 
   const grantbound = denyByDefault({
@@ -88,8 +98,11 @@ export function createHarnessCup(
 
   const capabilities = [
     ...codingCapabilities(workspace, store, runtime),
+    ...webCapabilities(workspace, runtime),
     subagentCreateCapability(workspace, runtime),
     subagentRunCapability(workspace, runtime),
+    subagentStatusCapability(workspace, runtime),
+    subagentCancelCapability(workspace, runtime),
   ];
   for (const capability of capabilities) {
     grantbound.register(capability);
