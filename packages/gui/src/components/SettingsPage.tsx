@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { apiFetch, apiJson, formatCapabilityLabel, formatRelativeTime } from '../api';
 import { startWavRecording, type ActiveRecording } from '../audio';
 import type { AuthorizedViewDto } from '../grantbound-renderer';
@@ -397,6 +397,7 @@ export function SettingsPage({
   const [verifyOnStopCommand, setVerifyOnStopCommand] = useState('');
   const [showEngineTuning, setShowEngineTuning] = useState(false);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
+  const diagnosticsAutoExpandedRef = useRef(false);
   const [generalDirty, setGeneralDirty] = useState(false);
   const [savingGeneral, setSavingGeneral] = useState(false);
   const [savingDefaults, setSavingDefaults] = useState(false);
@@ -427,15 +428,21 @@ export function SettingsPage({
   const [voiceTestState, setVoiceTestState] = useState<'idle' | 'recording' | 'transcribing'>('idle');
   const [voiceTestResult, setVoiceTestResult] = useState<string | null>(null);
   const testRecorderRef = useRef<ActiveRecording | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
 
-  // Dirty-tracking refs so background refreshes / theme toggles do not overwrite unsaved form inputs
-  const generalDirtyRef = useRef(false);
+  // Separate dirty-tracking refs for Form 1 (model), Form 2 (defaults), and Voice so saving one form never wipes another
+  const modelDirtyRef = useRef(false);
+  const defaultsDirtyRef = useRef(false);
   const voiceDirtyRef = useRef(false);
   const lastWorkspaceRef = useRef<string | undefined>(undefined);
 
   const markGeneralDirty = () => {
-    generalDirtyRef.current = true;
+    modelDirtyRef.current = true;
     setGeneralDirty(true);
+  };
+
+  const markDefaultsDirty = () => {
+    defaultsDirtyRef.current = true;
   };
 
   // 1-Click Local Voice Model catalog & download progress
@@ -476,6 +483,7 @@ export function SettingsPage({
   const [showAddPolicyForm, setShowAddPolicyForm] = useState(false);
   const [newPolId, setNewPolId] = useState('');
   const [newPolEffect, setNewPolEffect] = useState<'allow' | 'deny'>('deny');
+  const [newPolPrincipalMode, setNewPolPrincipalMode] = useState<'agent:coder' | 'type:agent' | '__custom__'>('agent:coder');
   const [newPolPrincipal, setNewPolPrincipal] = useState('agent:coder');
   const [newPolOperations, setNewPolOperations] = useState('execute');
   const [newPolResourceId, setNewPolResourceId] = useState('workspace.bash');
@@ -489,11 +497,17 @@ export function SettingsPage({
     if (!settings) return;
     if (lastWorkspaceRef.current !== settings.workspace) {
       lastWorkspaceRef.current = settings.workspace;
-      generalDirtyRef.current = false;
+      modelDirtyRef.current = false;
+      defaultsDirtyRef.current = false;
       setGeneralDirty(false);
       voiceDirtyRef.current = false;
+      diagnosticsAutoExpandedRef.current = false;
     }
-    if (!generalDirtyRef.current) {
+    if (!diagnosticsAutoExpandedRef.current && settings.doctor.warnings.length > 0) {
+      diagnosticsAutoExpandedRef.current = true;
+      setShowDiagnostics(true);
+    }
+    if (!modelDirtyRef.current) {
       const nextProvider = settings.config.provider ?? 'anthropic';
       const nextBaseUrl = settings.config.baseUrl ?? '';
       setProvider(nextProvider);
@@ -502,6 +516,8 @@ export function SettingsPage({
       setBaseUrl(nextBaseUrl);
       setShowCustomBaseUrl(Boolean(nextBaseUrl && nextProvider === 'anthropic'));
       setCliPath(settings.config.cliPath ?? '');
+    }
+    if (!defaultsDirtyRef.current) {
       setDefaultMode(settings.defaultMode ?? settings.config.approvalMode ?? 'ask');
       setOsSandbox(settings.effectiveOsSandbox ?? settings.config.osSandbox ?? 'auto');
       setReasoningEffort(settings.config.reasoningEffort ?? '');
@@ -516,11 +532,11 @@ export function SettingsPage({
     if (v && !voiceDirtyRef.current) {
       setVoiceEngine(v.engine ?? 'local-http');
       setVoicePreset(v.preset ?? '');
-      if (v.endpoint !== undefined) setVoiceEndpoint(v.endpoint);
-      if (v.model !== undefined) setVoiceModel(v.model);
-      if (v.binaryPath !== undefined) setVoiceBinary(v.binaryPath);
-      if (v.modelPath !== undefined) setVoiceModelPath(v.modelPath);
-      if (v.commandTemplate !== undefined) setVoiceCommand(v.commandTemplate);
+      setVoiceEndpoint(v.endpoint ?? '');
+      setVoiceModel(v.model ?? '');
+      setVoiceBinary(v.binaryPath ?? '');
+      setVoiceModelPath(v.modelPath ?? '');
+      setVoiceCommand(v.commandTemplate ?? '');
       setVoiceLanguage(v.language ?? 'auto');
       setVoiceApiKeySecret(v.apiKeySecret ?? '');
       setVoiceAutoSend(Boolean(v.autoSend));
@@ -531,13 +547,18 @@ export function SettingsPage({
   useEffect(() => {
     return () => {
       testRecorderRef.current?.cancel();
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
     };
   }, []);
 
   const flash = useCallback((msg: string) => {
     setFormError(null);
     setSavedToast(msg);
-    setTimeout(() => setSavedToast(null), 2600);
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
+      setSavedToast(null);
+    }, 2600);
   }, []);
 
   const refreshVoiceModels = useCallback(async () => {
@@ -630,6 +651,7 @@ export function SettingsPage({
       const data = await res.json().catch(() => ({})) as { models?: VoiceModelStatusDto[]; error?: string };
       if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
       if (data.models) setVoiceModels(data.models);
+      await onRefreshSettings();
       flash(`Removed downloaded files for ${m.name}.`);
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Failed to remove voice model');
@@ -672,7 +694,7 @@ export function SettingsPage({
         cliPath: isCliProvider ? cliPath.trim() : '',
         ...(!isCliProvider && apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
       });
-      generalDirtyRef.current = false;
+      modelDirtyRef.current = false;
       setGeneralDirty(false);
       setApiKey('');
       flash(`Saved ${activeTileDef.label} model settings.`);
@@ -701,8 +723,7 @@ export function SettingsPage({
         postEditCommand: postEditCommand.trim(),
         verifyOnStopCommand: verifyOnStopCommand.trim(),
       });
-      generalDirtyRef.current = false;
-      setGeneralDirty(false);
+      defaultsDirtyRef.current = false;
       flash('Workspace defaults & runtime settings saved.');
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Failed to save workspace defaults');
@@ -736,8 +757,8 @@ export function SettingsPage({
         body: JSON.stringify({
           provider,
           model: model.trim() || undefined,
-          baseUrl: isCliProvider ? undefined : (baseUrl.trim() || undefined),
-          cliPath: isCliProvider ? (cliPath.trim() || undefined) : undefined,
+          baseUrl: isCliProvider ? '' : baseUrl.trim(),
+          cliPath: isCliProvider ? cliPath.trim() : '',
           ...(!isCliProvider && apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
         }),
       });
@@ -791,14 +812,14 @@ export function SettingsPage({
 
   const currentVoicePayload = (): VoiceConfigDto => ({
     engine: voiceEngine,
-    preset: voicePreset || undefined,
-    endpoint: voiceEndpoint.trim() || undefined,
-    model: voiceModel.trim() || undefined,
-    binaryPath: voiceBinary.trim() || undefined,
-    modelPath: voiceModelPath.trim() || undefined,
-    commandTemplate: voiceCommand.trim() || undefined,
+    preset: voicePreset.trim(),
+    endpoint: voiceEndpoint.trim(),
+    model: voiceModel.trim(),
+    binaryPath: voiceBinary.trim(),
+    modelPath: voiceModelPath.trim(),
+    commandTemplate: voiceCommand.trim(),
     language: voiceLanguage.trim() || 'auto',
-    apiKeySecret: voiceApiKeySecret.trim() || undefined,
+    apiKeySecret: voiceApiKeySecret.trim(),
     autoSend: voiceAutoSend,
     allowRemoteEndpoint: voiceAllowRemote,
   });
@@ -832,9 +853,9 @@ export function SettingsPage({
       testRecorderRef.current = null;
       setVoiceTestState('transcribing');
       try {
-        // Save current form values first so backend uses exact edited settings
-        await onUpdateSettings({ voice: currentVoicePayload() });
+        // Stop microphone capture immediately before network calls so the mic never stays open on error
         const wav = await rec.stop();
+        await onUpdateSettings({ voice: currentVoicePayload() });
         const res = await apiFetch('/api/voice/transcribe', {
           method: 'POST',
           headers: { 'content-type': 'audio/wav' },
@@ -848,6 +869,7 @@ export function SettingsPage({
             : '(No speech detected in sample)',
         );
       } catch (err) {
+        try { rec.cancel(); } catch { /* already stopped */ }
         setFormError(err instanceof Error ? err.message : 'Test transcription failed');
       } finally {
         setVoiceTestState('idle');
@@ -886,53 +908,61 @@ export function SettingsPage({
     }
   };
 
-  const filteredReceipts = receipts.filter(r => {
+  const filteredReceipts = useMemo(() => {
     const q = receiptQuery.trim().toLowerCase();
-    if (!q) return true;
-    return (
+    if (!q) return receipts;
+    return receipts.filter(r =>
       r.capability.toLowerCase().includes(q)
       || r.status.toLowerCase().includes(q)
-      || r.decision.reasonCode.toLowerCase().includes(q)
+      || r.decision.reasonCode.toLowerCase().includes(q),
     );
-  });
+  }, [receipts, receiptQuery]);
 
-  const effectiveCatalog: PolicyCatalogEntryDto[] =
-    policyCatalog.length > 0
-      ? policyCatalog
-      : policies.map(pol => ({
-          id: pol.id,
-          policy: pol,
-          active: true,
-          builtIn: false,
-          category: 'custom' as const,
-          label: pol.id,
-          description: `${pol.effect} on ${pol.resource.id}`,
-        }));
+  const effectiveCatalog: PolicyCatalogEntryDto[] = useMemo(
+    () =>
+      policyCatalog.length > 0
+        ? policyCatalog
+        : policies.map(pol => ({
+            id: pol.id,
+            policy: pol,
+            active: true,
+            builtIn: false,
+            category: 'custom' as const,
+            label: pol.id,
+            description: `${pol.effect} on ${pol.resource.id}`,
+          })),
+    [policyCatalog, policies],
+  );
 
-  const activePolicyCount = effectiveCatalog.filter(e => e.active).length;
+  const activePolicyCount = useMemo(() => effectiveCatalog.filter(e => e.active).length, [effectiveCatalog]);
   const removedPolicyCount = effectiveCatalog.length - activePolicyCount;
-  const missingBuiltInCount = effectiveCatalog.filter(e => e.builtIn && !e.active).length;
+  const missingBuiltInCount = useMemo(
+    () => effectiveCatalog.filter(e => e.builtIn && !e.active).length,
+    [effectiveCatalog],
+  );
 
-  const filteredCatalog = effectiveCatalog.filter(entry => {
-    if (policyStatusFilter === 'active' && !entry.active) return false;
-    if (policyStatusFilter === 'removed' && entry.active) return false;
-    if (policyCategoryFilter !== 'all' && entry.category !== policyCategoryFilter) return false;
+  const filteredCatalog = useMemo(() => {
     const q = policyQuery.trim().toLowerCase();
-    if (!q) return true;
-    const ops = Array.isArray(entry.policy.operation)
-      ? entry.policy.operation.join(' ')
-      : entry.policy.operation;
-    const principalText = Object.values(entry.policy.principal ?? {}).join(' ');
-    return (
-      entry.id.toLowerCase().includes(q)
-      || entry.label.toLowerCase().includes(q)
-      || entry.description.toLowerCase().includes(q)
-      || entry.category.toLowerCase().includes(q)
-      || entry.policy.resource.id.toLowerCase().includes(q)
-      || ops.toLowerCase().includes(q)
-      || principalText.toLowerCase().includes(q)
-    );
-  });
+    return effectiveCatalog.filter(entry => {
+      if (policyStatusFilter === 'active' && !entry.active) return false;
+      if (policyStatusFilter === 'removed' && entry.active) return false;
+      if (policyCategoryFilter !== 'all' && entry.category !== policyCategoryFilter) return false;
+      if (!q) return true;
+      const ops = Array.isArray(entry.policy.operation)
+        ? entry.policy.operation.join(' ')
+        : entry.policy.operation;
+      const principalText = Object.values(entry.policy.principal ?? {}).join(' ');
+      return (
+        entry.id.toLowerCase().includes(q)
+        || entry.label.toLowerCase().includes(q)
+        || entry.description.toLowerCase().includes(q)
+        || entry.category.toLowerCase().includes(q)
+        || entry.policy.resource.id.toLowerCase().includes(q)
+        || ops.toLowerCase().includes(q)
+        || principalText.toLowerCase().includes(q)
+      );
+    });
+  }, [effectiveCatalog, policyStatusFilter, policyCategoryFilter, policyQuery]);
 
   const handleTogglePolicy = async (entry: PolicyCatalogEntryDto) => {
     setFormError(null);
@@ -1003,13 +1033,17 @@ export function SettingsPage({
     }
   };
 
-  const knownResourceSuggestions = Array.from(
-    new Set([
-      ...effectiveCatalog.map(e => e.policy.resource.id),
-      ...(coderView?.capabilities ?? []).map(c => c.id),
-      ...resources.map(r => r.id),
-    ]),
-  ).sort();
+  const knownResourceSuggestions = useMemo(
+    () =>
+      Array.from(
+        new Set([
+          ...effectiveCatalog.map(e => e.policy.resource.id),
+          ...(coderView?.capabilities ?? []).map(c => c.id),
+          ...resources.map(r => r.id),
+        ]),
+      ).sort(),
+    [effectiveCatalog, coderView, resources],
+  );
 
   return (
     <div className="page-stage">
@@ -1378,7 +1412,7 @@ export function SettingsPage({
                     <select
                       value={defaultMode}
                       onChange={e => {
-                        markGeneralDirty();
+                        markDefaultsDirty();
                         setDefaultMode(e.target.value as ApprovalMode);
                       }}
                     >
@@ -1402,7 +1436,7 @@ export function SettingsPage({
                     <select
                       value={osSandbox}
                       onChange={e => {
-                        markGeneralDirty();
+                        markDefaultsDirty();
                         setOsSandbox(e.target.value as 'auto' | 'strict' | 'off');
                       }}
                     >
@@ -1436,7 +1470,7 @@ export function SettingsPage({
                           <select
                             value={reasoningEffort || 'default'}
                             onChange={e => {
-                              markGeneralDirty();
+                              markDefaultsDirty();
                               setReasoningEffort(e.target.value === 'default' ? '' : e.target.value);
                             }}
                           >
@@ -1455,7 +1489,7 @@ export function SettingsPage({
                             max={500}
                             value={maxTurns}
                             onChange={e => {
-                              markGeneralDirty();
+                              markDefaultsDirty();
                               setMaxTurns(e.target.value);
                             }}
                             placeholder="40"
@@ -1471,7 +1505,7 @@ export function SettingsPage({
                             max={262144}
                             value={maxOutputTokens}
                             onChange={e => {
-                              markGeneralDirty();
+                              markDefaultsDirty();
                               setMaxOutputTokens(e.target.value);
                             }}
                             placeholder="Provider default"
@@ -1485,7 +1519,7 @@ export function SettingsPage({
                             max={4000000}
                             value={contextWindow}
                             onChange={e => {
-                              markGeneralDirty();
+                              markDefaultsDirty();
                               setContextWindow(e.target.value);
                             }}
                             placeholder="128000"
@@ -1498,7 +1532,7 @@ export function SettingsPage({
                           <input
                             value={postEditCommand}
                             onChange={e => {
-                              markGeneralDirty();
+                              markDefaultsDirty();
                               setPostEditCommand(e.target.value);
                             }}
                             placeholder="e.g. npm run check"
@@ -1509,7 +1543,7 @@ export function SettingsPage({
                           <input
                             value={verifyOnStopCommand}
                             onChange={e => {
-                              markGeneralDirty();
+                              markDefaultsDirty();
                               setVerifyOnStopCommand(e.target.value);
                             }}
                             placeholder="e.g. npm test"
@@ -1575,7 +1609,7 @@ export function SettingsPage({
                       onClick={() => setShowDiagnostics(v => !v)}
                     >
                       <div className="connector-title-wrap">
-                        {showDiagnostics || settings.doctor.warnings.length > 0
+                        {showDiagnostics
                           ? <ChevronDownIcon size={14} />
                           : <ChevronRightIcon size={14} />}
                         <strong>System Diagnostics</strong>
@@ -1589,7 +1623,7 @@ export function SettingsPage({
                         Node {settings.doctor.nodeVersion} · {settings.doctor.osSandbox}
                       </span>
                     </button>
-                    {(showDiagnostics || settings.doctor.warnings.length > 0) && (
+                    {showDiagnostics && (
                       <div className="form-stack" style={{ marginTop: '10px' }}>
                         <div className="diag-grid">
                           <div><span className="muted-tiny">Node.js</span><div className="mono">{settings.doctor.nodeVersion}</div></div>
@@ -1678,7 +1712,7 @@ export function SettingsPage({
                       <div className="voice-model-footer">
                         <div className="row-actions">
                           <span className="badge">{m.provider}</span>
-                          {m.active ? (
+                          {m.installed && m.active ? (
                             <span className="badge allow">Active</span>
                           ) : m.installed ? (
                             <span className="badge">Installed</span>
@@ -1704,7 +1738,7 @@ export function SettingsPage({
                             <button type="button" className="btn subtle" disabled>
                               Installing ({voiceJob?.percent ?? 0}%)…
                             </button>
-                          ) : m.active ? (
+                          ) : m.installed && m.active ? (
                             <button type="button" className="btn subtle" disabled>
                               Active
                             </button>
@@ -2688,6 +2722,7 @@ export function SettingsPage({
                             className="chip-btn"
                             onClick={() => {
                               setNewPolEffect('deny');
+                              setNewPolPrincipalMode('agent:coder');
                               setNewPolPrincipal('agent:coder');
                               setNewPolResourceId('workspace.bash');
                               setNewPolOperations('execute');
@@ -2701,9 +2736,10 @@ export function SettingsPage({
                             className="chip-btn"
                             onClick={() => {
                               setNewPolEffect('deny');
+                              setNewPolPrincipalMode('agent:coder');
                               setNewPolPrincipal('agent:coder');
                               setNewPolResourceId('artifact:file:**');
-                              setNewPolOperations('write');
+                              setNewPolOperations('create, update, delete');
                               setNewPolPriority('35');
                             }}
                           >
@@ -2714,6 +2750,7 @@ export function SettingsPage({
                             className="chip-btn"
                             onClick={() => {
                               setNewPolEffect('allow');
+                              setNewPolPrincipalMode('agent:coder');
                               setNewPolPrincipal('agent:coder');
                               setNewPolResourceId('workspace.read');
                               setNewPolOperations('discover, inspect, execute');
@@ -2739,14 +2776,14 @@ export function SettingsPage({
                         <label className="field">
                           <span>Who does this apply to?</span>
                           <select
-                            value={
-                              newPolPrincipal === 'agent:coder' || newPolPrincipal === 'type:agent'
-                                ? newPolPrincipal
-                                : '__custom__'
-                            }
+                            value={newPolPrincipalMode}
                             onChange={e => {
-                              if (e.target.value !== '__custom__') {
-                                setNewPolPrincipal(e.target.value);
+                              const mode = e.target.value as 'agent:coder' | 'type:agent' | '__custom__';
+                              setNewPolPrincipalMode(mode);
+                              if (mode !== '__custom__') {
+                                setNewPolPrincipal(mode);
+                              } else if (newPolPrincipal === 'agent:coder' || newPolPrincipal === 'type:agent') {
+                                setNewPolPrincipal('');
                               }
                             }}
                           >
@@ -2754,7 +2791,7 @@ export function SettingsPage({
                             <option value="type:agent">All Agents &amp; Subagents (type:agent)</option>
                             <option value="__custom__">Custom subject ID…</option>
                           </select>
-                          {newPolPrincipal !== 'agent:coder' && newPolPrincipal !== 'type:agent' && (
+                          {newPolPrincipalMode === '__custom__' && (
                             <input
                               value={newPolPrincipal}
                               onChange={e => setNewPolPrincipal(e.target.value)}

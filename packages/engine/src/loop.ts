@@ -347,10 +347,8 @@ export async function runAgentLoop(options: {
         messages,
         compactionMaxTokens ? { maxTokens: compactionMaxTokens } : undefined,
       );
-      if (compacted.compacted || compacted.messages !== messages) {
-        recentReads.clear();
-      }
       if (compacted.compacted) {
+        recentReads.clear();
         messages.splice(0, messages.length, ...compacted.messages);
         const summaryMsg = compacted.messages[2]?.content ?? '';
         await session.append({
@@ -360,6 +358,14 @@ export async function runAgentLoop(options: {
           estimatedTokens: compacted.estimatedTokens,
           summary: summaryMsg.slice(0, 1000),
         });
+      } else if (compacted.messages !== messages) {
+        // Stage 1 masking: only drop cached reads whose previous observation was actually masked out
+        for (const [normPath, entry] of [...recentReads.entries()]) {
+          const maskedMsg = compacted.messages[entry.msgIndex];
+          if (!maskedMsg || maskedMsg.role !== 'tool' || maskedMsg.content.startsWith('Old tool output:')) {
+            recentReads.delete(normPath);
+          }
+        }
       }
       const masked = compacted.messages;
       const assistant = model.stream
@@ -422,18 +428,32 @@ export async function runAgentLoop(options: {
         return { text: lastText, turns: turn, stopReason: 'model_halt', sessionId: session.id, usage, provenance: [...sessionProvenance], messages };
       }
 
+      const parsedArgsCache = new Map<string, unknown>();
+      const getParsedArgs = (call: ToolCall): unknown => {
+        if (parsedArgsCache.has(call.id)) return parsedArgsCache.get(call.id);
+        const parsed = parseArgs(call.arguments);
+        parsedArgsCache.set(call.id, parsed);
+        return parsed;
+      };
+
       const isParallelSafeReadOnly = async (call: ToolCall): Promise<boolean> => {
         if (call.name === 'search_tools') return false;
         const cap = projectedView.byId.get(call.name);
         if (!cap || needsConfirmation(cap)) return false;
-        if (forceConfirmation && forceConfirmation(call, cap)) return false;
+        if (forceConfirmation) {
+          try {
+            if (forceConfirmation(call, cap)) return false;
+          } catch {
+            return false;
+          }
+        }
         if (cap.sideEffects && cap.sideEffects.length > 0) return false;
         if (call.name === 'harness.subagent.run') return false;
         const res = grantbound.getResource(call.name);
         if (res?.provenanceTags && res.provenanceTags.length > 0) return false;
         if (res?.metadata && (res.metadata as Record<string, unknown>).trust === 'untrusted') return false;
         // Also evaluate input-conditioned obligations so a read tool with input-conditioned confirmation is never batched
-        const parsed = parseArgs(call.arguments);
+        const parsed = getParsedArgs(call);
         if (parsed && typeof parsed === 'object' && '_invalid_json' in parsed) return false;
         const inputDec = await grantbound.authorize({
           subject: coder,
@@ -451,8 +471,14 @@ export async function runAgentLoop(options: {
         if (call.name !== 'harness.subagent.run') return null;
         const cap = projectedView.byId.get(call.name);
         if (!cap || needsConfirmation(cap)) return null;
-        if (forceConfirmation && forceConfirmation(call, cap)) return null;
-        const parsed = parseArgs(call.arguments);
+        if (forceConfirmation) {
+          try {
+            if (forceConfirmation(call, cap)) return null;
+          } catch {
+            return null;
+          }
+        }
+        const parsed = getParsedArgs(call);
         if (!parsed || typeof parsed !== 'object' || '_invalid_json' in parsed) return null;
         const name = typeof (parsed as Record<string, unknown>).name === 'string'
           ? ((parsed as Record<string, unknown>).name as string).trim()
@@ -472,15 +498,35 @@ export async function runAgentLoop(options: {
       };
 
       const msgCountBeforeTools = messages.length;
+      const fillRemainingToolResults = (startIndex: number, reasonText: string) => {
+        for (let rem = startIndex; rem < turnToolCalls.length; rem++) {
+          const remCall = turnToolCalls[rem]!;
+          messages.push({ role: 'tool', content: reasonText, toolCallId: remCall.id });
+        }
+      };
+      const flushAtifToolResults = async () => {
+        if (!atifWriter) return;
+        for (let mIdx = msgCountBeforeTools; mIdx < messages.length; mIdx++) {
+          const m = messages[mIdx];
+          if (m?.role === 'tool' && m.toolCallId) {
+            atifWriter.recordToolResult(m.toolCallId, m.content);
+          }
+        }
+        await atifWriter.flush().catch(() => {});
+      };
+
       for (let i = 0; i < turnToolCalls.length; ) {
-        if (signal?.aborted) break;
+        if (signal?.aborted) {
+          fillRemainingToolResults(i, 'Cancelled before execution.');
+          break;
+        }
         await ensureFreshView();
 
         // Handle built-in search_tools meta-tool when tool deferral is active
         const firstCall = turnToolCalls[i]!;
         if (firstCall.name === 'search_tools' && toolDeferralThreshold) {
           i += 1;
-          const parsed = parseArgs(firstCall.arguments) as { query?: string; limit?: number };
+          const parsed = getParsedArgs(firstCall) as { query?: string; limit?: number };
           const q = String(parsed?.query ?? '').toLowerCase().trim();
           const lim = typeof parsed?.limit === 'number' && Number.isFinite(parsed.limit) ? Math.min(Math.max(1, Math.floor(parsed.limit)), 30) : 15;
           const matched = projectedView.allTools
@@ -531,6 +577,7 @@ export async function runAgentLoop(options: {
                 secrets,
                 messages: perCallMessages[idx]!,
                 call,
+                parsedInput: getParsedArgs(call),
                 channel,
                 purpose,
                 onBehalfOf,
@@ -559,6 +606,7 @@ export async function runAgentLoop(options: {
             secrets,
             messages,
             call,
+            parsedInput: getParsedArgs(call),
             channel,
             purpose,
             onBehalfOf,
@@ -586,7 +634,7 @@ export async function runAgentLoop(options: {
           ) {
             recentReads.clear();
           } else if (call.name === 'workspace.write' || call.name === 'workspace.edit') {
-            const parsed = parseArgs(call.arguments);
+            const parsed = getParsedArgs(call);
             const rawPath = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>).path : undefined;
             if (typeof rawPath === 'string' && rawPath.trim()) {
               try {
@@ -598,7 +646,7 @@ export async function runAgentLoop(options: {
               recentReads.clear();
             }
           } else if (call.name === 'workspace.read' && !failed) {
-            const parsed = parseArgs(call.arguments);
+            const parsed = getParsedArgs(call);
             const rawPath = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>).path : undefined;
             if (typeof rawPath === 'string' && rawPath.trim()) {
               let normPath: string | undefined;
@@ -647,6 +695,8 @@ export async function runAgentLoop(options: {
             consecutiveFailures = sig === lastFailureSignature ? consecutiveFailures + 1 : 1;
             lastFailureSignature = sig;
             if (consecutiveFailures >= maxConsecutiveFailures) {
+              fillRemainingToolResults(i, `Halted by circuit breaker after repeated failures of ${call.name}.`);
+              await flushAtifToolResults();
               await session.append({ kind: 'stop', at: nowIso(), reason: 'loop_circuit_breaker' });
               return {
                 text: `${lastText}\n\n[Circuit breaker triggered after ${consecutiveFailures} repeated failing calls to ${call.name}]`,
@@ -676,15 +726,7 @@ export async function runAgentLoop(options: {
         }
       }
 
-      if (atifWriter) {
-        for (let mIdx = msgCountBeforeTools; mIdx < messages.length; mIdx++) {
-          const m = messages[mIdx];
-          if (m?.role === 'tool' && m.toolCallId) {
-            atifWriter.recordToolResult(m.toolCallId, m.content);
-          }
-        }
-        await atifWriter.flush().catch(() => {});
-      }
+      await flushAtifToolResults();
 
       if (deferredApprovals.length > 0) {
         await session.append({ kind: 'stop', at: nowIso(), reason: 'awaiting_approval' });
@@ -719,6 +761,7 @@ async function dispatchTool(options: {
   secrets?: SecretManager;
   messages: ChatMessage[];
   call: ToolCall;
+  parsedInput?: unknown;
   channel: string;
   purpose: string;
   onBehalfOf?: { id: string; type: ActorType };
@@ -756,7 +799,7 @@ async function dispatchTool(options: {
 
   callbacks?.onToolStart?.(call);
 
-  const input = parseArgs(call.arguments);
+  const input = options.parsedInput !== undefined ? options.parsedInput : parseArgs(call.arguments);
   if (input && typeof input === 'object' && '_invalid_json' in input) {
     const observation = 'Malformed tool arguments. Resend valid JSON.';
     messages.push({ role: 'tool', content: observation, toolCallId: call.id });
@@ -796,7 +839,14 @@ async function dispatchTool(options: {
     }
   }
 
-  const forcedConfirm = Boolean(authorizedCap && forceConfirmation && forceConfirmation(call, authorizedCap));
+  let forcedConfirm = false;
+  if (authorizedCap && forceConfirmation) {
+    try {
+      forcedConfirm = Boolean(forceConfirmation(call, authorizedCap));
+    } catch {
+      forcedConfirm = true;
+    }
+  }
   const willNeedConfirm = Boolean(
     !preCheckDeniedReason
     && authorizedCap
@@ -812,74 +862,95 @@ async function dispatchTool(options: {
   let confirmation: Confirmation | undefined;
   let preparedRequestId: string | undefined;
 
-  if (willNeedConfirm && authorizedCap && callbacks?.onApprovalRequired) {
-    try {
-      const policyVersionBefore = grantbound.policy.version();
-      const prepared = await grantbound.prepare({
-        subject: coder,
-        capability: call.name,
-        input,
-        purpose,
-        context,
-      });
-      const preparedNeedsConfirmation =
-        authorizedCap.confirmation !== 'none'
-        || forcedConfirm
-        || decisionNeedsConfirmation(prepared.obligations);
-      if (preparedNeedsConfirmation) {
-        preparedRequestId = prepared.request.requestId;
-        const reqId = prepared.request.requestId ?? call.id;
-        const approval = await callbacks.onApprovalRequired({
-          requestId: reqId,
-          toolCallId: call.id,
-          capability: authorizedCap,
+  if (willNeedConfirm && authorizedCap) {
+    if (!callbacks?.onApprovalRequired) {
+      if (forcedConfirm) {
+        const observation = `Approval required for ${call.name}, but no approval callback is configured.`;
+        messages.push({ role: 'tool', content: observation, toolCallId: call.id });
+        await session.append({ kind: 'denied', at: nowIso(), name: call.name, reason: 'APPROVAL_UNAVAILABLE', toolCallId: call.id });
+        return { failed: true };
+      }
+    } else {
+      let inApprovalCallback = false;
+      try {
+        const policyVersionBefore = grantbound.policy.version();
+        const prepared = await grantbound.prepare({
+          subject: coder,
+          capability: call.name,
           input,
-          inputHash: prepared.inputHash,
-          preview: prepared.preview,
-          obligations: prepared.obligations,
+          purpose,
+          context,
         });
-        if (!approval.approved) {
-          if (approval.deferred) {
-            const observation = approval.observation ?? `Waiting for approval: ${call.name}`;
+        const preparedNeedsConfirmation =
+          authorizedCap.confirmation !== 'none'
+          || forcedConfirm
+          || decisionNeedsConfirmation(prepared.obligations);
+        if (preparedNeedsConfirmation) {
+          preparedRequestId = prepared.request.requestId;
+          const reqId = prepared.request.requestId ?? call.id;
+          inApprovalCallback = true;
+          const approval = await callbacks.onApprovalRequired({
+            requestId: reqId,
+            toolCallId: call.id,
+            capability: authorizedCap,
+            input,
+            inputHash: prepared.inputHash,
+            preview: prepared.preview,
+            obligations: prepared.obligations,
+          });
+          inApprovalCallback = false;
+          if (!approval.approved) {
+            if (approval.deferred) {
+              const observation = approval.observation ?? `Waiting for approval: ${call.name}`;
+              messages.push({ role: 'tool', content: observation, toolCallId: call.id });
+              await session.append({ kind: 'denied', at: nowIso(), name: call.name, reason: 'AWAITING_APPROVAL', toolCallId: call.id });
+              return {
+                failed: false,
+                deferred: { call, requestId: reqId, inputHash: prepared.inputHash },
+              };
+            }
+            const observation = approval.observation ?? `User denied ${call.name}: ${approval.reason ?? 'rejected'}`;
             messages.push({ role: 'tool', content: observation, toolCallId: call.id });
-            await session.append({ kind: 'denied', at: nowIso(), name: call.name, reason: 'AWAITING_APPROVAL', toolCallId: call.id });
-            return {
-              failed: false,
-              deferred: { call, requestId: reqId, inputHash: prepared.inputHash },
+            await session.append({ kind: 'denied', at: nowIso(), name: call.name, reason: 'USER_DENIED', toolCallId: call.id });
+            return { failed: true };
+          }
+          confirmation = approval.confirmation;
+          // If policyVersion changed during approval (e.g. "Always Allow" added a new allowlist policy),
+          // refresh the AuthorizedView and re-bind preparedRequestId/confirmation to the current policyVersion.
+          if (grantbound.policy.version() !== policyVersionBefore) {
+            const refreshed = await refreshView();
+            authorizedCap = refreshed.byId.get(call.name);
+            actionToken = refreshed.availableTokens.get(call.name);
+            if (actionToken) refreshed.availableTokens.delete(call.name);
+            const rePrepared = await grantbound.prepare({
+              subject: coder,
+              capability: call.name,
+              input,
+              purpose,
+              context,
+            });
+            preparedRequestId = rePrepared.request.requestId;
+            confirmation = {
+              ...approval.confirmation,
+              inputHash: rePrepared.inputHash,
             };
           }
-          const observation = approval.observation ?? `User denied ${call.name}: ${approval.reason ?? 'rejected'}`;
+        }
+      } catch (err) {
+        // Fail closed when forceConfirmation is active or when the approval callback itself threw;
+        // otherwise fall through to executeWithResult so Grantbound records the authoritative denied receipt.
+        if (forcedConfirm || inApprovalCallback) {
+          const detail = err instanceof Error ? err.message : String(err);
+          const observation = `Approval error for ${call.name} (failed closed): ${detail}`;
           messages.push({ role: 'tool', content: observation, toolCallId: call.id });
-          await session.append({ kind: 'denied', at: nowIso(), name: call.name, reason: 'USER_DENIED', toolCallId: call.id });
+          await session.append({ kind: 'denied', at: nowIso(), name: call.name, reason: 'APPROVAL_ERROR', toolCallId: call.id });
           return { failed: true };
         }
-        confirmation = approval.confirmation;
-        // If policyVersion changed during approval (e.g. "Always Allow" added a new allowlist policy),
-        // refresh the AuthorizedView and re-bind preparedRequestId/confirmation to the current policyVersion.
-        if (grantbound.policy.version() !== policyVersionBefore) {
-          const refreshed = await refreshView();
-          authorizedCap = refreshed.byId.get(call.name);
-          actionToken = refreshed.availableTokens.get(call.name);
-          if (actionToken) refreshed.availableTokens.delete(call.name);
-          const rePrepared = await grantbound.prepare({
-            subject: coder,
-            capability: call.name,
-            input,
-            purpose,
-            context,
-          });
-          preparedRequestId = rePrepared.request.requestId;
-          confirmation = {
-            ...approval.confirmation,
-            inputHash: rePrepared.inputHash,
-          };
-        }
       }
-    } catch {
-      // Fall through to executeWithResult so Grantbound produces the authoritative denied receipt
     }
   }
 
+  const progressRedactor = secrets && callbacks?.onToolProgress ? secrets.createRedactor() : undefined;
   const { receipt, result } = await grantbound.executeWithResult({
     requestId: preparedRequestId,
     subject: coder,
@@ -892,8 +963,8 @@ async function dispatchTool(options: {
     signal,
     onProgress: chunk => {
       if (!callbacks?.onToolProgress) return;
-      if (secrets && typeof chunk.text === 'string') {
-        callbacks.onToolProgress(call.id, { ...chunk, text: secrets.redactText(chunk.text) });
+      if (progressRedactor && typeof chunk.text === 'string') {
+        callbacks.onToolProgress(call.id, { ...chunk, text: progressRedactor.redact(chunk.text) });
       } else {
         callbacks.onToolProgress(call.id, chunk);
       }

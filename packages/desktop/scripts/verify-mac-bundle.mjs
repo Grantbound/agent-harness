@@ -50,107 +50,105 @@ function run(cmd, args, opts = {}) {
 function assertCmd(cmd, args, label) {
   const res = run(cmd, args);
   if (res.status !== 0) {
-    console.error(`[FAIL] ${label} (${cmd} ${args.join(' ')})`);
-    if (res.stdout) console.error(res.stdout);
-    if (res.stderr) console.error(res.stderr);
-    process.exit(1);
+    const details = [res.stdout, res.stderr].filter(Boolean).join('\n').trim();
+    throw new Error(`[FAIL] ${label} (${cmd} ${args.join(' ')})${details ? `\n${details}` : ''}`);
   }
   return `${res.stdout ?? ''}\n${res.stderr ?? ''}`;
 }
 
-for (const dmgPath of dmgs) {
-  console.log(`\nVerifying ${dmgPath}...`);
-  assertCmd('hdiutil', ['verify', dmgPath], 'hdiutil verify');
+try {
+  for (const dmgPath of dmgs) {
+    console.log(`\nVerifying ${dmgPath}...`);
+    assertCmd('hdiutil', ['verify', dmgPath], 'hdiutil verify');
 
-  const mountDir = mkdtempSync(join(tmpdir(), 'grantbound-dmg-verify-'));
-  let attached = false;
-  try {
-    assertCmd(
-      'hdiutil',
-      ['attach', '-nobrowse', '-readonly', '-mountpoint', mountDir, dmgPath],
-      'hdiutil attach',
-    );
-    attached = true;
+    const mountDir = mkdtempSync(join(tmpdir(), 'grantbound-dmg-verify-'));
+    let attached = false;
+    try {
+      assertCmd(
+        'hdiutil',
+        ['attach', '-nobrowse', '-readonly', '-mountpoint', mountDir, dmgPath],
+        'hdiutil attach',
+      );
+      attached = true;
 
-    const appPath = join(mountDir, appName);
-    if (!existsSync(appPath)) {
-      console.error(`[FAIL] Expected "${appName}" inside ${dmgPath}`);
-      process.exit(1);
-    }
-
-    const verifyOut = assertCmd(
-      'codesign',
-      ['--verify', '--deep', '--strict', '--verbose=2', appPath],
-      'codesign --verify --deep --strict',
-    );
-    console.log(verifyOut.trim());
-
-    const details = assertCmd(
-      'codesign',
-      ['-dv', '--verbose=4', appPath],
-      'codesign -dv (app)',
-    );
-    console.log(details.trim());
-
-    if (!details.includes(`Identifier=${expectedId}`)) {
-      console.error(`[FAIL] Expected Identifier=${expectedId} on ${appPath}`);
-      process.exit(1);
-    }
-    if (details.includes('Sealed Resources=none') || !details.includes('Sealed Resources')) {
-      console.error(`[FAIL] App bundle resources are not sealed on ${appPath}`);
-      process.exit(1);
-    }
-    if (details.includes('Info.plist=not bound')) {
-      console.error(`[FAIL] Info.plist is not bound in signature on ${appPath}`);
-      process.exit(1);
-    }
-
-    const isAdhoc = details.includes('Signature=adhoc');
-    if (isAdhoc) {
-      const flagsLine = details.split('\n').find(l => l.includes('flags=')) ?? '';
-      if (/\bruntime\b/.test(flagsLine)) {
-        console.error(`[FAIL] Ad-hoc signed app must not enable hardened runtime (${flagsLine})`);
-        process.exit(1);
+      const appPath = join(mountDir, appName);
+      if (!existsSync(appPath)) {
+        throw new Error(`[FAIL] Expected "${appName}" inside ${dmgPath}`);
       }
 
-      const fwPath = join(appPath, 'Contents', 'Frameworks', 'Electron Framework.framework');
-      const fwDetails = assertCmd(
+      const verifyOut = assertCmd(
         'codesign',
-        ['-dv', '--verbose=4', fwPath],
-        'codesign -dv (Electron Framework)',
+        ['--verify', '--deep', '--strict', '--verbose=2', appPath],
+        'codesign --verify --deep --strict',
       );
-      if (!fwDetails.includes('Signature=adhoc')) {
-        console.error(`[FAIL] Electron Framework must also be ad-hoc signed to match main app Team ID:\n${fwDetails}`);
-        process.exit(1);
-      }
-    } else {
-      const hasNotarizeCreds = Boolean(
-        process.env.APPLE_API_KEY
-        || (process.env.APPLE_ID && process.env.APPLE_APP_SPECIFIC_PASSWORD),
-      );
-      if (hasNotarizeCreds) {
-        const staplerOut = assertCmd(
-          'xcrun',
-          ['stapler', 'validate', appPath],
-          'xcrun stapler validate (notarization ticket)',
-        );
-        console.log(staplerOut.trim());
-        const spctlOut = assertCmd(
-          'spctl',
-          ['--assess', '--type', 'execute', '--verbose=4', appPath],
-          'spctl Gatekeeper assessment',
-        );
-        console.log(spctlOut.trim());
-      }
-    }
+      console.log(verifyOut.trim());
 
-    console.log(`[PASS] ${dmgPath} (${isAdhoc ? 'ad-hoc signed, sealed' : 'Developer ID signed & notarized'})`);
-  } finally {
-    if (attached) {
-      run('hdiutil', ['detach', '-force', mountDir]);
+      const details = assertCmd(
+        'codesign',
+        ['-dv', '--verbose=4', appPath],
+        'codesign -dv (app)',
+      );
+      console.log(details.trim());
+
+      if (!details.includes(`Identifier=${expectedId}`)) {
+        throw new Error(`[FAIL] Expected Identifier=${expectedId} on ${appPath}`);
+      }
+      if (details.includes('Sealed Resources=none') || !details.includes('Sealed Resources')) {
+        throw new Error(`[FAIL] App bundle resources are not sealed on ${appPath}`);
+      }
+      if (details.includes('Info.plist=not bound')) {
+        throw new Error(`[FAIL] Info.plist is not bound in signature on ${appPath}`);
+      }
+
+      const isAdhoc = details.includes('Signature=adhoc');
+      if (isAdhoc) {
+        const flagsLine = details.split('\n').find(l => l.includes('flags=')) ?? '';
+        if (/\bruntime\b/.test(flagsLine)) {
+          throw new Error(`[FAIL] Ad-hoc signed app must not enable hardened runtime (${flagsLine})`);
+        }
+
+        const fwPath = join(appPath, 'Contents', 'Frameworks', 'Electron Framework.framework');
+        const fwDetails = assertCmd(
+          'codesign',
+          ['-dv', '--verbose=4', fwPath],
+          'codesign -dv (Electron Framework)',
+        );
+        if (!fwDetails.includes('Signature=adhoc')) {
+          throw new Error(`[FAIL] Electron Framework must also be ad-hoc signed to match main app Team ID:\n${fwDetails}`);
+        }
+      } else {
+        const hasNotarizeCreds = Boolean(
+          (process.env.APPLE_ID && process.env.APPLE_APP_SPECIFIC_PASSWORD && process.env.APPLE_TEAM_ID)
+          || (process.env.APPLE_API_KEY && process.env.APPLE_API_KEY_ID && process.env.APPLE_API_ISSUER)
+          || process.env.APPLE_KEYCHAIN_PROFILE,
+        );
+        if (hasNotarizeCreds) {
+          const staplerOut = assertCmd(
+            'xcrun',
+            ['stapler', 'validate', appPath],
+            'xcrun stapler validate (notarization ticket)',
+          );
+          console.log(staplerOut.trim());
+          const spctlOut = assertCmd(
+            'spctl',
+            ['--assess', '--type', 'execute', '--verbose=4', appPath],
+            'spctl Gatekeeper assessment',
+          );
+          console.log(spctlOut.trim());
+        }
+      }
+
+      console.log(`[PASS] ${dmgPath} (${isAdhoc ? 'ad-hoc signed, sealed' : 'Developer ID signed & notarized'})`);
+    } finally {
+      if (attached) {
+        run('hdiutil', ['detach', '-force', mountDir]);
+      }
+      rmSync(mountDir, { recursive: true, force: true });
     }
-    rmSync(mountDir, { recursive: true, force: true });
   }
+} catch (err) {
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exit(1);
 }
 
 console.log(`\nVerified ${dmgs.length} macOS DMG artifact(s) cleanly.`);

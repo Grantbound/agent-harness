@@ -73,7 +73,8 @@ export function WorkspaceModal({
   useEffect(() => {
     setError(null);
     if (mode === 'open' || pickingParent) {
-      void loadDirectory(pickingParent ? parentDir : currentWorkspace, showHidden);
+      const target = browseData?.dir || (pickingParent ? parentDir : currentWorkspace);
+      void loadDirectory(target, showHidden);
     }
   }, [mode, pickingParent, showHidden]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -126,11 +127,11 @@ export function WorkspaceModal({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape' && !busy) onClose();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose]);
+  }, [busy, onClose]);
 
   const handleOpenSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -220,7 +221,7 @@ export function WorkspaceModal({
       aria-modal="true"
       aria-label={mode === 'create' ? 'Create New Project' : 'Open Folder'}
       onMouseDown={e => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget && !busy) onClose();
       }}
     >
       <div className="modal-card">
@@ -231,6 +232,7 @@ export function WorkspaceModal({
               role="tab"
               aria-selected={mode === 'open'}
               className={`modal-tab ${mode === 'open' ? 'active' : ''}`}
+              disabled={busy}
               onClick={() => {
                 setPickingParent(false);
                 onChangeMode('open');
@@ -243,12 +245,13 @@ export function WorkspaceModal({
               role="tab"
               aria-selected={mode === 'create'}
               className={`modal-tab ${mode === 'create' ? 'active' : ''}`}
+              disabled={busy}
               onClick={() => onChangeMode('create')}
             >
               <PlusIcon size={14} /> New Project
             </button>
           </div>
-          <button type="button" className="btn subtle" onClick={onClose}>
+          <button type="button" className="btn subtle" disabled={busy} onClick={onClose}>
             Close
           </button>
         </div>

@@ -7,6 +7,9 @@ import { HarnessSessionController, startHarnessServer } from '../src/index.js';
 
 test('Wave 2 Server: locks Priority-50 guardrails against delete/overwrite, blocks sensitive host browse/switch, and protects executeAction', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'gb-wave2-srv-'));
+  const cfgDir = await mkdtemp(join(tmpdir(), 'gb-wave2-cfg-'));
+  const prevCfgDir = process.env.GRANTBOUND_CONFIG_DIR;
+  process.env.GRANTBOUND_CONFIG_DIR = cfgDir;
   const controller = await HarnessSessionController.create({ workspaceDir: dir, approvalMode: 'ask' });
   const srv = await startHarnessServer(controller, { port: 0, authToken: 'test-tok' });
   const headers = { authorization: 'Bearer test-tok', 'content-type': 'application/json' };
@@ -65,6 +68,9 @@ test('Wave 2 Server: locks Priority-50 guardrails against delete/overwrite, bloc
   } finally {
     await srv.close();
     controller.close();
+    if (prevCfgDir === undefined) delete process.env.GRANTBOUND_CONFIG_DIR;
+    else process.env.GRANTBOUND_CONFIG_DIR = prevCfgDir;
+    await rm(cfgDir, { recursive: true, force: true });
     await rm(dir, { recursive: true, force: true });
   }
 });

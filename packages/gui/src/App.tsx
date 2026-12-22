@@ -41,6 +41,8 @@ import type {
   WorkspaceFileEntryDto,
 } from './types';
 
+const EMPTY_RECENT_WORKSPACES: string[] = [];
+
 export function App() {
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     try {
@@ -109,17 +111,25 @@ export function App() {
   const activeSessionRef = useRef<string | null>(null);
   activeSessionRef.current = activeSessionId;
   const streamingTextRef = useRef('');
-  streamingTextRef.current = streamingText;
+  const streamingReasoningRef = useRef('');
+  const loadSeqRef = useRef(0);
   const userInteractedRef = useRef(false);
   const noticeTimerRef = useRef<number | null>(null);
   const workspaceSwitchInFlightRef = useRef<string | null>(null);
   const lastWorkspacePathRef = useRef<string>('');
   const sseHasConnectedOnceRef = useRef(false);
+  const pendingIncludePoliciesRef = useRef(false);
 
   const flashNotice = useCallback((msg: string) => {
     setGlobalNotice(msg);
     if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
     noticeTimerRef.current = window.setTimeout(() => setGlobalNotice(null), 3200);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
+    };
   }, []);
 
   const reportError = useCallback((err: unknown, fallback: string) => {
@@ -288,16 +298,17 @@ export function App() {
   }, []);
 
   /**
-   * Lightweight runtime refresh invoked by SSE events during active runs.
-   * Avoids re-fetching /api/config (runDoctor), connectors, secrets, vars, and instructions on every tool call.
+   * Lightweight runtime refresh invoked by SSE events during active runs and scoped CRUD actions.
+   * Avoids re-fetching /api/config (runDoctor), connectors, secrets, vars, and instructions unnecessarily.
    */
   const runtimeRefreshTimerRef = useRef<number | null>(null);
-  const refreshRuntimeState = useCallback(async (includePolicies = false) => {
-    const sid = activeSessionRef.current;
+  const refreshRuntimeState = useCallback(async (includePolicies = false, sessionOverride?: string | null) => {
+    const sid = sessionOverride !== undefined ? sessionOverride : activeSessionRef.current;
     const viewQuery = sid ? `/api/view?sessionId=${encodeURIComponent(sid)}` : '/api/view';
-    const [sessRes, v, r, sr, vw, ap, al] = await Promise.all([
+    const [sessRes, v, hv, r, sr, vw, ap, al, polRes] = await Promise.all([
       apiJson<{ sessions: SessionSummaryDto[] }>('/api/sessions').catch(() => null),
       apiJson<AuthorizedViewDto>(viewQuery).catch(() => null),
+      includePolicies ? apiJson<AuthorizedViewDto>('/api/view?subject=human').catch(() => null) : Promise.resolve(null),
       apiJson<{ receipts: ReceiptDto[]; total?: number; hasMore?: boolean }>('/api/receipts?limit=250').catch(() => null),
       sid
         ? apiJson<{ receipts: ReceiptDto[] }>(`/api/receipts?sessionId=${encodeURIComponent(sid)}&limit=250`).catch(() => null)
@@ -305,9 +316,13 @@ export function App() {
       apiJson<{ views: AgentViewDto[] }>('/api/views').catch(() => null),
       apiJson<{ approvals: PendingApproval[] }>('/api/approvals').catch(() => null),
       includePolicies ? apiJson<{ rules: AllowlistRuleDto[] }>('/api/allowlist').catch(() => null) : Promise.resolve(null),
+      includePolicies
+        ? apiJson<{ policies: PolicyDto[]; catalog?: PolicyCatalogEntryDto[] }>('/api/policies').catch(() => null)
+        : Promise.resolve(null),
     ]);
     if (sessRes) setSessions(sessRes.sessions ?? []);
     if (v) setCoderView(v);
+    if (hv) setHumanView(hv);
     if (r) {
       setReceipts((r.receipts ?? []).slice().reverse());
       setReceiptsTotal(r.total ?? (r.receipts ?? []).length);
@@ -321,41 +336,121 @@ export function App() {
     if (vw) setViews(vw.views ?? []);
     if (ap) setApprovals(ap.approvals ?? []);
     if (al) setAllowlistRules(al.rules ?? []);
+    if (polRes) {
+      setPolicies(polRes.policies ?? []);
+      if (polRes.catalog) setPolicyCatalog(polRes.catalog);
+    }
+  }, []);
+
+  const refreshPoliciesSlice = useCallback(async () => {
+    const sid = activeSessionRef.current;
+    const viewQuery = sid ? `/api/view?sessionId=${encodeURIComponent(sid)}` : '/api/view';
+    const [v, hv, al, p, d] = await Promise.all([
+      apiJson<AuthorizedViewDto>(viewQuery).catch(() => null),
+      apiJson<AuthorizedViewDto>('/api/view?subject=human').catch(() => null),
+      apiJson<{ rules: AllowlistRuleDto[] }>('/api/allowlist').catch(() => null),
+      apiJson<{ policies: PolicyDto[]; catalog?: PolicyCatalogEntryDto[] }>('/api/policies').catch(() => null),
+      apiJson<{ delegations: DelegationDto[] }>('/api/delegations').catch(() => null),
+    ]);
+    if (v) setCoderView(v);
+    if (hv) setHumanView(hv);
+    if (al) setAllowlistRules(al.rules ?? []);
+    if (p) {
+      setPolicies(p.policies ?? []);
+      if (p.catalog) setPolicyCatalog(p.catalog);
+    }
+    if (d) setDelegations(d.delegations ?? []);
+  }, []);
+
+  const refreshSecretsSlice = useCallback(async () => {
+    const [sc, vr, res, cfg] = await Promise.all([
+      apiJson<{ secrets: SecretMetaDto[] }>('/api/secrets').catch(() => null),
+      apiJson<{ vars: VarDto[] }>('/api/vars').catch(() => null),
+      apiJson<{ resources: ResourceDto[] }>('/api/resources').catch(() => null),
+      apiJson<StudioSettingsDto>('/api/config').catch(() => null),
+    ]);
+    if (sc) setSecrets(sc.secrets ?? []);
+    if (vr) setVars(vr.vars ?? []);
+    if (res) setResources(res.resources ?? []);
+    if (cfg) setSettings(cfg);
+  }, []);
+
+  const refreshConnectorsSlice = useCallback(async () => {
+    const sid = activeSessionRef.current;
+    const viewQuery = sid ? `/api/view?sessionId=${encodeURIComponent(sid)}` : '/api/view';
+    const [conn, v, hv, p, res] = await Promise.all([
+      apiJson<{ connectors: ConnectorDto[] }>('/api/connectors').catch(() => null),
+      apiJson<AuthorizedViewDto>(viewQuery).catch(() => null),
+      apiJson<AuthorizedViewDto>('/api/view?subject=human').catch(() => null),
+      apiJson<{ policies: PolicyDto[]; catalog?: PolicyCatalogEntryDto[] }>('/api/policies').catch(() => null),
+      apiJson<{ resources: ResourceDto[] }>('/api/resources').catch(() => null),
+    ]);
+    if (conn) setConnectors(conn.connectors ?? []);
+    if (v) setCoderView(v);
+    if (hv) setHumanView(hv);
+    if (p) {
+      setPolicies(p.policies ?? []);
+      if (p.catalog) setPolicyCatalog(p.catalog);
+    }
+    if (res) setResources(res.resources ?? []);
   }, []);
 
   const scheduleRuntimeRefresh = useCallback((includePolicies = false) => {
+    pendingIncludePoliciesRef.current = pendingIncludePoliciesRef.current || includePolicies;
     if (runtimeRefreshTimerRef.current !== null) {
       window.clearTimeout(runtimeRefreshTimerRef.current);
     }
     runtimeRefreshTimerRef.current = window.setTimeout(() => {
       runtimeRefreshTimerRef.current = null;
-      void refreshRuntimeState(includePolicies);
+      const withPolicies = pendingIncludePoliciesRef.current;
+      pendingIncludePoliciesRef.current = false;
+      void refreshRuntimeState(withPolicies);
     }, 150);
   }, [refreshRuntimeState]);
 
-  const loadSession = useCallback(async (sessionId: string, knownReversible?: Set<string>) => {
+  const loadSession = useCallback(async (
+    sessionId: string,
+    knownReversible?: Set<string>,
+    options?: { preserveNav?: boolean },
+  ) => {
+    const seq = ++loadSeqRef.current;
     try {
       const [detail, sr] = await Promise.all([
         apiJson<SessionDetailDto>(`/api/sessions/${encodeURIComponent(sessionId)}`),
         apiJson<{ receipts: ReceiptDto[] }>(`/api/receipts?sessionId=${encodeURIComponent(sessionId)}&limit=250`).catch(() => null),
       ]);
+      if (seq !== loadSeqRef.current) return;
       activeSessionRef.current = sessionId;
       setActiveSessionId(sessionId);
       setSessionTitle(detail.title || 'New Chat');
       setChatMode(detail.approvalMode);
       streamingTextRef.current = '';
+      streamingReasoningRef.current = '';
       setStreamingText('');
       setStreamingReasoning('');
+      const mergedReversible = new Set<string>(knownReversible ?? reversibleIdsRef.current);
       if (sr) {
-        setSessionReceipts((sr.receipts ?? []).slice().reverse());
+        const list = sr.receipts ?? [];
+        setSessionReceipts(list.slice().reverse());
+        for (const rec of list) {
+          if (rec.reversibleBy && rec.status === 'succeeded' && !rec.reversedAt) {
+            mergedReversible.add(rec.id);
+          } else if (rec.reversedAt) {
+            mergedReversible.delete(rec.id);
+          }
+        }
       }
-      setFeed(eventsToFeed(detail.events, knownReversible ?? reversibleIdsRef.current));
-      setNav('chat');
+      setFeed(eventsToFeed(detail.events, mergedReversible));
+      if (!options?.preserveNav) {
+        setNav('chat');
+      }
       setMobileSidebarOpen(false);
       const v = await apiJson<AuthorizedViewDto>(`/api/view?sessionId=${encodeURIComponent(sessionId)}`).catch(() => null);
-      if (v) setCoderView(v);
+      if (seq === loadSeqRef.current && v) setCoderView(v);
     } catch (err) {
-      reportError(err, 'Failed to load chat session');
+      if (seq === loadSeqRef.current) {
+        reportError(err, 'Failed to load chat session');
+      }
     }
   }, [reportError]);
 
@@ -365,9 +460,11 @@ export function App() {
       return;
     }
     workspaceSwitchInFlightRef.current = targetWorkspace ?? '__switching__';
+    loadSeqRef.current += 1;
     try {
       activeSessionRef.current = null;
       streamingTextRef.current = '';
+      streamingReasoningRef.current = '';
       setActiveSessionId(null);
       setSessionTitle('New Chat');
       setFeed([]);
@@ -433,10 +530,20 @@ export function App() {
   useEffect(() => {
     if (!authChecked || authNeeded) return;
 
-    // Coalesce high-frequency streaming deltas to animation frames (~60fps)
+    // Coalesce high-frequency streaming deltas and tool_progress chunks to animation frames (~60fps)
     let pendingTextDelta = '';
     let pendingReasoningDelta = '';
+    const pendingToolProgress = new Map<string, string>();
     let deltaRafId: number | null = null;
+    const cancelPendingDeltaFlush = () => {
+      if (deltaRafId !== null) {
+        window.cancelAnimationFrame(deltaRafId);
+        deltaRafId = null;
+      }
+      pendingTextDelta = '';
+      pendingReasoningDelta = '';
+      pendingToolProgress.clear();
+    };
     const flushDeltas = () => {
       deltaRafId = null;
       if (pendingTextDelta) {
@@ -448,6 +555,24 @@ export function App() {
         const chunk = pendingReasoningDelta;
         pendingReasoningDelta = '';
         setStreamingReasoning(prev => prev + chunk);
+      }
+      if (pendingToolProgress.size > 0) {
+        const batch = new Map(pendingToolProgress);
+        pendingToolProgress.clear();
+        setFeed(prev => {
+          let changed = false;
+          const copy = [...prev];
+          for (const [callId, chunkText] of batch) {
+            const idx = copy.findIndex(item => item.id === `tool-${callId}`);
+            if (idx < 0) continue;
+            const existing = copy[idx]!;
+            const combined = `${existing.toolOutput ?? ''}${chunkText}`;
+            const capped = combined.length > 16000 ? combined.slice(-16000) : combined;
+            copy[idx] = { ...existing, toolOutput: capped };
+            changed = true;
+          }
+          return changed ? copy : prev;
+        });
       }
     };
     const scheduleDeltaFlush = () => {
@@ -466,12 +591,25 @@ export function App() {
         void refreshRuntimeState(true);
         const sid = activeSessionRef.current;
         if (sid) {
-          void loadSession(sid);
+          void loadSession(sid, undefined, { preserveNav: true });
         }
       }
     };
     es.onerror = () => {
       setSseStatus('reconnecting');
+      if (es.readyState === EventSource.CLOSED) {
+        void apiJson<HealthDto>('/api/health')
+          .then(h => {
+            if (h.authRequired && h.authenticated === false) {
+              setAuthNeeded(true);
+            } else {
+              setGlobalError('Live event stream closed by server (connection limit or restart). Click Retry now to reconnect.');
+            }
+          })
+          .catch(() => {
+            // Server unreachable; banner stays visible with Retry now
+          });
+      }
     };
     es.onmessage = ev => {
       try {
@@ -503,22 +641,26 @@ export function App() {
           pendingTextDelta += msg.text;
           scheduleDeltaFlush();
         } else if (msg.type === 'reasoning_delta' && msg.sessionId === currentSid) {
+          streamingReasoningRef.current += msg.text;
           pendingReasoningDelta += msg.text;
           scheduleDeltaFlush();
         } else if (msg.type === 'tool_start' && msg.sessionId === currentSid) {
-          // Commit any assistant text emitted prior to this tool call so multi-turn text is preserved
-          pendingTextDelta = '';
+          // Commit any assistant text or reasoning emitted prior to this tool call so multi-turn content is preserved
+          cancelPendingDeltaFlush();
           const parsedPre = extractThinkBlocks(streamingTextRef.current);
-          if (parsedPre.text || parsedPre.reasoning) {
-            streamingTextRef.current = '';
-            setStreamingText('');
+          const combinedReasoning = [streamingReasoningRef.current.trim(), parsedPre.reasoning].filter(Boolean).join('\n\n');
+          streamingTextRef.current = '';
+          streamingReasoningRef.current = '';
+          setStreamingText('');
+          setStreamingReasoning('');
+          if (parsedPre.text || combinedReasoning) {
             setFeed(prev => [
               ...prev,
               {
                 id: `pre-tool-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
                 kind: 'assistant',
                 text: parsedPre.text,
-                ...(parsedPre.reasoning ? { reasoning: parsedPre.reasoning } : {}),
+                ...(combinedReasoning ? { reasoning: combinedReasoning } : {}),
               },
               {
                 id: `tool-${msg.callId}`,
@@ -544,19 +686,16 @@ export function App() {
           }
         } else if (msg.type === 'tool_progress' && msg.sessionId === currentSid) {
           const chunkText = typeof msg.chunk?.text === 'string' ? msg.chunk.text : '';
-          if (chunkText) {
-            setFeed(prev => {
-              const idx = prev.findIndex(item => item.id === `tool-${msg.callId}`);
-              if (idx < 0) return prev;
-              const existing = prev[idx]!;
-              const combined = `${existing.toolOutput ?? ''}${chunkText}`;
-              const capped = combined.length > 16000 ? combined.slice(-16000) : combined;
-              const copy = [...prev];
-              copy[idx] = { ...existing, toolOutput: capped };
-              return copy;
-            });
+          if (chunkText && typeof msg.callId === 'string') {
+            const existing = pendingToolProgress.get(msg.callId) ?? '';
+            const combined = `${existing}${chunkText}`;
+            pendingToolProgress.set(msg.callId, combined.length > 16000 ? combined.slice(-16000) : combined);
+            scheduleDeltaFlush();
           }
         } else if (msg.type === 'tool_end') {
+          if (typeof msg.callId === 'string') {
+            pendingToolProgress.delete(msg.callId);
+          }
           if (msg.sessionId === currentSid) {
             setFeed(prev => {
               const idx = prev.findIndex(item => item.id === `tool-${msg.callId}`);
@@ -603,7 +742,7 @@ export function App() {
             }
             return [...prev, msg.view];
           });
-          scheduleRuntimeRefresh(false);
+          scheduleRuntimeRefresh(true);
         } else if (msg.type === 'view_dismissed' && msg.viewId) {
           setViews(prev => prev.filter(v => v.id !== msg.viewId));
         } else if (msg.type === 'view_invalidated') {
@@ -631,23 +770,24 @@ export function App() {
             }
           }
           if (msg.sessionId === currentSid) {
-            pendingTextDelta = '';
-            pendingReasoningDelta = '';
+            cancelPendingDeltaFlush();
             const rawFinal = (typeof msg.result?.text === 'string' && msg.result.text.trim())
               ? msg.result.text
               : streamingTextRef.current;
             const parsedFinal = extractThinkBlocks(rawFinal);
+            const combinedReasoning = [streamingReasoningRef.current.trim(), parsedFinal.reasoning].filter(Boolean).join('\n\n');
             streamingTextRef.current = '';
+            streamingReasoningRef.current = '';
             setStreamingText('');
             setStreamingReasoning('');
-            if (parsedFinal.text || parsedFinal.reasoning) {
+            if (parsedFinal.text || combinedReasoning) {
               setFeed(prev => [
                 ...prev,
                 {
                   id: `fin-${Date.now()}`,
                   kind: 'assistant',
                   text: parsedFinal.text,
-                  ...(parsedFinal.reasoning ? { reasoning: parsedFinal.reasoning } : {}),
+                  ...(combinedReasoning ? { reasoning: combinedReasoning } : {}),
                 },
               ]);
             }
@@ -662,9 +802,9 @@ export function App() {
             });
           }
           if (!msg.sessionId || msg.sessionId === currentSid) {
-            pendingTextDelta = '';
-            pendingReasoningDelta = '';
+            cancelPendingDeltaFlush();
             streamingTextRef.current = '';
+            streamingReasoningRef.current = '';
             setStreamingText('');
             setStreamingReasoning('');
             setFeed(prev => [...prev, { id: `err-${Date.now()}`, kind: 'error', text: msg.message }]);
@@ -675,7 +815,7 @@ export function App() {
       }
     };
     return () => {
-      if (deltaRafId !== null) window.cancelAnimationFrame(deltaRafId);
+      cancelPendingDeltaFlush();
       if (runtimeRefreshTimerRef.current !== null) window.clearTimeout(runtimeRefreshTimerRef.current);
       es.close();
     };
@@ -708,32 +848,48 @@ export function App() {
   };
 
   // Workspace switching & project creation
-  const handleSwitchWorkspace = async (path: string, options?: { create?: boolean }) => {
+  const handleSwitchWorkspace = useCallback(async (path: string, options?: { create?: boolean }) => {
     setGlobalError(null);
-    const res = await apiJson<{ workspace: string; workspaceName: string }>('/api/workspace/switch', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ path, create: options?.create }),
-    });
-    await resetForWorkspaceSwitch(`Opened ${res.workspaceName}`, res.workspace);
-  };
+    workspaceSwitchInFlightRef.current = path;
+    try {
+      const res = await apiJson<{ workspace: string; workspaceName: string }>('/api/workspace/switch', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ path, create: options?.create }),
+      });
+      workspaceSwitchInFlightRef.current = null;
+      await resetForWorkspaceSwitch(`Opened ${res.workspaceName}`, res.workspace);
+    } finally {
+      if (workspaceSwitchInFlightRef.current === path) {
+        workspaceSwitchInFlightRef.current = null;
+      }
+    }
+  }, [resetForWorkspaceSwitch]);
 
-  const handleCreateProject = async (payload: { parentDir: string; name: string; initGit: boolean }) => {
+  const handleCreateProject = useCallback(async (payload: { parentDir: string; name: string; initGit: boolean }) => {
     setGlobalError(null);
-    const res = await apiJson<{ workspace: string; workspaceName: string; gitInitialized?: boolean }>('/api/workspace/create', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    await resetForWorkspaceSwitch(
-      res.gitInitialized
-        ? `Created project ${res.workspaceName} (git initialized)`
-        : `Created project ${res.workspaceName}`,
-      res.workspace,
-    );
-  };
+    workspaceSwitchInFlightRef.current = '__creating__';
+    try {
+      const res = await apiJson<{ workspace: string; workspaceName: string; gitInitialized?: boolean }>('/api/workspace/create', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      workspaceSwitchInFlightRef.current = null;
+      await resetForWorkspaceSwitch(
+        res.gitInitialized
+          ? `Created project ${res.workspaceName} (git initialized)`
+          : `Created project ${res.workspaceName}`,
+        res.workspace,
+      );
+    } finally {
+      if (workspaceSwitchInFlightRef.current === '__creating__') {
+        workspaceSwitchInFlightRef.current = null;
+      }
+    }
+  }, [resetForWorkspaceSwitch]);
 
-  const handleRemoveProject = async (path: string) => {
+  const handleRemoveProject = useCallback(async (path: string) => {
     setGlobalError(null);
     const res = await apiJson<{
       ok: boolean;
@@ -741,6 +897,7 @@ export function App() {
       switched: boolean;
       workspace: string;
       workspaceName: string;
+      recentWorkspaces?: string[];
     }>('/api/workspace/delete', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -752,12 +909,17 @@ export function App() {
         res.workspace,
       );
     } else {
-      await refreshAll();
+      if (Array.isArray(res.recentWorkspaces)) {
+        setSettings(prev => (prev ? { ...prev, recentWorkspaces: res.recentWorkspaces! } : prev));
+      } else {
+        const cfg = await apiJson<StudioSettingsDto>('/api/config').catch(() => null);
+        if (cfg) setSettings(cfg);
+      }
       flashNotice(`Removed "${res.deletedName}" from Studio project list.`);
     }
-  };
+  }, [flashNotice, resetForWorkspaceSwitch]);
 
-  const handleOpenFolder = () => {
+  const handleOpenFolder = useCallback(() => {
     if (window.grantboundDesktop?.openWorkspace) {
       void window.grantboundDesktop.openWorkspace().then(
         res => {
@@ -770,22 +932,24 @@ export function App() {
       return;
     }
     setWorkspaceModal('open');
-  };
+  }, [reportError, resetForWorkspaceSwitch]);
 
-  const handleNewProject = () => {
+  const handleNewProject = useCallback(() => {
     setWorkspaceModal('create');
-  };
+  }, []);
 
-  const handleSwitchWorkspaceFromSidebar = (dir: string) => {
+  const handleSwitchWorkspaceFromSidebar = useCallback((dir: string) => {
     void handleSwitchWorkspace(dir).catch(err => reportError(err, `Failed to switch to ${dir}`));
-  };
+  }, [handleSwitchWorkspace, reportError]);
 
   // Chat Actions
-  const handleNewChat = () => {
+  const handleNewChat = useCallback(() => {
     userInteractedRef.current = true;
+    loadSeqRef.current += 1;
     const defaultM = settings?.defaultMode ?? health?.mode ?? 'ask';
     activeSessionRef.current = null;
     streamingTextRef.current = '';
+    streamingReasoningRef.current = '';
     setActiveSessionId(null);
     setSessionTitle('New Chat');
     setDraftMode(defaultM);
@@ -796,7 +960,7 @@ export function App() {
     setStreamingReasoning('');
     setNav('chat');
     setMobileSidebarOpen(false);
-  };
+  }, [health?.mode, settings?.defaultMode]);
 
   const handleSendPrompt = async (trimmed: string) => {
     userInteractedRef.current = true;
@@ -831,7 +995,7 @@ export function App() {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ prompt: trimmed, approvalMode: effectiveMode }),
       });
-      void refreshRuntimeState(false);
+      void refreshRuntimeState(true, targetSessionId);
     } catch (err) {
       if (targetSessionId) {
         setRunningSessions(prev => {
@@ -878,50 +1042,51 @@ export function App() {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ approvalMode: mode }),
       });
-      await refreshAll(activeSessionId);
+      await refreshRuntimeState(true, activeSessionId);
     } catch (err) {
       reportError(err, 'Failed to change approval mode');
     }
   };
 
-  const handleRenameSession = async (sessionId: string, title: string) => {
+  const handleRenameSession = useCallback(async (sessionId: string, title: string) => {
     try {
       await apiJson(`/api/sessions/${encodeURIComponent(sessionId)}`, {
         method: 'PATCH',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ title }),
       });
-      if (sessionId === activeSessionId) setSessionTitle(title);
-      await refreshAll();
+      if (sessionId === activeSessionRef.current) setSessionTitle(title);
+      const sessRes = await apiJson<{ sessions: SessionSummaryDto[] }>('/api/sessions').catch(() => null);
+      if (sessRes) setSessions(sessRes.sessions ?? []);
     } catch (err) {
       reportError(err, 'Failed to rename chat');
     }
-  };
+  }, [reportError]);
 
-  const handleForkSession = async (sessionId: string) => {
+  const handleForkSession = useCallback(async (sessionId: string) => {
     try {
       const res = await apiJson<{ sessionId: string }>(`/api/sessions/${encodeURIComponent(sessionId)}/fork`, {
         method: 'POST',
       });
-      await refreshAll(res.sessionId);
+      await refreshRuntimeState(true, res.sessionId);
       await loadSession(res.sessionId);
       flashNotice('Forked chat.');
     } catch (err) {
       reportError(err, 'Failed to fork chat');
     }
-  };
+  }, [flashNotice, loadSession, refreshRuntimeState, reportError]);
 
-  const handleDeleteSession = async (sessionId: string) => {
+  const handleDeleteSession = useCallback(async (sessionId: string) => {
     try {
       await apiJson(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
-      if (sessionId === activeSessionId) {
+      if (sessionId === activeSessionRef.current) {
         handleNewChat();
       }
-      await refreshAll();
+      await refreshRuntimeState(true);
     } catch (err) {
       reportError(err, 'Failed to delete chat');
     }
-  };
+  }, [handleNewChat, refreshRuntimeState, reportError]);
 
   const handleResolveApproval = async (
     requestId: string,
@@ -943,13 +1108,13 @@ export function App() {
         const detail = await apiJson<SessionDetailDto>(`/api/sessions/${encodeURIComponent(activeSessionId)}`).catch(() => null);
         if (detail) setChatMode(detail.approvalMode);
       }
-      await refreshAll();
+      await refreshRuntimeState(true);
     } catch (err) {
       reportError(err, 'Failed to submit approval decision');
     }
   };
 
-  const handleReverseReceipt = async (receiptId: string, force = false) => {
+  const handleReverseReceipt = useCallback(async (receiptId: string, force = false) => {
     try {
       const res = await apiJson<{ receipt?: ReceiptDto; warning?: string }>(
         `/api/receipts/${encodeURIComponent(receiptId)}/reverse`,
@@ -961,7 +1126,7 @@ export function App() {
       setFeed(prev =>
         prev.map(item => (item.receiptId === receiptId ? { ...item, reversible: false } : item)),
       );
-      await refreshAll();
+      await refreshRuntimeState(false);
       if (res?.warning === 'GIT_HEAD_CHANGED') {
         flashNotice('Change undone in working tree (Git HEAD moved since this edit; commit history was not modified).');
       } else {
@@ -977,7 +1142,7 @@ export function App() {
       }
       reportError(err, 'Failed to undo change');
     }
-  };
+  }, [flashNotice, refreshRuntimeState, reportError]);
 
   const handleReverseSession = async (sessionId: string, force = false): Promise<SessionReverseResultDto | null> => {
     try {
@@ -994,10 +1159,15 @@ export function App() {
           .join('\n');
         const extra = data.conflicts.length > 5 ? `\n(+${data.conflicts.length - 5} more)` : '';
         const hasNonForceable = data.conflicts.some(
-          c => c.code === 'CHECKPOINT_EXPIRED' || c.code === 'CHECKPOINT_TOO_LARGE' || c.code === 'CHECKPOINT_NOT_FOUND',
+          c =>
+            c.code === 'CHECKPOINT_EXPIRED'
+            || c.code === 'CHECKPOINT_TOO_LARGE'
+            || c.code === 'CHECKPOINT_NOT_FOUND'
+            || c.code === 'REFUSE_UNLINK_SYMLINK'
+            || c.code === 'REFUSE_UNLINK_DIRECTORY',
         );
         if (hasNonForceable) {
-          throw new Error(`Session undo cannot continue because one or more snapshots are unavailable:\n${conflictSummary}${extra}`);
+          throw new Error(`Session undo cannot continue because one or more snapshots are unavailable or unsafe:\n${conflictSummary}${extra}`);
         }
         if (window.confirm(`Session undo detected ${data.conflicts.length} conflict(s):\n\n${conflictSummary}${extra}\n\nForce undo all session file edits anyway?`)) {
           return handleReverseSession(sessionId, true);
@@ -1007,11 +1177,14 @@ export function App() {
       if (!res.ok) {
         throw new Error(data.error ?? `Failed to undo session (${res.status})`);
       }
-      const reversedIds = new Set((data.reversed ?? []).map(r => r.id));
+      const reversedIds = new Set<string>([
+        ...(data.reversedReceiptIds ?? []),
+        ...(data.reversed ?? []).map(r => r.id),
+      ]);
       if (reversedIds.size > 0) {
         setFeed(prev => prev.map(item => (item.receiptId && reversedIds.has(item.receiptId) ? { ...item, reversible: false } : item)));
       }
-      await refreshAll(sessionId);
+      await refreshRuntimeState(false, sessionId);
       const parts: string[] = [];
       parts.push(
         data.reversed.length > 0
@@ -1075,12 +1248,15 @@ export function App() {
     confirmation?: { inputHash: string },
   ) => {
     try {
-      await apiJson('/api/actions', {
+      const out = await apiJson<{ receipt?: ReceiptDto }>('/api/actions', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ capability, input, actionToken, confirmation }),
       });
-      await refreshAll();
+      if (out.receipt && out.receipt.status !== 'succeeded') {
+        throw new Error(out.receipt.decision?.reasonCode || `Action ${out.receipt.status}`);
+      }
+      await refreshRuntimeState(true);
       flashNotice(`Executed ${capability}.`);
     } catch (err) {
       reportError(err, `Failed to execute ${capability}`);
@@ -1097,15 +1273,25 @@ export function App() {
     }
   };
 
-  // Workspace File Browser (read-only)
-  const handleListWorkspaceFiles = async (dir = ''): Promise<{ dir: string; entries: WorkspaceFileEntryDto[] }> => {
+  // Workspace File Browser (read-only) — memoized so ChatView's effect never loops during streaming
+  const handleListWorkspaceFiles = useCallback(async (dir = ''): Promise<{ dir: string; entries: WorkspaceFileEntryDto[] }> => {
     const query = dir ? `?dir=${encodeURIComponent(dir)}` : '';
     return apiJson<{ dir: string; entries: WorkspaceFileEntryDto[] }>(`/api/workspace/files${query}`);
-  };
+  }, []);
 
-  const handleReadWorkspaceFile = async (relPath: string): Promise<WorkspaceFileContentDto> => {
+  const handleReadWorkspaceFile = useCallback(async (relPath: string): Promise<WorkspaceFileContentDto> => {
     return apiJson<WorkspaceFileContentDto>(`/api/workspace/file?path=${encodeURIComponent(relPath)}`);
-  };
+  }, []);
+
+  const handleRefreshSettings = useCallback(async () => {
+    const cfg = await apiJson<StudioSettingsDto>('/api/config').catch(() => null);
+    if (cfg) {
+      setSettings(cfg);
+      if (cfg.config.theme === 'dark' || cfg.config.theme === 'light') {
+        setTheme(cfg.config.theme);
+      }
+    }
+  }, []);
 
   // Allowlist CRUD
   const handleCreateAllowlistRule = async (input: {
@@ -1120,7 +1306,7 @@ export function App() {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(input),
     });
-    await refreshAll();
+    await refreshPoliciesSlice();
   };
 
   const handleUpdateAllowlistRule = async (
@@ -1138,13 +1324,13 @@ export function App() {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(input),
     });
-    await refreshAll();
+    await refreshPoliciesSlice();
   };
 
   const handleDeleteAllowlistRule = async (id: string) => {
     try {
       await apiJson(`/api/allowlist/${encodeURIComponent(id)}`, { method: 'DELETE' });
-      await refreshAll();
+      await refreshPoliciesSlice();
     } catch (err) {
       reportError(err, 'Failed to delete allowlist rule');
       throw err;
@@ -1170,13 +1356,13 @@ export function App() {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    await refreshAll();
+    await refreshConnectorsSlice();
   };
 
   const handleDeleteConnector = async (name: string) => {
     try {
       await apiJson(`/api/connectors/${encodeURIComponent(name)}`, { method: 'DELETE' });
-      await refreshAll();
+      await refreshConnectorsSlice();
     } catch (err) {
       reportError(err, `Failed to delete connector ${name}`);
       throw err;
@@ -1185,12 +1371,12 @@ export function App() {
 
   const handleTestConnector = async (name: string) => {
     await apiJson(`/api/connectors/${encodeURIComponent(name)}/test`, { method: 'POST' });
-    await refreshAll();
+    await refreshConnectorsSlice();
   };
 
   const handleReloadConnectors = async () => {
     await apiJson('/api/connectors/reload', { method: 'POST' });
-    await refreshAll();
+    await refreshConnectorsSlice();
   };
 
   // Memories, Instructions, Subagents & Skills
@@ -1229,13 +1415,15 @@ export function App() {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    await refreshAll();
+    const sub = await apiJson<{ subagents: SubagentDto[] }>('/api/subagents').catch(() => null);
+    if (sub) setSubagents(sub.subagents ?? []);
   };
 
   const handleDeleteSubagent = async (name: string) => {
     try {
       await apiJson(`/api/subagents/${encodeURIComponent(name)}`, { method: 'DELETE' });
-      await refreshAll();
+      const sub = await apiJson<{ subagents: SubagentDto[] }>('/api/subagents').catch(() => null);
+      if (sub) setSubagents(sub.subagents ?? []);
     } catch (err) {
       reportError(err, `Failed to delete subagent ${name}`);
       throw err;
@@ -1252,14 +1440,16 @@ export function App() {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ content }),
     });
-    await refreshAll();
+    const inst = await apiJson<InstructionsSnapshotDto>('/api/instructions').catch(() => null);
+    if (inst) setInstructions(inst);
     return saved;
   };
 
   const handleDeleteSkill = async (name: string) => {
     try {
       await apiJson(`/api/skills/${encodeURIComponent(name)}`, { method: 'DELETE' });
-      await refreshAll();
+      const inst = await apiJson<InstructionsSnapshotDto>('/api/instructions').catch(() => null);
+      if (inst) setInstructions(inst);
     } catch (err) {
       reportError(err, `Failed to delete skill ${name}`);
       throw err;
@@ -1274,7 +1464,13 @@ export function App() {
       body: JSON.stringify(patch),
     });
     setSettings(updated);
-    await refreshAll();
+    if (updated.defaultMode && !activeSessionRef.current) {
+      setDraftMode(updated.defaultMode);
+      setChatMode(updated.defaultMode);
+    }
+    if (patch.approvalMode) {
+      await refreshPoliciesSlice();
+    }
   };
 
   const handleSaveSecret = async (payload: { name: string; value: string; scope: 'workspace' | 'global'; allow: string[] }) => {
@@ -1283,7 +1479,7 @@ export function App() {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    await refreshAll();
+    await refreshSecretsSlice();
   };
 
   const handleUpdateSecretTargets = async (name: string, allow: string[], scope: 'workspace' | 'global') => {
@@ -1292,13 +1488,13 @@ export function App() {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ allow, scope }),
     });
-    await refreshAll();
+    await refreshSecretsSlice();
   };
 
   const handleDeleteSecret = async (name: string, scope: 'workspace' | 'global') => {
     try {
       await apiJson(`/api/secrets/${encodeURIComponent(name)}?scope=${scope}`, { method: 'DELETE' });
-      await refreshAll();
+      await refreshSecretsSlice();
     } catch (err) {
       reportError(err, `Failed to delete secret ${name}`);
       throw err;
@@ -1311,13 +1507,13 @@ export function App() {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    await refreshAll();
+    await refreshSecretsSlice();
   };
 
   const handleDeleteVar = async (name: string, scope: 'workspace' | 'global') => {
     try {
       await apiJson(`/api/vars/${encodeURIComponent(name)}?scope=${scope}`, { method: 'DELETE' });
-      await refreshAll();
+      await refreshSecretsSlice();
     } catch (err) {
       reportError(err, `Failed to delete variable ${name}`);
       throw err;
@@ -1344,49 +1540,64 @@ export function App() {
     return counts;
   }, [approvals]);
 
+  const handleCloseMobileSidebar = useCallback(() => setMobileSidebarOpen(false), []);
+  const handleToggleSidebarCollapse = useCallback(() => setSidebarCollapsed(v => !v), []);
+  const handleSelectSessionFromSidebar = useCallback((id: string) => {
+    userInteractedRef.current = true;
+    void loadSession(id);
+  }, [loadSession]);
+  const handleSelectNavFromSidebar = useCallback((next: NavSection) => {
+    setNav(next);
+    setMobileSidebarOpen(false);
+  }, []);
+  const handleRequestDeleteProject = useCallback((path: string) => {
+    setDeleteProjectTarget(path);
+  }, []);
+  const handleTriggerInstall = useCallback(() => {
+    if (!installEvent) return;
+    void installEvent.prompt().then(() => setInstallEvent(null));
+  }, [installEvent]);
+
+  const enabledConnectorsCount = useMemo(() => connectors.filter(c => c.enabled).length, [connectors]);
+  const activeSessionViews = useMemo(
+    () => views.filter(v => !v.sessionId || v.sessionId === activeSessionId),
+    [views, activeSessionId],
+  );
+
   return (
     <div className="studio-shell">
       {mobileSidebarOpen && (
         <div
           className="mobile-sidebar-backdrop"
-          onClick={() => setMobileSidebarOpen(false)}
+          onClick={handleCloseMobileSidebar}
           aria-hidden="true"
         />
       )}
       <Sidebar
         collapsed={sidebarCollapsed}
         mobileOpen={mobileSidebarOpen}
-        onCloseMobile={() => setMobileSidebarOpen(false)}
-        onToggleCollapse={() => setSidebarCollapsed(v => !v)}
+        onCloseMobile={handleCloseMobileSidebar}
+        onToggleCollapse={handleToggleSidebarCollapse}
         workspacePath={workspacePath}
-        recentWorkspaces={settings?.recentWorkspaces ?? []}
+        recentWorkspaces={settings?.recentWorkspaces ?? EMPTY_RECENT_WORKSPACES}
         sessions={sessions}
         activeSessionId={activeSessionId}
         activeNav={nav}
-        connectorsCount={connectors.filter(c => c.enabled).length}
+        connectorsCount={enabledConnectorsCount}
         pendingApprovalCount={approvals.length}
         pendingApprovalsBySession={pendingApprovalsBySession}
         installEvent={installEvent}
-        onTriggerInstall={() => {
-          if (!installEvent) return;
-          void installEvent.prompt().then(() => setInstallEvent(null));
-        }}
+        onTriggerInstall={handleTriggerInstall}
         onNewChat={handleNewChat}
-        onSelectSession={id => {
-          userInteractedRef.current = true;
-          void loadSession(id);
-        }}
+        onSelectSession={handleSelectSessionFromSidebar}
         onRenameSession={handleRenameSession}
         onForkSession={handleForkSession}
         onDeleteSession={handleDeleteSession}
-        onSelectNav={next => {
-          setNav(next);
-          setMobileSidebarOpen(false);
-        }}
+        onSelectNav={handleSelectNavFromSidebar}
         onOpenFolder={handleOpenFolder}
         onNewProject={handleNewProject}
         onSwitchWorkspace={handleSwitchWorkspaceFromSidebar}
-        onRequestDeleteProject={path => setDeleteProjectTarget(path)}
+        onRequestDeleteProject={handleRequestDeleteProject}
       />
 
       <main className="studio-main">
@@ -1456,6 +1667,7 @@ export function App() {
         {nav === 'chat' && (
           <ChatView
             workspaceName={workspaceName}
+            workspacePath={workspacePath}
             sessionId={activeSessionId}
             sessionTitle={sessionTitle}
             chatMode={chatMode}
@@ -1468,7 +1680,7 @@ export function App() {
             streamingText={streamingText}
             streamingReasoning={streamingReasoning}
             approvals={approvals}
-            views={views.filter(v => !v.sessionId || v.sessionId === activeSessionId)}
+            views={activeSessionViews}
             humanView={humanView}
             receipts={receipts}
             sessionReceipts={sessionReceipts}
@@ -1557,9 +1769,7 @@ export function App() {
               secrets={secrets}
               vars={vars}
               onUpdateSettings={handleUpdateSettings}
-              onRefreshSettings={async () => {
-                await refreshAll();
-              }}
+              onRefreshSettings={handleRefreshSettings}
               onCreateAllowlistRule={handleCreateAllowlistRule}
               onUpdateAllowlistRule={handleUpdateAllowlistRule}
               onDeleteAllowlistRule={handleDeleteAllowlistRule}
@@ -1577,25 +1787,25 @@ export function App() {
                   headers: { 'content-type': 'application/json' },
                   body: JSON.stringify({ policy, persist }),
                 });
-                await refreshAll();
+                await refreshPoliciesSlice();
               }}
               onRemovePolicy={async id => {
                 await apiJson(`/api/policies/${encodeURIComponent(id)}`, { method: 'DELETE' });
-                await refreshAll();
+                await refreshPoliciesSlice();
               }}
               onRestorePolicy={async id => {
                 await apiJson(`/api/policies/${encodeURIComponent(id)}/restore`, { method: 'POST' });
-                await refreshAll();
+                await refreshPoliciesSlice();
               }}
               onRestoreDefaultPolicies={async () => {
                 const data = await apiJson<{ restored?: number }>('/api/policies/restore-defaults', { method: 'POST' });
-                await refreshAll();
+                await refreshPoliciesSlice();
                 return data.restored ?? 0;
               }}
               onRevokeDelegation={async id => {
                 try {
                   await apiJson(`/api/delegations/${encodeURIComponent(id)}`, { method: 'DELETE' });
-                  await refreshAll();
+                  await refreshPoliciesSlice();
                 } catch (err) {
                   reportError(err, 'Failed to revoke delegation');
                   throw err;

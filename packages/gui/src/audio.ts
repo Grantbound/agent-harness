@@ -12,6 +12,7 @@ export interface ActiveRecording {
 }
 
 const TARGET_SAMPLE_RATE = 16_000;
+const MAX_RECORDING_SECONDS = 600; // 10 minutes (~19 MB 16 kHz mono 16-bit WAV, safely under 25 MB server cap)
 
 function downsample(buffer: Float32Array, fromRate: number, toRate: number): Float32Array {
   if (fromRate === toRate || fromRate <= 0) return buffer;
@@ -64,7 +65,7 @@ function encodeWav(samples: Float32Array, sampleRate: number): Blob {
   return new Blob([buffer], { type: 'audio/wav' });
 }
 
-export async function startWavRecording(): Promise<ActiveRecording> {
+export async function startWavRecording(options: { maxDurationSec?: number; onMaxDuration?: () => void } = {}): Promise<ActiveRecording> {
   if (!navigator.mediaDevices?.getUserMedia) {
     throw new Error('Microphone capture is not available in this browser environment.');
   }
@@ -85,12 +86,29 @@ export async function startWavRecording(): Promise<ActiveRecording> {
   // ScriptProcessorNode is broadly supported across Electron & browsers without needing separate worklet files
   const processor = ctx.createScriptProcessor(4096, 1, 1);
   const chunks: Float32Array[] = [];
+  let totalSamples = 0;
+  const maxSamples = Math.max(1, Math.floor((options.maxDurationSec ?? MAX_RECORDING_SECONDS) * (ctx.sampleRate || 44100)));
+  let maxNotified = false;
   let closed = false;
 
   processor.onaudioprocess = (ev: AudioProcessingEvent) => {
     if (closed) return;
+    if (totalSamples >= maxSamples) {
+      if (!maxNotified) {
+        maxNotified = true;
+        options.onMaxDuration?.();
+      }
+      return;
+    }
     const input = ev.inputBuffer.getChannelData(0);
-    chunks.push(new Float32Array(input));
+    const remaining = maxSamples - totalSamples;
+    const copy = remaining < input.length ? new Float32Array(input.subarray(0, remaining)) : new Float32Array(input);
+    chunks.push(copy);
+    totalSamples += copy.length;
+    if (totalSamples >= maxSamples && !maxNotified) {
+      maxNotified = true;
+      options.onMaxDuration?.();
+    }
   };
 
   source.connect(analyser);

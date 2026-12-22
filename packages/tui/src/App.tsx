@@ -1,9 +1,11 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Box, Text, useApp, useInput } from 'ink';
 import type { AuthorizedView, Receipt } from '@grantbound/core';
-import type { ApprovalMode, ApprovalRequest } from '@grantbound/harness-engine';
+import { stripReasoning, type ApprovalMode, type ApprovalRequest } from '@grantbound/harness-engine';
 import type { HarnessSessionController } from '@grantbound/harness-server';
 import { inkAuthorizedViewRenderer } from './renderer.js';
+
+const MAX_FEED_ITEMS = 200;
 
 interface FeedItem {
   id: string;
@@ -13,6 +15,11 @@ interface FeedItem {
 
 export interface TuiAppProps {
   controller: HarnessSessionController;
+}
+
+function appendFeed(prev: FeedItem[], ...items: FeedItem[]): FeedItem[] {
+  const next = [...prev, ...items];
+  return next.length > MAX_FEED_ITEMS ? next.slice(-MAX_FEED_ITEMS) : next;
 }
 
 function deriveApprovalScope(approval: ApprovalRequest): {
@@ -57,51 +64,73 @@ export function TuiApp({ controller }: TuiAppProps) {
   const [policyVersion, setPolicyVersion] = useState(controller.grantbound.policy.version());
   const [view, setView] = useState<AuthorizedView | null>(null);
   const [feed, setFeed] = useState<FeedItem[]>([
-    { id: 'welcome', kind: 'system', text: `Connected to workspace: ${controller.workspace.root}. Type a prompt and press Enter. Tab = Grantbound Inspector, Ctrl+C = Exit.` },
+    { id: 'welcome', kind: 'system', text: `Connected to workspace: ${controller.workspace.root}. Type a prompt and press Enter. Tab = Inspector, Esc = Stop, Ctrl+U = Undo, Ctrl+C = Exit.` },
   ]);
   const [input, setInput] = useState('');
   const [streamingText, setStreamingText] = useState('');
+  const streamingTextRef = useRef('');
   const [busy, setBusy] = useState(false);
   const [showInspector, setShowInspector] = useState(false);
-  const [pendingApproval, setPendingApproval] = useState<ApprovalRequest | null>(null);
+  const [approvalQueue, setApprovalQueue] = useState<ApprovalRequest[]>([]);
+  const pendingApproval = approvalQueue[0] ?? null;
   const [receipts, setReceipts] = useState<Receipt[]>(controller.listReceipts());
   const [sessionId, setSessionId] = useState<string | undefined>(undefined);
+  const sessionIdRef = useRef<string | undefined>(undefined);
+  sessionIdRef.current = sessionId;
 
   const refreshView = async () => {
-    const next = await controller.getAuthorizedView('coder');
-    setView(next);
-    setPolicyVersion(controller.grantbound.policy.version());
-    setMode(controller.getMode());
-    setReceipts(controller.listReceipts());
+    try {
+      const next = await controller.getAuthorizedView('coder', undefined, sessionIdRef.current);
+      setView(next);
+      setPolicyVersion(controller.grantbound.policy.version());
+      setMode(controller.getMode(sessionIdRef.current));
+      setReceipts(controller.listReceipts());
+    } catch {
+      // ignore transient view refresh failure
+    }
   };
 
   useEffect(() => {
     void refreshView();
     const unsub = controller.subscribe(ev => {
       if (ev.type === 'text_delta') {
-        setStreamingText(prev => prev + ev.text);
+        streamingTextRef.current += ev.text;
+        setStreamingText(stripReasoning(streamingTextRef.current));
       } else if (ev.type === 'tool_start') {
-        setFeed(prev => [...prev, { id: `ts-${ev.callId}`, kind: 'tool', text: `▶ ${ev.name} ${ev.arguments.slice(0, 120)}` }]);
+        const committed = stripReasoning(streamingTextRef.current).trim();
+        streamingTextRef.current = '';
+        setStreamingText('');
+        setFeed(prev =>
+          appendFeed(
+            prev,
+            ...(committed ? [{ id: `pre-${ev.callId}`, kind: 'assistant' as const, text: committed }] : []),
+            { id: `ts-${ev.callId}`, kind: 'tool', text: `▶ ${ev.name} ${ev.arguments.slice(0, 120)}` },
+          ),
+        );
       } else if (ev.type === 'tool_end') {
-        setFeed(prev => [...prev, { id: `te-${ev.callId}`, kind: 'tool', text: `✓ ${ev.name} [${ev.receipt.status}] receipt=${ev.receipt.id.slice(0, 8)}` }]);
+        setFeed(prev => appendFeed(prev, { id: `te-${ev.callId}`, kind: 'tool', text: `✓ ${ev.name} [${ev.receipt.status}] receipt=${ev.receipt.id.slice(0, 8)}` }));
         setReceipts(controller.listReceipts());
       } else if (ev.type === 'approval_required') {
-        setPendingApproval(ev.approval);
+        setApprovalQueue(prev => (prev.some(a => a.requestId === ev.approval.requestId) ? prev : [...prev, ev.approval]));
       } else if (ev.type === 'approval_resolved') {
-        setPendingApproval(null);
+        setApprovalQueue(prev => prev.filter(a => a.requestId !== ev.requestId));
       } else if (ev.type === 'view_invalidated' || ev.type === 'view_emitted') {
         void refreshView();
       } else if (ev.type === 'run_finished') {
         setBusy(false);
+        const fallback = stripReasoning(streamingTextRef.current).trim();
+        streamingTextRef.current = '';
         setStreamingText('');
-        if (ev.result.text) {
-          setFeed(prev => [...prev, { id: `done-${Date.now()}`, kind: 'assistant', text: ev.result.text }]);
+        const finalText = stripReasoning(ev.result.text || '').trim() || fallback;
+        if (finalText) {
+          setFeed(prev => appendFeed(prev, { id: `done-${Date.now()}`, kind: 'assistant', text: finalText }));
         }
         setReceipts(controller.listReceipts());
       } else if (ev.type === 'error') {
         setBusy(false);
+        streamingTextRef.current = '';
         setStreamingText('');
-        setFeed(prev => [...prev, { id: `err-${Date.now()}`, kind: 'system', text: `Error: ${ev.message}` }]);
+        setFeed(prev => appendFeed(prev, { id: `err-${Date.now()}`, kind: 'system', text: `Error: ${ev.message}` }));
       }
     });
     return unsub;
@@ -113,31 +142,43 @@ export function TuiApp({ controller }: TuiAppProps) {
       return;
     }
 
-    // Handle active Grantbound approval modal
+    // Handle active Grantbound approval modal (FIFO queue prevents concurrent approval deadlock)
     if (pendingApproval) {
       const scope = deriveApprovalScope(pendingApproval);
+      const resolveSafe = (p: Promise<unknown>) => {
+        void p.catch(err => {
+          setFeed(prev => appendFeed(prev, { id: `appr-err-${Date.now()}`, kind: 'system', text: `Approval error: ${err instanceof Error ? err.message : String(err)}` }));
+        });
+      };
       if (ch === 'y' || ch === 'Y') {
-        void controller.resolveApproval(pendingApproval.requestId, { approved: true });
+        resolveSafe(controller.resolveApproval(pendingApproval.requestId, { approved: true }));
       } else if (ch === 'a' || ch === 'A') {
-        void controller.resolveApproval(pendingApproval.requestId, {
+        resolveSafe(controller.resolveApproval(pendingApproval.requestId, {
           approved: true,
           alwaysAllow: 'session',
           ...(scope.commandPrefix ? { commandPrefix: scope.commandPrefix } : {}),
           ...(scope.pathPrefix ? { pathPrefix: scope.pathPrefix } : {}),
-        });
+        }));
       } else if (ch === 'w' || ch === 'W') {
-        void controller.resolveApproval(pendingApproval.requestId, {
+        resolveSafe(controller.resolveApproval(pendingApproval.requestId, {
           approved: true,
           alwaysAllow: 'workspace',
           ...(scope.commandPrefix ? { commandPrefix: scope.commandPrefix } : {}),
           ...(scope.pathPrefix ? { pathPrefix: scope.pathPrefix } : {}),
-        });
+        }));
       } else if (ch === 't' || ch === 'T') {
         controller.setMode('turbo');
-        void controller.resolveApproval(pendingApproval.requestId, { approved: true });
+        resolveSafe(controller.resolveApproval(pendingApproval.requestId, { approved: true }));
       } else if (ch === 'n' || ch === 'N' || key.escape) {
-        void controller.resolveApproval(pendingApproval.requestId, { approved: false, reason: 'Denied in TUI' });
+        resolveSafe(controller.resolveApproval(pendingApproval.requestId, { approved: false, reason: 'Denied in TUI' }));
       }
+      return;
+    }
+
+    if (key.escape && busy && sessionIdRef.current) {
+      controller.cancelSession(sessionIdRef.current);
+      setBusy(false);
+      setFeed(prev => appendFeed(prev, { id: `cancel-${Date.now()}`, kind: 'system', text: 'Cancelled active run.' }));
       return;
     }
 
@@ -146,13 +187,17 @@ export function TuiApp({ controller }: TuiAppProps) {
       return;
     }
 
-    if (showInspector && (ch === 'u' || ch === 'U')) {
-      const reversible = [...receipts].reverse().find(r => r.reversibleBy && r.status === 'succeeded');
+    if (key.ctrl && ch === 'u') {
+      const reversible = [...receipts].reverse().find(r => r.reversibleBy && r.status === 'succeeded' && !r.reversedAt);
       if (reversible) {
-        void controller.reverseReceipt(reversible.id).then(rev => {
-          setFeed(prev => [...prev, { id: `undo-${Date.now()}`, kind: 'system', text: `Undo ${reversible.capability}: ${rev.status}` }]);
-          void refreshView();
-        });
+        void controller.reverseReceipt(reversible.id)
+          .then(rev => {
+            setFeed(prev => appendFeed(prev, { id: `undo-${Date.now()}`, kind: 'system', text: `Undo ${reversible.capability}: ${rev.status}` }));
+            void refreshView();
+          })
+          .catch(err => {
+            setFeed(prev => appendFeed(prev, { id: `undo-err-${Date.now()}`, kind: 'system', text: `Undo failed: ${err instanceof Error ? err.message : String(err)}` }));
+          });
       }
       return;
     }
@@ -162,7 +207,7 @@ export function TuiApp({ controller }: TuiAppProps) {
       if (!trimmed || busy) return;
       if (trimmed === '/new') {
         setSessionId(undefined);
-        setFeed(prev => [...prev, { id: `new-${Date.now()}`, kind: 'system', text: 'Started a fresh conversation session.' }]);
+        setFeed(prev => appendFeed(prev, { id: `new-${Date.now()}`, kind: 'system', text: 'Started a fresh conversation session.' }));
         setInput('');
         return;
       }
@@ -171,17 +216,22 @@ export function TuiApp({ controller }: TuiAppProps) {
         if (['ask', 'allowlist', 'turbo', 'autonomous'].includes(nextMode)) {
           controller.setMode(nextMode);
           setMode(nextMode);
-          setFeed(prev => [...prev, { id: `m-${Date.now()}`, kind: 'system', text: `Approval mode switched to: ${nextMode}` }]);
+          setFeed(prev => appendFeed(prev, { id: `m-${Date.now()}`, kind: 'system', text: `Approval mode switched to: ${nextMode}` }));
         }
         setInput('');
         return;
       }
-      setFeed(prev => [...prev, { id: `u-${Date.now()}`, kind: 'user', text: trimmed }]);
+      setFeed(prev => appendFeed(prev, { id: `u-${Date.now()}`, kind: 'user', text: trimmed }));
       setInput('');
       setBusy(true);
-      const { sessionId: activeSid, promise } = controller.startMessage({ prompt: trimmed, sessionId });
-      if (!sessionId) setSessionId(activeSid);
-      promise.catch(() => {});
+      try {
+        const { sessionId: activeSid, promise } = controller.startMessage({ prompt: trimmed, sessionId });
+        if (!sessionId) setSessionId(activeSid);
+        promise.catch(() => {});
+      } catch (err) {
+        setBusy(false);
+        setFeed(prev => appendFeed(prev, { id: `start-err-${Date.now()}`, kind: 'system', text: `Error: ${err instanceof Error ? err.message : String(err)}` }));
+      }
       return;
     }
 
@@ -229,7 +279,7 @@ export function TuiApp({ controller }: TuiAppProps) {
         {showInspector && view && (
           <Box width={46} borderStyle="round" borderColor="gray" paddingX={1} flexDirection="column" gap={1}>
             {inkAuthorizedViewRenderer.render(view, { compact: true }) as React.ReactNode}
-            <Text dimColor>Press [u] to undo latest reversible receipt</Text>
+            <Text dimColor>Press [Ctrl+U] to undo latest reversible receipt</Text>
           </Box>
         )}
       </Box>

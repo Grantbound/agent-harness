@@ -282,10 +282,11 @@ export class CheckpointManager {
       snapshotStatus = 'none';
       previousBytes = 0;
     }
+    const normalizedPath = workspace.rel(workspace.resolvePath(relPath)).replace(/\\/g, '/');
     const gitState = readWorkspaceGitState(workspace.root);
     const checkpoint: FileCheckpoint = {
       id: requestId,
-      path: relPath,
+      path: normalizedPath,
       existed,
       previousContent,
       snapshotStatus,
@@ -402,8 +403,13 @@ export class CheckpointManager {
     if (this.store?.listNewerCheckpointsForPath) {
       candidates = await this.store.listNewerCheckpointsForPath(cp.path, cp.createdAt, cp.id);
     } else {
-      candidates = [...this.byKey.values()].filter(
-        other => other.path === cp.path && other.id !== cp.id && other.createdAt >= cp.createdAt,
+      const all = [...this.byKey.values()];
+      const cpIdx = all.findIndex(other => other.id === cp.id);
+      candidates = all.filter(
+        (other, idx) =>
+          other.path === cp.path
+          && other.id !== cp.id
+          && (other.createdAt > cp.createdAt || (other.createdAt === cp.createdAt && cpIdx >= 0 && idx > cpIdx)),
       );
     }
     return candidates
@@ -451,6 +457,13 @@ export class CheckpointManager {
 
     const force = Boolean(options?.force);
     const currentGit = readWorkspaceGitState(workspace.root);
+    const normCpPath = (() => {
+      try {
+        return workspace.rel(workspace.resolvePath(cp.path)).replace(/\\/g, '/');
+      } catch {
+        return cp.path.replace(/\\/g, '/').replace(/^\.\//, '');
+      }
+    })();
 
     // 1. Git branch safety check (prevents overwriting a different checked-out branch)
     if (!force && cp.gitBranch && currentGit.isGitRepo && currentGit.branch !== cp.gitBranch) {
@@ -466,7 +479,7 @@ export class CheckpointManager {
     }
 
     // 2. Symlink / directory safety check before reading or unlinking disk files
-    const sim = options?.simulatedFiles?.get(cp.path);
+    const sim = options?.simulatedFiles?.get(normCpPath) ?? options?.simulatedFiles?.get(cp.path);
     if (!sim) {
       const candidate = workspace.resolvePath(cp.path);
       try {
@@ -524,9 +537,9 @@ export class CheckpointManager {
     // Update simulated file state if batch preflight provided a map
     if (options?.simulatedFiles) {
       if (cp.existed) {
-        options.simulatedFiles.set(cp.path, { exists: true, content: cp.previousContent ?? '' });
+        options.simulatedFiles.set(normCpPath, { exists: true, content: cp.previousContent ?? '' });
       } else {
-        options.simulatedFiles.set(cp.path, { exists: false });
+        options.simulatedFiles.set(normCpPath, { exists: false });
       }
     }
 

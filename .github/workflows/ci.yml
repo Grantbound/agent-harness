@@ -5,6 +5,13 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     strategy:
@@ -14,13 +21,15 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
           node-version: 22
 
       - name: Install dependencies
-        run: npm install --allow-git=all --no-audit --no-fund
+        run: npm ci --allow-git=all --no-audit --no-fund
 
       - name: Build all packages
         run: npm run build:all
@@ -33,3 +42,9 @@ jobs:
 
       - name: Verify CLI help smoke test
         run: node dist/src/bin.js --help
+
+      - name: Verify CLI bundle & doctor (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          npm run bundle:cli
+          ./dist/bundle/grantbound doctor --json | node -e "const r=JSON.parse(require('fs').readFileSync(0,'utf8')); if(!r.ok||!r.nodeOk||!r.sqliteOk||!r.guiBundleFound){console.error(r);process.exit(1);}"

@@ -85,7 +85,7 @@ export interface VoiceInstallerOptions {
   platform?: NodeJS.Platform;
   arch?: string;
   fetchFn?: typeof fetch;
-  execFileFn?: (binary: string, args: string[], options?: { timeoutMs?: number; env?: NodeJS.ProcessEnv }) => Promise<{ stdout: string; stderr: string }>;
+  execFileFn?: (binary: string, args: string[], options?: { timeoutMs?: number; env?: NodeJS.ProcessEnv; signal?: AbortSignal }) => Promise<{ stdout: string; stderr: string }>;
   onProgress?: (progress: VoiceInstallProgress) => void;
   signal?: AbortSignal;
 }
@@ -191,9 +191,13 @@ function venvPythonPath(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): stri
 function defaultExec(
   binary: string,
   args: string[],
-  options?: { timeoutMs?: number; env?: NodeJS.ProcessEnv },
+  options?: { timeoutMs?: number; env?: NodeJS.ProcessEnv; signal?: AbortSignal },
 ): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
+    if (options?.signal?.aborted) {
+      reject(new Error(`${binary} cancelled`));
+      return;
+    }
     const child = execFile(
       binary,
       args,
@@ -202,6 +206,7 @@ function defaultExec(
         timeout: options?.timeoutMs ?? 600_000,
         maxBuffer: 20 * 1024 * 1024,
         env: scrubEnv(options?.env ?? process.env),
+        signal: options?.signal,
       },
       (err, stdout, stderr) => {
         if (err) {
@@ -314,12 +319,12 @@ export function getVoiceConfigForModel(
 
 export function listVoiceModels(
   activeConfig?: VoiceConfig,
-  options: { env?: NodeJS.ProcessEnv; platform?: NodeJS.Platform; arch?: string } = {},
+  options: { env?: NodeJS.ProcessEnv; platform?: NodeJS.Platform; arch?: string; prereqs?: VoicePrerequisites } = {},
 ): VoiceModelStatus[] {
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
   const arch = options.arch ?? process.arch;
-  const prereqs = detectVoicePrerequisites(env, platform, arch);
+  const prereqs = options.prereqs ?? detectVoicePrerequisites(env, platform, arch);
   const isAppleSilicon = platform === 'darwin' && arch === 'arm64';
 
   return VOICE_MODEL_CATALOG.map(def => {
@@ -376,7 +381,7 @@ export function listVoiceModels(
     }
 
     const active = Boolean(
-      activeConfig && (
+      installed && activeConfig && (
         activeConfig.preset === def.id
         || (def.kind === 'browser' && activeConfig.engine === 'browser')
         || (def.kind === 'whisper-cpp' && modelPath && activeConfig.modelPath === modelPath)
@@ -408,6 +413,7 @@ async function ensureManagedVenv(
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform,
   execImpl: NonNullable<VoiceInstallerOptions['execFileFn']>,
+  signal?: AbortSignal,
 ): Promise<string> {
   const py = venvPythonPath(env, platform);
   if (existsSync(py)) return py;
@@ -418,7 +424,7 @@ async function ensureManagedVenv(
 
   const uv = resolveVoiceBinary('uv', env, platform);
   if (uv) {
-    await execImpl(uv, ['venv', venvDir], { timeoutMs: 120_000, env: augEnv });
+    await execImpl(uv, ['venv', venvDir], { timeoutMs: 120_000, env: augEnv, signal });
     return py;
   }
 
@@ -426,7 +432,7 @@ async function ensureManagedVenv(
   if (!sysPy) {
     throw new Error('Python 3 (or uv) is required to install this speech runtime. Install Python 3 or try Whisper.cpp / Browser Dictation.');
   }
-  await execImpl(sysPy, ['-m', 'venv', venvDir], { timeoutMs: 120_000, env: augEnv });
+  await execImpl(sysPy, ['-m', 'venv', venvDir], { timeoutMs: 120_000, env: augEnv, signal });
   return py;
 }
 
@@ -435,16 +441,42 @@ async function installPythonPackage(
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform,
   execImpl: NonNullable<VoiceInstallerOptions['execFileFn']>,
+  signal?: AbortSignal,
 ): Promise<string> {
-  const py = await ensureManagedVenv(env, platform, execImpl);
+  const py = await ensureManagedVenv(env, platform, execImpl, signal);
   const augEnv = buildAugmentedEnv(env, platform);
   const uv = resolveVoiceBinary('uv', env, platform);
   if (uv) {
-    await execImpl(uv, ['pip', 'install', '--python', py, '--upgrade', pkgName], { timeoutMs: 600_000, env: augEnv });
+    await execImpl(uv, ['pip', 'install', '--python', py, '--upgrade', pkgName], { timeoutMs: 600_000, env: augEnv, signal });
     return py;
   }
-  await execImpl(py, ['-m', 'pip', 'install', '--upgrade', pkgName], { timeoutMs: 600_000, env: augEnv });
+  await execImpl(py, ['-m', 'pip', 'install', '--upgrade', pkgName], { timeoutMs: 600_000, env: augEnv, signal });
   return py;
+}
+
+const MAX_VOICE_MODEL_DOWNLOAD_BYTES = Math.floor(3.5 * 1024 * 1024 * 1024);
+
+function assertSafeModelDownloadUrl(rawUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid model download URL: ${rawUrl}`);
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`Refusing non-HTTPS model download URL: ${parsed.protocol}`);
+  }
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+  const allowed =
+    host === 'huggingface.co'
+    || host.endsWith('.huggingface.co')
+    || host.endsWith('.hf.co')
+    || host.endsWith('.cloudfront.net')
+    || host.endsWith('.r2.cloudflarestorage.com');
+  if (!allowed) {
+    throw new Error(`Refusing model download from untrusted host: ${host}`);
+  }
+  return parsed;
 }
 
 async function downloadFileWithProgress(
@@ -453,47 +485,121 @@ async function downloadFileWithProgress(
   options: {
     fetchFn: typeof fetch;
     signal?: AbortSignal;
+    maxBytes?: number;
     onChunk: (downloadedBytes: number, totalBytes?: number) => void;
   },
 ): Promise<number> {
   await mkdir(dirname(destPath), { recursive: true });
   const tmpPath = `${destPath}.part`;
+  const maxBytes = options.maxBytes ?? MAX_VOICE_MODEL_DOWNLOAD_BYTES;
 
-  const res = await options.fetchFn(url, {
-    redirect: 'follow',
-    signal: options.signal,
-  });
-  if (!res.ok || !res.body) {
-    throw new Error(`Download failed (HTTP ${res.status}) from ${url}`);
+  let currentUrl = assertSafeModelDownloadUrl(url).toString();
+  let res: Response | undefined;
+  for (let hop = 0; hop < 6; hop++) {
+    res = await options.fetchFn(currentUrl, {
+      redirect: 'manual',
+      signal: options.signal,
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location');
+      await res.body?.cancel().catch(() => {});
+      if (!loc) throw new Error(`Redirect missing Location header from ${currentUrl}`);
+      currentUrl = assertSafeModelDownloadUrl(new URL(loc, currentUrl).toString()).toString();
+      continue;
+    }
+    break;
+  }
+  if (!res || !res.ok || !res.body) {
+    throw new Error(`Download failed (HTTP ${res?.status ?? 0}) from ${currentUrl}`);
   }
   const contentLenHeader = res.headers.get('content-length');
   const totalBytes = contentLenHeader ? Number(contentLenHeader) : undefined;
+  if (totalBytes && Number.isFinite(totalBytes) && totalBytes > maxBytes) {
+    await res.body.cancel().catch(() => {});
+    throw new Error(`Model download size (${totalBytes} bytes) exceeds safety cap (${maxBytes} bytes)`);
+  }
   const reader = res.body.getReader();
   const out = createWriteStream(tmpPath);
+  let streamError: Error | null = null;
+  out.on('error', err => {
+    streamError = err;
+  });
+
+  const waitForDrain = () =>
+    new Promise<void>((resolve, reject) => {
+      if (streamError) {
+        reject(streamError);
+        return;
+      }
+      if (options.signal?.aborted) {
+        reject(new Error('Download cancelled'));
+        return;
+      }
+      const cleanup = () => {
+        out.off('drain', onDrain);
+        out.off('error', onError);
+        options.signal?.removeEventListener('abort', onAbort);
+      };
+      const onDrain = () => {
+        cleanup();
+        resolve();
+      };
+      const onError = (err: Error) => {
+        cleanup();
+        reject(err);
+      };
+      const onAbort = () => {
+        cleanup();
+        reject(new Error('Download cancelled'));
+      };
+      out.once('drain', onDrain);
+      out.once('error', onError);
+      options.signal?.addEventListener('abort', onAbort, { once: true });
+    });
 
   let downloaded = 0;
   try {
     for (;;) {
+      if (streamError) throw streamError;
       if (options.signal?.aborted) {
         throw new Error('Download cancelled');
       }
       const { done, value } = await reader.read();
       if (done) break;
+      if (streamError) throw streamError;
       if (value && value.byteLength > 0) {
         downloaded += value.byteLength;
+        if (downloaded > maxBytes) {
+          throw new Error(`Model download exceeded maximum allowed size (${maxBytes} bytes)`);
+        }
         if (!out.write(Buffer.from(value))) {
-          await new Promise<void>(resolve => out.once('drain', resolve));
+          await waitForDrain();
         }
         options.onChunk(downloaded, Number.isFinite(totalBytes) && totalBytes! > 0 ? totalBytes : undefined);
       }
     }
+    if (streamError) throw streamError;
     await new Promise<void>((resolve, reject) => {
-      out.end(() => resolve());
-      out.on('error', reject);
+      if (streamError) {
+        reject(streamError);
+        return;
+      }
+      const onFinish = () => {
+        out.off('error', onErr);
+        resolve();
+      };
+      const onErr = (err: Error) => {
+        out.off('finish', onFinish);
+        reject(err);
+      };
+      out.once('finish', onFinish);
+      out.once('error', onErr);
+      out.end();
     });
     await rename(tmpPath, destPath);
     return downloaded;
   } catch (err) {
+    await reader.cancel().catch(() => {});
     out.destroy();
     await rm(tmpPath, { force: true }).catch(() => {});
     throw err;
@@ -517,6 +623,7 @@ export async function installVoiceModel(
   const arch = options.arch ?? process.arch;
   const fetchImpl = options.fetchFn ?? fetch;
   const execImpl = options.execFileFn ?? defaultExec;
+  const signal = options.signal;
   const startedAt = new Date().toISOString();
 
   const def = VOICE_MODEL_CATALOG.find(m => m.id === modelId);
@@ -565,7 +672,7 @@ export async function installVoiceModel(
             'whisper-cli was not found. Install whisper-cpp (e.g. `brew install whisper-cpp` on macOS) or try Faster-Whisper for zero-brew Python setup.',
           );
         }
-        await execImpl(brew, ['install', 'whisper-cpp'], { timeoutMs: 600_000, env: augEnv });
+        await execImpl(brew, ['install', 'whisper-cpp'], { timeoutMs: 600_000, env: augEnv, signal });
         whisperBin = resolveVoiceBinary('whisper-cli', env, platform);
         if (!whisperBin) {
           throw new Error('Homebrew finished installing whisper-cpp, but `whisper-cli` could not be located.');
@@ -577,7 +684,7 @@ export async function installVoiceModel(
         report('downloading-model', 20, `Downloading ${def.modelFilename} (${def.sizeLabel})…`);
         await downloadFileWithProgress(def.downloadUrl!, destPath, {
           fetchFn: fetchImpl,
-          signal: options.signal,
+          signal,
           onChunk: (downloaded, total) => {
             const pct = total ? 20 + Math.round((downloaded / total) * 75) : 50;
             const detail = total
@@ -596,13 +703,13 @@ export async function installVoiceModel(
 
     if (def.kind === 'parakeet-mlx') {
       report('installing-runtime', 15, 'Installing parakeet-mlx in Grantbound managed Python environment…');
-      const py = await installPythonPackage('parakeet-mlx', env, platform, execImpl);
+      const py = await installPythonPackage('parakeet-mlx', env, platform, execImpl, signal);
 
       report('downloading-model', 55, `Downloading ${def.hfModelId} (${def.sizeLabel})…`);
       await execImpl(
         py,
         ['-c', `from parakeet_mlx import from_pretrained; from_pretrained(${JSON.stringify(def.hfModelId)})`],
-        { timeoutMs: 600_000, env: augEnv },
+        { timeoutMs: 600_000, env: augEnv, signal },
       );
 
       await mkdir(voiceModelsDir(env), { recursive: true });
@@ -619,13 +726,13 @@ export async function installVoiceModel(
 
     if (def.kind === 'mlx-whisper') {
       report('installing-runtime', 15, 'Installing mlx-whisper in Grantbound managed Python environment…');
-      const py = await installPythonPackage('mlx-whisper', env, platform, execImpl);
+      const py = await installPythonPackage('mlx-whisper', env, platform, execImpl, signal);
 
       report('downloading-model', 55, `Downloading ${def.hfModelId} (${def.sizeLabel})…`);
       await execImpl(
         py,
         ['-c', `from huggingface_hub import snapshot_download; snapshot_download(${JSON.stringify(def.hfModelId)})`],
-        { timeoutMs: 600_000, env: augEnv },
+        { timeoutMs: 600_000, env: augEnv, signal },
       );
 
       await mkdir(voiceModelsDir(env), { recursive: true });
@@ -642,7 +749,7 @@ export async function installVoiceModel(
 
     // faster-whisper
     report('installing-runtime', 15, 'Installing faster-whisper in Grantbound managed Python environment…');
-    const py = await installPythonPackage('faster-whisper', env, platform, execImpl);
+    const py = await installPythonPackage('faster-whisper', env, platform, execImpl, signal);
 
     const scriptPath = fasterWhisperScriptPath(env);
     await mkdir(dirname(scriptPath), { recursive: true });
@@ -652,6 +759,7 @@ export async function installVoiceModel(
     await execImpl(py, [scriptPath, '--model', def.fasterWhisperSize ?? 'base', '--download-only'], {
       timeoutMs: 600_000,
       env: augEnv,
+      signal,
     });
 
     await mkdir(voiceModelsDir(env), { recursive: true });

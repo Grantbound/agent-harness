@@ -81,6 +81,7 @@ export function AllowlistEditor({
   }, [capabilities]);
 
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [editingSessionId, setEditingSessionId] = useState<string | undefined>(undefined);
   const [capabilityId, setCapabilityId] = useState('workspace.bash');
   const [commandPrefix, setCommandPrefix] = useState('');
   const [pathPrefix, setPathPrefix] = useState('');
@@ -96,6 +97,7 @@ export function AllowlistEditor({
 
   const resetForm = () => {
     setEditingId(null);
+    setEditingSessionId(undefined);
     setCapabilityId('workspace.bash');
     setCommandPrefix('');
     setPathPrefix('');
@@ -105,6 +107,7 @@ export function AllowlistEditor({
 
   const startEdit = (rule: AllowlistRuleDto) => {
     setEditingId(rule.id);
+    setEditingSessionId(rule.sessionId);
     setCapabilityId(rule.capabilityId);
     setCommandPrefix(rule.commandPrefix ?? '');
     setPathPrefix(rule.pathPrefix ?? '');
@@ -141,7 +144,8 @@ export function AllowlistEditor({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
-    if (scope === 'session' && !activeSessionId) {
+    const effectiveSessionId = scope === 'session' ? (editingSessionId ?? activeSessionId ?? undefined) : undefined;
+    if (scope === 'session' && !effectiveSessionId) {
       setError('Start or select a chat first to create a chat-only rule, or choose "All chats in this project".');
       return;
     }
@@ -152,7 +156,7 @@ export function AllowlistEditor({
         commandPrefix: isBash && commandPrefix.trim() ? commandPrefix.trim() : undefined,
         pathPrefix: isFileWrite && pathPrefix.trim() ? pathPrefix.trim() : undefined,
         scope,
-        sessionId: scope === 'session' ? (activeSessionId ?? undefined) : undefined,
+        sessionId: effectiveSessionId,
       };
       if (editingId) {
         await onUpdateRule(editingId, payload);

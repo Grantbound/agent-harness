@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { readdir, readFile, realpath, rm, stat } from 'node:fs/promises';
-import { basename, join, relative } from 'node:path';
+import { lstat, open, readdir, readFile, realpath, rm, stat } from 'node:fs/promises';
+import { basename, join, relative, resolve } from 'node:path';
 import {
   conditions,
   verifyReceiptChain,
@@ -8,6 +8,7 @@ import {
   type DeclarativeCondition,
   type Grantbound,
   type DelegationGrant,
+  type MountedRemote,
   type Policy,
   type ProgressChunk,
   type Receipt,
@@ -56,6 +57,7 @@ import {
   tokenizeCommandTemplate,
   transcribeAudio,
   validateCliBinaryPath,
+  validateMcpServerUrl,
   validateVoiceBinaryPath,
   validateVoiceEndpoint,
   VOICE_MODEL_CATALOG,
@@ -90,6 +92,8 @@ import {
   type VoicePrerequisites,
 } from '@grantbound/harness-engine';
 
+export type StreamLoopResult = Omit<LoopResult, 'messages'> & { messages?: ChatMessage[] };
+
 export type HarnessStreamEvent =
   | { type: 'session_started'; sessionId: string; mode: ApprovalMode }
   | { type: 'text_delta'; sessionId: string; text: string }
@@ -102,7 +106,7 @@ export type HarnessStreamEvent =
   | { type: 'view_emitted'; view: AgentGeneratedView }
   | { type: 'view_dismissed'; viewId: string }
   | { type: 'view_invalidated'; event: ViewInvalidationEvent }
-  | { type: 'run_finished'; sessionId: string; result: LoopResult }
+  | { type: 'run_finished'; sessionId: string; result: StreamLoopResult }
   | { type: 'workspace_changed'; workspace: string; workspaceName: string; mode: ApprovalMode }
   | { type: 'error'; sessionId?: string; message: string };
 
@@ -338,7 +342,7 @@ function parseAllowlistPolicy(policy: Policy): AllowlistRuleDto | null {
   const cmdCond = conds.find(c => c.field === 'input.command' && c.op === 'prefix' && typeof c.value === 'string');
   const pathCond = conds.find(c => c.field === 'input.path' && c.op === 'prefix' && typeof c.value === 'string');
   const sessCond = conds.find(c => c.field === 'context.sessionId' && c.op === 'eq' && typeof c.value === 'string');
-  const scope: 'workspace' | 'session' = sessCond || policy.id.startsWith('allowlist-session-') ? 'session' : 'workspace';
+  const scope: 'workspace' | 'session' = sessCond ? 'session' : 'workspace';
   return {
     id: policy.id,
     capabilityId: policy.resource.id,
@@ -369,6 +373,7 @@ export class HarnessSessionController {
   private readonly activeControllers = new Map<string, AbortController>();
   private readonly sessionModes = new Map<string, ApprovalMode>();
   private readonly connectorStatuses = new Map<string, ConnectorRuntimeStatus>();
+  private readonly mountedConnectors = new Map<string, MountedRemote>();
   private readonly builtInPolicies = new Map<string, Policy>();
   private readonly removedPolicies = new Map<string, Policy>();
   private voiceInstallJob: VoiceInstallProgress | null = null;
@@ -444,23 +449,31 @@ export class HarnessSessionController {
 
     await grantbound.hydrate();
 
-    // AH-C4: Never allow persisted workspace DB policies to override built-in Priority-50 external-input guardrails
-    // or owner policies, and clamp all untrusted hydrated policies to priority <= 40 (below Priority-50).
+    // AH-C4: Never allow persisted workspace DB policies to override built-in policies or Priority-50 guardrails,
+    // strip `system` from all custom hydrated policies, and clamp untrusted hydrated policies to priority <= 40.
     const HYDRATED_POLICY_PRIORITY_MAX = 40;
     const builtInById = new Map(initialBuiltIns.map(p => [p.id, p]));
     for (const pol of grantbound.policy.list()) {
-      if (isSystemProtectedPolicyId(pol.id)) {
-        const builtIn = builtInById.get(pol.id);
-        if (builtIn) {
-          grantbound.policy.registerSystemPolicy(builtIn);
-        } else {
-          grantbound.policy.remove(pol.id);
-        }
+      const builtIn = builtInById.get(pol.id);
+      if (builtIn) {
+        if (builtIn.system) grantbound.policy.registerSystemPolicy(builtIn);
+        else grantbound.policy.replace(builtIn);
         continue;
       }
-      if (!builtInById.has(pol.id) && pol.priority > HYDRATED_POLICY_PRIORITY_MAX) {
-        grantbound.policy.replace({ ...pol, priority: HYDRATED_POLICY_PRIORITY_MAX });
+      if (isSystemProtectedPolicyId(pol.id)) {
+        grantbound.policy.remove(pol.id);
+        continue;
       }
+      const { system: _strippedSystem, ...cleanPol } = pol;
+      const clampedPriority = typeof cleanPol.priority === 'number' && Number.isFinite(cleanPol.priority)
+        ? Math.min(cleanPol.priority, HYDRATED_POLICY_PRIORITY_MAX)
+        : 25;
+      grantbound.policy.replace({ ...cleanPol, priority: clampedPriority });
+    }
+    // Re-register any built-in policy that hydration might have omitted
+    for (const builtIn of initialBuiltIns) {
+      if (builtIn.system) grantbound.policy.registerSystemPolicy(builtIn);
+      else grantbound.policy.replace(builtIn);
     }
 
     await registerWorkspaceResources(grantbound, workspace, store);
@@ -635,13 +648,13 @@ export class HarnessSessionController {
     ) {
       throw new Error('INVALID_POLICY: id, effect, principal, operation, resource.id, and finite priority are required');
     }
-    if (isSystemProtectedPolicyId(policy.id)) {
+    const existingBuiltIn = this.builtInPolicies.get(policy.id);
+    if (isSystemProtectedPolicyId(policy.id) || existingBuiltIn?.system) {
       throw new Error(`SYSTEM_POLICY_PROTECTED: cannot modify system guardrail or owner policy "${policy.id}"`);
     }
-    // Protect Priority-50 system guardrails: clamp non-built-in policy priority to <= 40 and strip system flag
-    const isBuiltIn = this.builtInPolicies.has(policy.id);
+    // Protect Priority-50 system guardrails: unconditionally clamp priority <= 40 and strip system flag
     const { system: _strippedSystem, ...cleanPol } = policy;
-    const safePolicy: Policy = !isBuiltIn && cleanPol.priority > 40 ? { ...cleanPol, priority: 40 } : cleanPol;
+    const safePolicy: Policy = cleanPol.priority > 40 ? { ...cleanPol, priority: 40 } : cleanPol;
     this.grantbound.policy.replace(safePolicy);
     this.removedPolicies.delete(safePolicy.id);
     if (persist && this.store.persistence.savePolicy) {
@@ -677,8 +690,8 @@ export class HarnessSessionController {
       this.removedPolicies.delete(candidate.id);
       return candidate;
     }
-    const shouldPersist =
-      candidate.id.startsWith('allowlist-') && !candidate.id.startsWith('allowlist-session-');
+    const parsedAllowlist = parseAllowlistPolicy(candidate);
+    const shouldPersist = parsedAllowlist ? parsedAllowlist.scope === 'workspace' : false;
     await this.addPolicy(candidate, shouldPersist);
     return candidate;
   }
@@ -729,12 +742,22 @@ export class HarnessSessionController {
       throw new Error('sessionId is required for session-scoped allowlist rules');
     }
     const existingId = input.id?.trim();
-    const ruleId = existingId && existingId.startsWith('allowlist-')
-      ? existingId
+    const existingIsSessionId = Boolean(existingId && existingId.startsWith('allowlist-session-'));
+    const scopeMatchesPrefix = Boolean(
+      existingId && existingId.startsWith('allowlist-') && ((scope === 'session') === existingIsSessionId),
+    );
+    const ruleId = scopeMatchesPrefix
+      ? existingId!
       : `${scope === 'session' ? 'allowlist-session' : 'allowlist'}-${capabilityId}-${randomUUID().slice(0, 8)}`;
 
-    // If editing an existing rule whose scope changed from workspace -> session, delete persisted copy
-    if (existingId && scope === 'session' && this.store.persistence.deletePolicy) {
+    // If editing an existing rule whose scope changed, cleanly remove the old ID (memory + persistence)
+    if (existingId && existingId !== ruleId) {
+      this.grantbound.policy.remove(existingId);
+      this.removedPolicies.delete(existingId);
+      if (this.store.persistence.deletePolicy) {
+        await this.store.persistence.deletePolicy(existingId);
+      }
+    } else if (existingId && scope === 'session' && this.store.persistence.deletePolicy) {
       await this.store.persistence.deletePolicy(existingId);
     }
 
@@ -812,7 +835,9 @@ export class HarnessSessionController {
   }
 
   verifyReceipts() {
-    return verifyReceiptChain(this.listReceipts());
+    return this.store.receiptSink.verifyChain
+      ? this.store.receiptSink.verifyChain()
+      : verifyReceiptChain(this.listReceipts());
   }
 
   async preflightReverseReceipt(receiptId: string, options?: { force?: boolean }): Promise<CheckpointPreflightResult> {
@@ -861,6 +886,7 @@ export class HarnessSessionController {
     ok: boolean;
     sessionId: string;
     reversed: Receipt[];
+    reversedReceiptIds: string[];
     conflicts: Array<{
       receiptId: string;
       path?: string;
@@ -967,15 +993,27 @@ export class HarnessSessionController {
 
     const hasNonForceableConflict = conflicts.some(c => isNonForceablePreflightCode(c.code));
     if (hasNonForceableConflict || (conflicts.length > 0 && !options?.force)) {
-      return { ok: false, sessionId, reversed: [], conflicts, warnings: [], irreversibleActions };
+      return { ok: false, sessionId, reversed: [], reversedReceiptIds: [], conflicts, warnings: [], irreversibleActions };
     }
 
     const reversed: Receipt[] = [];
+    const reversedOriginals: string[] = [];
     for (const r of targetReceipts) {
       const rev = await this.reverseReceipt(r.id, options);
       reversed.push(rev);
+      if (rev.status === 'succeeded') {
+        reversedOriginals.push(r.id);
+      }
     }
-    return { ok: true, sessionId, reversed, conflicts: [], warnings, irreversibleActions };
+    return {
+      ok: true,
+      sessionId,
+      reversed,
+      reversedReceiptIds: reversedOriginals,
+      conflicts: [],
+      warnings,
+      irreversibleActions,
+    };
   }
 
   listResources() {
@@ -1023,25 +1061,37 @@ export class HarnessSessionController {
 
   async readSkill(name: string): Promise<{ name: string; path: string; content: string }> {
     const cleanName = name.trim();
-    if (!/^[a-zA-Z0-9._-]{1,80}$/.test(cleanName)) {
+    if (!/^[a-zA-Z0-9._-]{1,80}$/.test(cleanName) || cleanName === '.' || cleanName === '..') {
       throw new Error('INVALID_SKILL_NAME');
     }
     const state = await loadHarnessState(this.workspace);
     const existing = state.skills.find(s => s.name === cleanName);
     const relPath = existing ? existing.path : join('.harness', 'skills', cleanName, 'SKILL.md');
     const absPath = await this.workspace.resolveExisting(relPath);
+    const canonRel = await this.workspaceRelativePath(absPath);
+    if (!canonRel.startsWith('.harness/skills/') && !canonRel.startsWith('skills/')) {
+      throw new Error('INVALID_SKILL_PATH');
+    }
     const content = await readFile(absPath, 'utf8');
-    return { name: cleanName, path: relPath, content };
+    return { name: cleanName, path: canonRel, content };
   }
 
   async saveSkill(name: string, content: string): Promise<{ name: string; path: string; content: string }> {
     const cleanName = name.trim();
-    if (!/^[a-zA-Z0-9._-]{1,80}$/.test(cleanName)) {
+    if (!/^[a-zA-Z0-9._-]{1,80}$/.test(cleanName) || cleanName === '.' || cleanName === '..') {
       throw new Error('INVALID_SKILL_NAME: use alphanumeric, dash, underscore, or dot characters only');
     }
     const state = await loadHarnessState(this.workspace);
     const existing = state.skills.find(s => s.name === cleanName);
-    const relPath = existing ? existing.path : join('.harness', 'skills', cleanName, 'SKILL.md');
+    const relPath = existing
+      ? await this.workspaceRelativePath(existing.path)
+      : `.harness/skills/${cleanName}/SKILL.md`;
+    if (
+      (!relPath.startsWith('.harness/skills/') && !relPath.startsWith('skills/'))
+      || relPath.split('/').some(seg => seg === '..' || seg === '.')
+    ) {
+      throw new Error('INVALID_SKILL_PATH');
+    }
     await this.workspace.writeText(relPath, content);
     return { name: cleanName, path: relPath, content };
   }
@@ -1083,57 +1133,130 @@ export class HarnessSessionController {
     return true;
   }
 
+  private isInternalWorkspacePath(relPath: string): boolean {
+    const normalized = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+    const segments = normalized.split('/').filter(Boolean);
+    const first = segments[0]?.toLowerCase() ?? '';
+    return first === '.harness' || first === '.git' || first === '..';
+  }
+
+  private async assertNoSymlinkInWorkspaceRelPath(relPath: string, allowRoot = false): Promise<void> {
+    const rootReal = await realpath(this.workspace.root).catch(() => resolve(this.workspace.root));
+    const normalized = relPath.replace(/\\/g, '/');
+    const resolvedLexical = resolve(rootReal, normalized);
+    const relLexical = relative(rootReal, resolvedLexical).replace(/\\/g, '/');
+    if (relLexical.startsWith('..') || relLexical.startsWith('/') || (!allowRoot && !relLexical)) {
+      throw new Error('WORKSPACE_INTERNAL_PATH_DENIED');
+    }
+    if (!relLexical) return;
+    const parts = relLexical.split('/').filter(Boolean);
+    let cursor = rootReal;
+    for (const part of parts) {
+      cursor = join(cursor, part);
+      const lst = await lstat(cursor);
+      if (lst.isSymbolicLink()) {
+        throw new Error('WORKSPACE_INTERNAL_PATH_DENIED');
+      }
+    }
+  }
+
   async listWorkspaceFiles(dir = ''): Promise<{
     dir: string;
     entries: Array<{ name: string; path: string; kind: 'dir' | 'file'; sizeBytes?: number }>;
   }> {
     const cleanDir = dir.trim().replace(/^\/+/, '');
-    if (cleanDir && (cleanDir === '.harness' || cleanDir.startsWith('.harness/') || cleanDir === '.git' || cleanDir.startsWith('.git/'))) {
+    if (cleanDir && this.isInternalWorkspacePath(cleanDir)) {
       throw new Error('WORKSPACE_INTERNAL_PATH_DENIED');
     }
     const targetAbs = cleanDir ? await this.workspace.resolveExisting(cleanDir) : this.workspace.root;
-    const dirents = await readdir(targetAbs, { withFileTypes: true });
-    const entries: Array<{ name: string; path: string; kind: 'dir' | 'file'; sizeBytes?: number }> = [];
-    for (const d of dirents) {
-      if (d.name === '.harness' || d.name === '.git' || d.name === 'node_modules') continue;
-      if (d.isSymbolicLink()) continue;
-      const abs = join(targetAbs, d.name);
-      const rel = await this.workspaceRelativePath(abs);
-      if (d.isDirectory()) {
-        entries.push({ name: d.name, path: rel, kind: 'dir' });
-      } else if (d.isFile()) {
-        const st = await stat(abs).catch(() => undefined);
-        entries.push({ name: d.name, path: rel, kind: 'file', sizeBytes: st?.size });
+    let canonicalDir = '';
+    if (cleanDir) {
+      await this.assertNoSymlinkInWorkspaceRelPath(cleanDir, true);
+      canonicalDir = await this.workspaceRelativePath(targetAbs);
+      if (canonicalDir && this.isInternalWorkspacePath(canonicalDir)) {
+        throw new Error('WORKSPACE_INTERNAL_PATH_DENIED');
       }
     }
+    const [dirents, rootReal] = await Promise.all([
+      readdir(targetAbs, { withFileTypes: true }),
+      realpath(this.workspace.root).catch(() => this.workspace.root),
+    ]);
+    const toRel = (absPath: string): string => {
+      const relFromReal = relative(rootReal, absPath).replace(/\\/g, '/');
+      if (relFromReal && !relFromReal.startsWith('..') && !relFromReal.startsWith('/')) {
+        return relFromReal;
+      }
+      return relative(this.workspace.root, absPath).replace(/\\/g, '/');
+    };
+    const filtered = dirents.filter(d => {
+      const lower = d.name.toLowerCase();
+      if (lower === '.harness' || lower === '.git' || lower === 'node_modules') return false;
+      if (d.isSymbolicLink()) return false;
+      return d.isDirectory() || d.isFile();
+    });
+    const entries = await Promise.all(
+      filtered.map(async d => {
+        const abs = join(targetAbs, d.name);
+        const rel = toRel(abs);
+        if (d.isDirectory()) {
+          return { name: d.name, path: rel, kind: 'dir' as const };
+        }
+        const st = await stat(abs).catch(() => undefined);
+        return { name: d.name, path: rel, kind: 'file' as const, sizeBytes: st?.size };
+      }),
+    );
     entries.sort((a, b) => {
       if (a.kind !== b.kind) return a.kind === 'dir' ? -1 : 1;
       return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
     });
-    return { dir: cleanDir, entries };
+    return { dir: canonicalDir, entries };
   }
 
   async readWorkspaceFile(relPath: string): Promise<{ path: string; content: string; sizeBytes: number; truncated: boolean }> {
     const clean = relPath.trim().replace(/^\/+/, '');
-    if (!clean || clean === '.harness' || clean.startsWith('.harness/') || clean === '.git' || clean.startsWith('.git/')) {
+    if (!clean || this.isInternalWorkspacePath(clean)) {
       throw new Error('WORKSPACE_INTERNAL_PATH_DENIED');
     }
+    await this.assertNoSymlinkInWorkspaceRelPath(clean);
     const abs = await this.workspace.resolveExisting(clean);
+    const canonRel = await this.workspaceRelativePath(abs);
+    if (!canonRel || this.isInternalWorkspacePath(canonRel)) {
+      throw new Error('WORKSPACE_INTERNAL_PATH_DENIED');
+    }
     const st = await stat(abs);
     if (!st.isFile()) {
       throw new Error('NOT_A_FILE');
     }
     const maxBytes = 256 * 1024;
-    const raw = await readFile(abs);
+    const toRead = Math.min(st.size, maxBytes + 1);
+    let raw: Buffer;
+    if (toRead === 0) {
+      raw = Buffer.alloc(0);
+    } else {
+      const handle = await open(abs, 'r');
+      try {
+        const buf = Buffer.allocUnsafe(toRead);
+        let offset = 0;
+        while (offset < toRead) {
+          const { bytesRead } = await handle.read(buf, offset, toRead - offset, offset);
+          if (bytesRead <= 0) break;
+          offset += bytesRead;
+        }
+        raw = buf.subarray(0, offset);
+      } finally {
+        await handle.close().catch(() => {});
+      }
+    }
+    const truncated = raw.length > maxBytes || st.size > maxBytes;
     const slice = raw.length > maxBytes ? raw.subarray(0, maxBytes) : raw;
     if (slice.includes(0)) {
       throw new Error('BINARY_FILE_NOT_SUPPORTED');
     }
     return {
-      path: await this.workspaceRelativePath(abs),
+      path: canonRel,
       content: slice.toString('utf8'),
       sizeBytes: st.size,
-      truncated: raw.length > maxBytes,
+      truncated,
     };
   }
 
@@ -1153,12 +1276,27 @@ export class HarnessSessionController {
 
   // ---- Connectors (MCP Servers in .harness/mcp.json) ----
 
+  private unmountConnector(name: string): void {
+    const prev = this.mountedConnectors.get(name);
+    if (prev) {
+      try {
+        prev.unmount();
+      } catch {
+        // ignore unmount errors
+      }
+      this.mountedConnectors.delete(name);
+    }
+  }
+
   private async probeAndMountConnector(
     name: string,
     cfg: McpServerConfig,
     options: { isStartup?: boolean } = {},
   ): Promise<ConnectorRuntimeStatus> {
+    const capPrefix = `${this.coder.id}-cap-${name}.`;
     if (cfg.enabled === false) {
+      this.unmountConnector(name);
+      this.syncBuiltInPoliciesByPrefix(capPrefix);
       return { status: 'disabled', tools: [], checkedAt: new Date().toISOString() };
     }
     const secrets = this.getSecrets();
@@ -1167,69 +1305,26 @@ export class HarnessSessionController {
       || Object.values(cfg.headers ?? {}).some(v => /\$\{secret:[A-Z_][A-Z0-9_]*\}/.test(v));
     try {
       const resolvedUrl = secrets.interpolate(cfg.url, target);
-      let parsedUrl: URL;
-      try {
-        parsedUrl = new URL(resolvedUrl);
-      } catch {
-        return {
-          status: 'error',
-          tools: [],
-          error: 'Invalid connector URL',
-          checkedAt: new Date().toISOString(),
-        };
-      }
+      const parsedUrl = validateMcpServerUrl(resolvedUrl, hasSecretPlaceholder);
       const hostClean = parsedUrl.hostname.toLowerCase().replace(/^\[|\]$/g, '');
       const isLoopback = hostClean === '127.0.0.1' || hostClean === 'localhost' || hostClean === '::1';
 
-      if (hasSecretPlaceholder) {
-        if (!isLoopback && parsedUrl.protocol !== 'https:') {
-          return {
-            status: 'error',
-            tools: [],
-            error: 'Refusing to send secrets over non-HTTPS remote MCP connector',
-            checkedAt: new Date().toISOString(),
-          };
-        }
-        if (options.isStartup && !isLoopback) {
-          return {
-            status: 'configured',
-            tools: [],
-            error: 'Remote secret-bearing connector requires manual connect/test in Studio before transmitting secrets',
-            checkedAt: new Date().toISOString(),
-          };
-        }
+      if (hasSecretPlaceholder && options.isStartup && !isLoopback) {
+        this.unmountConnector(name);
+        this.syncBuiltInPoliciesByPrefix(capPrefix);
+        return {
+          status: 'configured',
+          tools: [],
+          error: 'Remote secret-bearing connector requires manual connect/test in Studio before transmitting secrets',
+          checkedAt: new Date().toISOString(),
+        };
       }
 
-      const resolvedHeaders: Record<string, string> = {};
-      for (const [k, v] of Object.entries(cfg.headers ?? {})) {
-        resolvedHeaders[k] = secrets.interpolate(v, target);
-      }
-      // Verify the endpoint actually responds to MCP tools/list before marking connected
-      const probeRes = await fetch(resolvedUrl, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', ...resolvedHeaders },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
-        signal: AbortSignal.timeout(5000),
-      });
-      if (!probeRes.ok) {
-        return {
-          status: 'error',
-          tools: [],
-          error: `MCP endpoint returned HTTP ${probeRes.status}`,
-          checkedAt: new Date().toISOString(),
-        };
-      }
-      const probeJson = await probeRes.json().catch(() => null) as { error?: { message?: string } } | null;
-      if (probeJson?.error) {
-        return {
-          status: 'error',
-          tools: [],
-          error: probeJson.error.message ?? 'MCP endpoint returned JSON-RPC error',
-          checkedAt: new Date().toISOString(),
-        };
-      }
+      // Mount directly (mountSingleMcpServer performs a single bounded tools/list discovery call)
+      this.unmountConnector(name);
       const mounted = await mountSingleMcpServer(name, cfg, this.grantbound, this.coder.id, secrets);
-      this.syncBuiltInPoliciesByPrefix(`${this.coder.id}-cap-${name}.`);
+      this.mountedConnectors.set(name, mounted);
+      this.syncBuiltInPoliciesByPrefix(capPrefix);
       const tools = mounted.capabilities.map(c => c.id);
       return {
         status: 'connected',
@@ -1237,6 +1332,8 @@ export class HarnessSessionController {
         checkedAt: new Date().toISOString(),
       };
     } catch (err) {
+      this.unmountConnector(name);
+      this.syncBuiltInPoliciesByPrefix(capPrefix);
       return {
         status: 'error',
         tools: [],
@@ -1249,6 +1346,12 @@ export class HarnessSessionController {
   async reloadConnectors(options: { startup?: boolean } = {}): Promise<ConnectorDto[]> {
     const file = await readMcpConfigFile(this.workspace);
     const entries = Object.entries(file.servers ?? {}).filter(([, cfg]) => Boolean(cfg?.url));
+    const configuredNames = new Set(entries.map(([name]) => name));
+    for (const mountedName of [...this.mountedConnectors.keys()]) {
+      if (!configuredNames.has(mountedName)) {
+        this.unmountConnector(mountedName);
+      }
+    }
     const results = await Promise.allSettled(
       entries.map(async ([name, cfg]) => ({
         name,
@@ -1313,7 +1416,8 @@ export class HarnessSessionController {
     const servers = { ...(file.servers ?? {}), [cleanName]: cleanCfg };
     await writeMcpConfigFile(this.workspace, { servers });
 
-    // Remove previous allow policies for this connector namespace before remounting
+    // Remove previous allow policies and mounted capabilities for this connector namespace before remounting
+    this.unmountConnector(cleanName);
     const capPrefix = `${this.coder.id}-cap-${cleanName}.`;
     for (const pol of this.grantbound.policy.list()) {
       if (pol.id.startsWith(capPrefix)) {
@@ -1323,6 +1427,7 @@ export class HarnessSessionController {
 
     const status = await this.probeAndMountConnector(cleanName, cleanCfg);
     this.connectorStatuses.set(cleanName, status);
+    this.syncBuiltInPoliciesByPrefix(capPrefix);
 
     const list = await this.listConnectors();
     return list.find(c => c.name === cleanName)!;
@@ -1335,6 +1440,7 @@ export class HarnessSessionController {
     const servers = { ...file.servers };
     delete servers[cleanName];
     await writeMcpConfigFile(this.workspace, { servers });
+    this.unmountConnector(cleanName);
     this.connectorStatuses.delete(cleanName);
     const capPrefix = `${this.coder.id}-cap-${cleanName}.`;
     for (const pol of this.grantbound.policy.list()) {
@@ -1525,7 +1631,14 @@ export class HarnessSessionController {
     }
     if (patch.voice !== undefined) {
       const existing = await loadUserConfig();
-      const mergedVoice: VoiceConfig = { ...(existing.voice ?? {}), ...patch.voice };
+      const mergedVoice: VoiceConfig = { ...(existing.voice ?? {}) };
+      for (const [k, v] of Object.entries(patch.voice as Record<string, unknown>)) {
+        if (v === '' || v === null) {
+          delete (mergedVoice as Record<string, unknown>)[k];
+        } else if (v !== undefined) {
+          (mergedVoice as Record<string, unknown>)[k] = typeof v === 'string' ? v.trim() : v;
+        }
+      }
       if (mergedVoice.engine === 'local-http' && mergedVoice.endpoint?.trim()) {
         validateVoiceEndpoint(mergedVoice.endpoint.trim(), Boolean(mergedVoice.allowRemoteEndpoint));
       } else if (mergedVoice.engine === 'local-cli' && mergedVoice.binaryPath?.trim()) {
@@ -1542,7 +1655,7 @@ export class HarnessSessionController {
       const effectiveProvider = patch.provider ?? (await loadUserConfig()).provider ?? 'openai';
       if (effectiveProvider === 'anthropic' || effectiveProvider === 'openai') {
         const secretName = effectiveProvider === 'anthropic' ? 'ANTHROPIC_API_KEY' : 'OPENAI_API_KEY';
-        await this.setSecret(secretName, patch.apiKey.trim(), { scope: 'global', allow: [] });
+        await this.setSecret(secretName, patch.apiKey.trim(), { scope: 'global', allow: [], reloadModel: false });
       }
     }
 
@@ -1564,13 +1677,22 @@ export class HarnessSessionController {
     apiKey?: string;
   }): Promise<ModelConnectionTestDto> {
     const started = Date.now();
-    const cleanOverrides = {
-      ...(overrides?.provider ? { provider: overrides.provider } : {}),
-      ...(overrides?.model?.trim() ? { model: overrides.model.trim() } : {}),
-      ...(overrides?.baseUrl?.trim() ? { baseUrl: overrides.baseUrl.trim() } : {}),
-      ...(overrides?.cliPath?.trim() ? { cliPath: overrides.cliPath.trim() } : {}),
-      ...(overrides?.apiKey?.trim() ? { apiKey: overrides.apiKey.trim() } : {}),
-    };
+    const cleanOverrides: {
+      provider?: ProviderKind;
+      model?: string;
+      baseUrl?: string;
+      cliPath?: string;
+      apiKey?: string;
+    } = {};
+    if (overrides?.provider) cleanOverrides.provider = overrides.provider;
+    if (overrides?.model?.trim()) cleanOverrides.model = overrides.model.trim();
+    if (overrides && 'baseUrl' in overrides && typeof overrides.baseUrl === 'string') {
+      cleanOverrides.baseUrl = overrides.baseUrl.trim();
+    }
+    if (overrides && 'cliPath' in overrides && typeof overrides.cliPath === 'string') {
+      cleanOverrides.cliPath = overrides.cliPath.trim();
+    }
+    if (overrides?.apiKey?.trim()) cleanOverrides.apiKey = overrides.apiKey.trim();
     const hasOverrides = Object.keys(cleanOverrides).length > 0;
 
     let resolvedCfg = resolveModelConfig(hasOverrides ? cleanOverrides : undefined, this.workspace.root);
@@ -1657,10 +1779,11 @@ export class HarnessSessionController {
 
   async getVoiceModels(): Promise<VoiceModelsSnapshotDto> {
     const cfg = await loadUserConfig();
+    const prerequisites = detectVoicePrerequisites();
     return {
-      models: listVoiceModels(cfg.voice),
+      models: listVoiceModels(cfg.voice, { prereqs: prerequisites }),
       activeJob: this.voiceInstallJob,
-      prerequisites: detectVoicePrerequisites(),
+      prerequisites,
     };
   }
 
@@ -1765,7 +1888,24 @@ export class HarnessSessionController {
   }
 
   async removeVoiceModel(modelId: string): Promise<boolean> {
-    return deleteVoiceModel(modelId);
+    const existing = await loadUserConfig().catch(() => ({} as UserConfig));
+    const def = VOICE_MODEL_CATALOG.find(m => m.id === modelId);
+    const wasActive = Boolean(
+      existing.voice && (
+        existing.voice.preset === modelId
+        || (def?.hfModelId && existing.voice.model === def.hfModelId)
+        || (def?.modelFilename && existing.voice.modelPath?.endsWith(def.modelFilename))
+      ),
+    );
+    const removed = await deleteVoiceModel(modelId);
+    if (removed && wasActive) {
+      const nextVoice: VoiceConfig = {
+        engine: 'browser',
+        ...(existing.voice?.autoSend !== undefined ? { autoSend: existing.voice.autoSend } : {}),
+      };
+      await saveUserConfig({ voice: nextVoice });
+    }
+    return removed;
   }
 
   // ---- Encrypted Secrets & Plain Vars ----
@@ -1784,12 +1924,16 @@ export class HarnessSessionController {
   async setSecret(
     name: string,
     value: string,
-    options?: { scope?: SecretScope; allow?: string[] },
+    options?: { scope?: SecretScope; allow?: string[]; reloadModel?: boolean },
   ): Promise<SecretMetadata> {
     const sm = this.getSecrets();
     const meta = await sm.setSecret(name, value, options);
     sm.registerSecretResources(this.grantbound);
-    if (!this.hasInjectedModel && (meta.name === 'OPENAI_API_KEY' || meta.name === 'ANTHROPIC_API_KEY')) {
+    if (
+      options?.reloadModel !== false
+      && !this.hasInjectedModel
+      && (meta.name === 'OPENAI_API_KEY' || meta.name === 'ANTHROPIC_API_KEY')
+    ) {
       const nextModel = createModel(undefined, this.workspace.root);
       if (nextModel) {
         this.model = nextModel;
@@ -2189,7 +2333,8 @@ export class HarnessSessionController {
         if (result.provenance && result.provenance.length > 0) {
           await this.store.upsertSessionMeta(this.coder.id, sessionId, { provenance: result.provenance }).catch(() => {});
         }
-        this.emit({ type: 'run_finished', sessionId, result });
+        const { messages: _omittedMessages, ...streamResult } = result;
+        this.emit({ type: 'run_finished', sessionId, result: streamResult });
         return result;
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
@@ -2205,6 +2350,13 @@ export class HarnessSessionController {
 
   close(): void {
     this.unsubView();
+    if (this.voiceInstallAbort) {
+      this.voiceInstallAbort.abort();
+      this.voiceInstallAbort = null;
+    }
+    for (const name of [...this.mountedConnectors.keys()]) {
+      this.unmountConnector(name);
+    }
     for (const [reqId, pending] of this.pendingApprovals) {
       this.pendingApprovals.delete(reqId);
       pending.resolve({ approved: false, reason: 'Controller closed' });

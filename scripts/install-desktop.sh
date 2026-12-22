@@ -68,7 +68,7 @@ fi
 
 echo "Verifying SHA-256 checksum..."
 curl --proto '=https' --tlsv1.2 -fsSL "${RELEASE_BASE}/checksums.txt" -o "$CHECKSUMS_PATH"
-EXPECTED="$(grep "[[:space:]]${DMG_ASSET}\$" "$CHECKSUMS_PATH" | awk '{print $1}' | head -n 1 || true)"
+EXPECTED="$(awk -v f="$DMG_ASSET" '{name=$2; sub(/^\*/, "", name); if (name == f) { print $1; exit }}' "$CHECKSUMS_PATH" || true)"
 if [ -z "$EXPECTED" ]; then
   echo "Error: Could not find ${DMG_ASSET} in checksums.txt." >&2
   exit 1

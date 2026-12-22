@@ -1,12 +1,28 @@
-import { mkdir } from 'node:fs/promises';
+import { mkdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { after, before, test } from 'node:test';
 import type { LanguageModel } from '@grantbound/harness-engine';
 import { HarnessSessionController } from '../src/controller.js';
 import { startHarnessServer } from '../src/http.js';
+
+let suiteCfgDir = '';
+let suitePrevCfgDir: string | undefined;
+
+before(async () => {
+  suiteCfgDir = join(tmpdir(), `harness-srv-suite-cfg-${randomUUID()}`);
+  await mkdir(suiteCfgDir, { recursive: true });
+  suitePrevCfgDir = process.env.GRANTBOUND_CONFIG_DIR;
+  process.env.GRANTBOUND_CONFIG_DIR = suiteCfgDir;
+});
+
+after(async () => {
+  if (suitePrevCfgDir === undefined) delete process.env.GRANTBOUND_CONFIG_DIR;
+  else process.env.GRANTBOUND_CONFIG_DIR = suitePrevCfgDir;
+  if (suiteCfgDir) await rm(suiteCfgDir, { recursive: true, force: true });
+});
 
 test('headless server handles AuthorizedView, approval pause/resume, receipt undo, mode switch, and MCP', async () => {
   const root = join(tmpdir(), `harness-srv-${randomUUID()}`);

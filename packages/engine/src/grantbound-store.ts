@@ -6,6 +6,7 @@ import {
   GRANTBOUND_SQLITE_SCHEMA,
   PersistentReceiptSink,
   SqliteGrantboundPersistence,
+  migrateSqliteGrantboundSchema,
   openNodeSqlite,
   subject as makeSubject,
   type Grantbound,
@@ -165,12 +166,17 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
   const dbExisted = existsSync(dbPath);
   const handle = openNodeSqlite(dbPath);
   if (!dbExisted) {
-    try { handle.exec('PRAGMA auto_vacuum = INCREMENTAL;'); } catch { /* ignore */ }
+    // openNodeSqlite sets journal_mode=WAL which initializes page 1 with auto_vacuum=0;
+    // VACUUM on an empty fresh DB takes <1ms and activates INCREMENTAL auto_vacuum on disk.
+    try {
+      handle.exec('PRAGMA auto_vacuum = INCREMENTAL; VACUUM;');
+    } catch { /* ignore */ }
   }
   handle.exec(GRANTBOUND_SQLITE_SCHEMA);
   handle.exec(APP_SCHEMA);
   try {
     handle.exec('create index if not exists harness_sessions_at_idx on harness_sessions(subject, run_id, at);');
+    handle.exec('create index if not exists harness_sessions_run_id_idx on harness_sessions(run_id);');
   } catch { /* ignore */ }
   // Idempotently ensure v0.4/v0.5 columns exist on pre-existing DBs synchronously (fresh DBs already have the full schema)
   if (dbExisted) {
@@ -179,6 +185,8 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
       'alter table gb_receipts add column delegation_chain text',
       'alter table gb_receipts add column approved_by text',
       'alter table gb_receipts add column provenance text',
+      'alter table gb_receipts add column operation text',
+      'alter table gb_receipts add column resource_refs text',
       'alter table gb_receipts add column reversible_by text',
       'alter table gb_receipts add column reversed_at text',
       'alter table gb_receipts add column seq integer',
@@ -190,6 +198,12 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
       'alter table gb_resources add column provenance_tags text',
       'alter table gb_delegation_grants add column parent_grant_id text',
       'alter table gb_delegation_grants add column max_depth integer not null default 0',
+      'alter table gb_delegation_grants add column from_subject_json text',
+      'alter table gb_delegation_grants add column to_subject_json text',
+      'alter table gb_delegation_grants add column obligations text',
+      'alter table gb_policies add column system integer not null default 0',
+      'alter table gb_policies add column valid_during_starts_at text',
+      'alter table gb_policies add column valid_during_ends_at text',
       'alter table harness_session_meta add column provenance text',
       'alter table harness_checkpoints add column snapshot_status text not null default \'stored\'',
       'alter table harness_checkpoints add column previous_bytes integer not null default 0',
@@ -215,11 +229,63 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
   try { handle.exec('create index if not exists harness_checkpoints_session on harness_checkpoints(session_id);'); } catch { /* ignore */ }
   try { handle.exec('create index if not exists harness_checkpoints_path on harness_checkpoints(path, created_at);'); } catch { /* ignore */ }
   try { handle.exec('create index if not exists harness_checkpoints_status_age on harness_checkpoints(snapshot_status, created_at);'); } catch { /* ignore */ }
+  try { handle.exec('create index if not exists harness_checkpoints_actor_created on harness_checkpoints(actor_id, created_at desc);'); } catch { /* ignore */ }
+  try { handle.exec('create index if not exists harness_checkpoints_created on harness_checkpoints(created_at desc);'); } catch { /* ignore */ }
   try { handle.exec('create index if not exists harness_views_session on harness_views(session_id, created_at);'); } catch { /* ignore */ }
-  const client = handle.client;
+  const rawClient = handle.client;
+  let txQueue: Promise<void> = Promise.resolve();
+  async function acquireExclusive(): Promise<() => void> {
+    const prev = txQueue;
+    let release!: () => void;
+    txQueue = new Promise<void>(resolve => { release = resolve; });
+    await prev.catch(() => {});
+    return release;
+  }
+  const client: SqlClient = {
+    async query<T = unknown>(sql: string, values?: readonly unknown[]): Promise<{ rows: T[] }> {
+      const release = await acquireExclusive();
+      try {
+        return await rawClient.query<T>(sql, values);
+      } finally {
+        release();
+      }
+    },
+    async connect(): Promise<SqlClient & { release(): void }> {
+      const release = await acquireExclusive();
+      let released = false;
+      return {
+        query: <T = unknown>(sql: string, values?: readonly unknown[]) =>
+          rawClient.query<T>(sql === 'begin' ? 'begin immediate' : sql, values),
+        release: () => {
+          if (!released) {
+            released = true;
+            release();
+          }
+        },
+      };
+    },
+  };
+  async function withTransaction<T>(work: (tx: SqlClient) => Promise<T>): Promise<T> {
+    const conn = await client.connect!();
+    try {
+      await conn.query('begin immediate');
+      try {
+        const result = await work(conn);
+        await conn.query('commit');
+        return result;
+      } catch (err) {
+        try { await conn.query('rollback'); } catch { /* ignore */ }
+        throw err;
+      }
+    } finally {
+      conn.release();
+    }
+  }
   const persistence = new SqliteGrantboundPersistence(client);
   const sink = new PersistentReceiptSink(persistence, { maxMirrorEntries: MAX_RECEIPT_MIRROR, hashChain: true });
-  const ready = sink.hydrate().catch(() => {});
+  const ready = (dbExisted ? migrateSqliteGrantboundSchema(handle).catch(() => {}) : Promise.resolve())
+    .then(() => sink.hydrate())
+    .catch(() => {});
   let attachedCup: Grantbound | undefined;
   let cachedConfirmationKey: string | undefined;
 
@@ -299,9 +365,19 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
     },
 
     async appendProgress(subject: string, text: string): Promise<void> {
-      const prev = (await readMemoryRow(subject, 'progress')) ?? '';
-      const next = `${prev.trim()}\n\n${text.trim()}\n`.replace(/^\n+/, '');
-      await upsertMemoryRow(subject, 'progress', next);
+      const trimmed = text.trim();
+      const entry = trimmed ? `${trimmed}\n` : '';
+      await client.query(
+        `insert into harness_memory(subject, kind, content, updated_at)
+         values(?, 'progress', ?, ?)
+         on conflict(subject, kind) do update set
+           content = case
+             when trim(harness_memory.content) = '' then excluded.content
+             else trim(harness_memory.content) || char(10) || char(10) || excluded.content
+           end,
+           updated_at = excluded.updated_at`,
+        [subject, entry, nowIso()],
+      );
       if (attachedCup && !attachedCup.getResource(memoryResourceId(subject))) {
         registerMemoryResource(attachedCup, store, subject);
       }
@@ -350,24 +426,25 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
 
     async appendSessionEvent(subject: string, runId: string, event: unknown): Promise<void> {
       const at = nowIso();
-      await client.query(
-        `insert into harness_sessions(subject, run_id, seq, event, at)
-         values(?, ?, coalesce((select max(seq) from harness_sessions where subject = ? and run_id = ?), 0) + 1, ?, ?)`,
-        [subject, runId, subject, runId, JSON.stringify(event), at],
-      );
-      // Auto-populate session title from first user prompt if none set
       const ev = event as { kind?: string; text?: string } | null;
       const autoTitle = ev?.kind === 'user' && typeof ev.text === 'string' && ev.text.trim()
         ? ev.text.trim().replace(/\s+/g, ' ').slice(0, 72)
         : null;
-      await client.query(
-        `insert into harness_session_meta(subject, run_id, title, approval_mode, created_at, updated_at)
-         values(?, ?, ?, null, ?, ?)
-         on conflict(subject, run_id) do update set
-           title = coalesce(harness_session_meta.title, excluded.title),
-           updated_at = excluded.updated_at`,
-        [subject, runId, autoTitle, at, at],
-      );
+      await withTransaction(async tx => {
+        await tx.query(
+          `insert into harness_sessions(subject, run_id, seq, event, at)
+           values(?, ?, coalesce((select max(seq) from harness_sessions where subject = ? and run_id = ?), 0) + 1, ?, ?)`,
+          [subject, runId, subject, runId, JSON.stringify(event), at],
+        );
+        await tx.query(
+          `insert into harness_session_meta(subject, run_id, title, approval_mode, created_at, updated_at)
+           values(?, ?, ?, null, ?, ?)
+           on conflict(subject, run_id) do update set
+             title = coalesce(harness_session_meta.title, excluded.title),
+             updated_at = excluded.updated_at`,
+          [subject, runId, autoTitle, at, at],
+        );
+      });
       if (attachedCup && !attachedCup.getResource(sessionResourceId(subject, runId))) {
         registerSessionResource(attachedCup, store, subject, runId);
       }
@@ -464,12 +541,19 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
     },
 
     async deleteSession(owner: string, runId: string): Promise<boolean> {
-      const existingEvents = await store.readSessionRaw(owner, runId);
-      const existingMeta = await store.getSessionMeta(owner, runId);
-      await client.query('delete from harness_sessions where subject = ? and run_id = ?', [owner, runId]);
-      await client.query('delete from harness_session_meta where subject = ? and run_id = ?', [owner, runId]);
-      await client.query('delete from harness_views where session_id = ?', [runId]);
-      return existingEvents.length > 0 || Boolean(existingMeta);
+      return withTransaction(async tx => {
+        const { rows } = await tx.query<{ one: number }>(
+          `select 1 as one from harness_sessions where subject = ? and run_id = ?
+           union all
+           select 1 as one from harness_session_meta where subject = ? and run_id = ?
+           limit 1`,
+          [owner, runId, owner, runId],
+        );
+        await tx.query('delete from harness_sessions where subject = ? and run_id = ?', [owner, runId]);
+        await tx.query('delete from harness_session_meta where subject = ? and run_id = ?', [owner, runId]);
+        await tx.query('delete from harness_views where session_id = ?', [runId]);
+        return rows.length > 0;
+      });
     },
 
     async listSessions(subject?: string): Promise<SessionSummary[]> {
@@ -517,45 +601,75 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
         });
       }
 
-      // Fill missing title/preview for legacy sessions that predate harness_session_meta
+      // Fill missing title/preview for legacy sessions in a single batched query (zero N+1)
       const summaries = [...byKey.values()].sort((a, b) => b.lastAt.localeCompare(a.lastAt));
+      const untitledByKey = new Map<string, SessionSummary>();
       for (const summary of summaries) {
-        if (!summary.title && summary.eventCount > 0) {
-          const { rows } = await client.query<{ event: string }>(
-            'select event from harness_sessions where subject = ? and run_id = ? order by seq asc limit 5',
-            [summary.subject, summary.runId],
-          );
-          for (const r of rows) {
-            try {
-              const parsed = JSON.parse(r.event) as { kind?: string; text?: string };
-              if (parsed.kind === 'user' && parsed.text) {
-                summary.title = parsed.text.trim().replace(/\s+/g, ' ').slice(0, 72);
-                summary.preview = summary.title;
-                break;
-              }
-            } catch { /* ignore */ }
-          }
-        } else if (summary.title) {
+        if (summary.title) {
           summary.preview = summary.title;
+        } else if (summary.eventCount > 0) {
+          untitledByKey.set(`${summary.subject}:${summary.runId}`, summary);
+        }
+      }
+      if (untitledByKey.size > 0) {
+        const fallbackSql = subject
+          ? 'select subject, run_id, event from harness_sessions where subject = ? and seq <= 5 order by seq asc'
+          : 'select subject, run_id, event from harness_sessions where seq <= 5 order by seq asc';
+        const { rows } = await client.query<{ subject: string; run_id: string; event: string }>(fallbackSql, params);
+        for (const r of rows) {
+          const target = untitledByKey.get(`${r.subject}:${r.run_id}`);
+          if (!target || target.title) continue;
+          try {
+            const parsed = JSON.parse(r.event) as { kind?: string; text?: string };
+            if (parsed.kind === 'user' && parsed.text) {
+              target.title = parsed.text.trim().replace(/\s+/g, ' ').slice(0, 72);
+              target.preview = target.title;
+            }
+          } catch { /* ignore */ }
         }
       }
       return summaries;
     },
 
     async forkSession(owner: string, sourceRunId: string, newRunId: string): Promise<number> {
-      const events = await store.readSessionRaw(owner, sourceRunId);
       const sourceMeta = await store.getSessionMeta(owner, sourceRunId);
-      if (sourceMeta) {
-        await store.upsertSessionMeta(owner, newRunId, {
-          title: sourceMeta.title ? `${sourceMeta.title} (Fork)` : undefined,
-          approvalMode: sourceMeta.approvalMode,
-          provenance: sourceMeta.provenance,
-        });
+      const now = nowIso();
+      const forkedTitle = sourceMeta?.title ? `${sourceMeta.title} (Fork)` : null;
+      const provenanceJson = sourceMeta?.provenance && sourceMeta.provenance.length > 0
+        ? JSON.stringify(sourceMeta.provenance)
+        : null;
+      const copiedCount = await withTransaction(async tx => {
+        await tx.query(
+          `insert into harness_sessions(subject, run_id, seq, event, at)
+           select subject, ?, seq, event, at
+           from harness_sessions
+           where subject = ? and run_id = ?
+           order by seq asc`,
+          [newRunId, owner, sourceRunId],
+        );
+        const countRes = await tx.query<{ cnt: number | bigint }>(
+          'select count(*) as cnt from harness_sessions where subject = ? and run_id = ?',
+          [owner, newRunId],
+        );
+        const count = Number(countRes.rows[0]?.cnt ?? 0);
+        if (sourceMeta || count > 0) {
+          await tx.query(
+            `insert into harness_session_meta(subject, run_id, title, approval_mode, provenance, created_at, updated_at)
+             values(?, ?, ?, ?, ?, ?, ?)
+             on conflict(subject, run_id) do update set
+               title = coalesce(excluded.title, harness_session_meta.title),
+               approval_mode = coalesce(excluded.approval_mode, harness_session_meta.approval_mode),
+               provenance = coalesce(excluded.provenance, harness_session_meta.provenance),
+               updated_at = excluded.updated_at`,
+            [owner, newRunId, forkedTitle, sourceMeta?.approvalMode ?? null, provenanceJson, now, now],
+          );
+        }
+        return count;
+      });
+      if (attachedCup && !attachedCup.getResource(sessionResourceId(owner, newRunId))) {
+        registerSessionResource(attachedCup, store, owner, newRunId);
       }
-      for (const ev of events) {
-        await store.appendSessionEvent(owner, newRunId, ev);
-      }
-      return events.length;
+      return copiedCount;
     },
 
     async saveCheckpoint(cp: FileCheckpoint): Promise<void> {
@@ -675,9 +789,17 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
       const { rows } = await client.query<CheckpointRow>(
         `select id, receipt_id, path, existed, previous_content, snapshot_status, previous_bytes, after_hash, actor_id, session_id, git_branch, git_head, created_at
          from harness_checkpoints
-         where path = ? and created_at >= ? and id != ?
-         order by created_at desc`,
-        [path, afterCreatedAt, excludeId ?? ''],
+         where path = ?
+           and id != ?
+           and (
+             created_at > ?
+             or (
+               created_at = ?
+               and rowid > coalesce((select rowid from harness_checkpoints where id = ?), 0)
+             )
+           )
+         order by created_at desc, rowid desc`,
+        [path, excludeId ?? '', afterCreatedAt, afterCreatedAt, excludeId ?? ''],
       );
       return rows.map(row => {
         const existed = Number(row.existed) === 1;

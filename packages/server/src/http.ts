@@ -2,12 +2,12 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile } from 'node:child_process';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readdir, readFile, stat } from 'node:fs/promises';
+import { access, mkdir, readdir, readFile, stat } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
-import { gzipSync } from 'node:zlib';
+import { gzip } from 'node:zlib';
 import { createMCPServer, type MCPRequest, type Policy } from '@grantbound/core';
 import {
   isSensitiveHostPath,
@@ -22,6 +22,7 @@ import {
 import { HarnessSessionController, type HarnessStreamEvent } from './controller.js';
 
 const execFileAsync = promisify(execFile);
+const gzipAsync = promisify(gzip);
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
@@ -110,8 +111,8 @@ function setCors(req: IncomingMessage, res: ServerResponse, allowedOrigins: Set<
     res.setHeader('access-control-allow-credentials', 'true');
     res.setHeader('vary', 'Origin');
   }
-  res.setHeader('access-control-allow-methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
-  res.setHeader('access-control-allow-headers', 'content-type,authorization');
+  res.setHeader('access-control-allow-methods', 'GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS');
+  res.setHeader('access-control-allow-headers', 'content-type,authorization,x-grantbound-session,mcp-session-id');
 }
 
 function sendJson(req: IncomingMessage, res: ServerResponse, status: number, body: unknown, allowedOrigins: Set<string>): void {
@@ -226,7 +227,7 @@ function requestAuthorized(req: IncomingMessage, expectedToken: string): boolean
 const COMPRESSIBLE_EXTS = new Set(['.html', '.js', '.mjs', '.css', '.json', '.webmanifest', '.svg', '.txt']);
 const staticAssetCache = new Map<
   string,
-  { mtimeMs: number; raw: Buffer; gzipped?: Buffer; etag: string; mime: string }
+  { mtimeMs: number; raw: Buffer; gzipped?: Buffer; etag: string; gzipEtag?: string; mime: string }
 >();
 
 async function tryServeStatic(
@@ -241,10 +242,12 @@ async function tryServeStatic(
   if (isAbsolute(rel) || rel.split(sep)[0] === '..') return false;
 
   let fileInfo = await stat(target).catch(() => undefined);
+  let servedRel = cleanRel;
   if (!fileInfo || !fileInfo.isFile()) {
     // SPA fallback to index.html for client-side routes without file extension
     if (extname(cleanRel)) return false;
     target = resolve(staticRoot, 'index.html');
+    servedRel = 'index.html';
     fileInfo = await stat(target).catch(() => undefined);
     if (!fileInfo || !fileInfo.isFile()) return false;
   }
@@ -254,19 +257,24 @@ async function tryServeStatic(
     const raw = await readFile(target);
     const ext = extname(target).toLowerCase();
     const mime = MIME_TYPES[ext] ?? 'application/octet-stream';
-    const etag = `"${createHash('sha1').update(raw).digest('base64url').slice(0, 16)}"`;
-    const gzipped = COMPRESSIBLE_EXTS.has(ext) && raw.length >= 1024 ? gzipSync(raw, { level: 6 }) : undefined;
-    entry = { mtimeMs: fileInfo.mtimeMs, raw, gzipped, etag, mime };
+    const hash = createHash('sha1').update(raw).digest('base64url').slice(0, 16);
+    const etag = `"${hash}"`;
+    const gzipped = COMPRESSIBLE_EXTS.has(ext) && raw.length >= 1024 ? await gzipAsync(raw, { level: 6 }) : undefined;
+    const gzipEtag = gzipped ? `"${hash}-gz"` : undefined;
+    entry = { mtimeMs: fileInfo.mtimeMs, raw, gzipped, etag, gzipEtag, mime };
     if (staticAssetCache.size > 128) staticAssetCache.clear();
     staticAssetCache.set(target, entry);
   }
 
-  const cacheControl = extname(target) === '.html' || cleanRel === 'sw.js'
-    ? 'no-cache'
-    : 'public, max-age=31536000, immutable';
+  const acceptEncoding = String(req.headers['accept-encoding'] ?? '');
+  const useGzip = Boolean(entry.gzipped && /\bgzip\b/i.test(acceptEncoding));
+  const activeEtag = useGzip && entry.gzipEtag ? entry.gzipEtag : entry.etag;
+  const cacheControl = servedRel.startsWith('assets/')
+    ? 'public, max-age=31536000, immutable'
+    : 'no-cache';
 
   const baseHeaders: Record<string, string> = {
-    'etag': entry.etag,
+    'etag': activeEtag,
     'cache-control': cacheControl,
     'vary': 'Accept-Encoding',
     'x-frame-options': 'DENY',
@@ -275,14 +283,12 @@ async function tryServeStatic(
     'content-security-policy': CSP_HEADER,
   };
 
-  if (req.headers['if-none-match'] === entry.etag) {
+  if (req.headers['if-none-match'] === activeEtag) {
     res.writeHead(304, baseHeaders);
     res.end();
     return true;
   }
 
-  const acceptEncoding = String(req.headers['accept-encoding'] ?? '');
-  const useGzip = Boolean(entry.gzipped && /\bgzip\b/i.test(acceptEncoding));
   const body = useGzip ? entry.gzipped! : entry.raw;
   const headers: Record<string, string> = {
     ...baseHeaders,
@@ -291,7 +297,11 @@ async function tryServeStatic(
     ...(useGzip ? { 'content-encoding': 'gzip' } : {}),
   };
   res.writeHead(200, headers);
-  res.end(body);
+  if (req.method === 'HEAD') {
+    res.end();
+  } else {
+    res.end(body);
+  }
   return true;
 }
 
@@ -354,20 +364,29 @@ export async function startHarnessServer(
   let mcp = buildMcp(controller);
 
   const sseClients = new Set<SseClient>();
+  const evictStalledClient = (client: SseClient): boolean => {
+    if (client.res.writableEnded || client.res.destroyed) {
+      sseClients.delete(client);
+      return true;
+    }
+    if (client.res.writableNeedDrain && client.res.writableLength > 512 * 1024) {
+      sseClients.delete(client);
+      try {
+        client.res.end();
+      } catch {
+        // ignore broken stream close
+      }
+      return true;
+    }
+    return false;
+  };
   const broadcastEvent = (event: HarnessStreamEvent) => {
     const payload = `data: ${JSON.stringify(event)}\n\n`;
     for (const client of sseClients) {
       if (client.filterSessionId && 'sessionId' in event && event.sessionId && event.sessionId !== client.filterSessionId) {
         continue;
       }
-      if (client.res.writableEnded || client.res.destroyed) {
-        sseClients.delete(client);
-        continue;
-      }
-      // Drop slow stalled SSE consumer buffers before they exhaust server RAM
-      if (client.res.writableNeedDrain && client.res.writableLength > 512 * 1024) {
-        continue;
-      }
+      if (evictStalledClient(client)) continue;
       try {
         client.res.write(payload);
       } catch {
@@ -379,10 +398,7 @@ export async function startHarnessServer(
 
   const heartbeat = setInterval(() => {
     for (const client of sseClients) {
-      if (client.res.writableEnded || client.res.destroyed) {
-        sseClients.delete(client);
-        continue;
-      }
+      if (evictStalledClient(client)) continue;
       try {
         client.res.write(': keepalive\n\n');
       } catch {
@@ -391,6 +407,32 @@ export async function startHarnessServer(
     }
   }, 25_000);
   heartbeat.unref?.();
+
+  // Sliding-window rate limit for failed /api/auth/session attempts (20 / 15 min per client IP)
+  const AUTH_RATE_WINDOW_MS = 15 * 60_000;
+  const AUTH_RATE_MAX_FAILURES = 20;
+  const authFailuresByIp = new Map<string, number[]>();
+  const isAuthRateLimited = (ip: string): boolean => {
+    const now = Date.now();
+    const list = authFailuresByIp.get(ip);
+    if (!list) return false;
+    const recent = list.filter(t => now - t < AUTH_RATE_WINDOW_MS);
+    if (recent.length === 0) {
+      authFailuresByIp.delete(ip);
+      return false;
+    }
+    authFailuresByIp.set(ip, recent);
+    return recent.length >= AUTH_RATE_MAX_FAILURES;
+  };
+  const recordAuthFailure = (ip: string): void => {
+    const now = Date.now();
+    if (authFailuresByIp.size >= 1024 && !authFailuresByIp.has(ip)) {
+      authFailuresByIp.clear();
+    }
+    const list = (authFailuresByIp.get(ip) ?? []).filter(t => now - t < AUTH_RATE_WINDOW_MS);
+    list.push(now);
+    authFailuresByIp.set(ip, list);
+  };
 
   let switchQueue: Promise<unknown> = Promise.resolve();
   const switchWorkspace = async (
@@ -472,7 +514,13 @@ export async function startHarnessServer(
         return;
       }
 
-      const urlObj = new URL(req.url ?? '/', `http://${req.headers.host}`);
+      let urlObj: URL;
+      try {
+        urlObj = new URL(req.url ?? '/', `http://${req.headers.host}`);
+      } catch {
+        sendJson(req, res, 400, { error: 'invalid_url' }, allowedOrigins);
+        return;
+      }
       const path = urlObj.pathname;
       const method = req.method ?? 'GET';
 
@@ -495,13 +543,20 @@ export async function startHarnessServer(
           sendJson(req, res, 200, { ok: true, authRequired: false }, allowedOrigins);
           return;
         }
+        const remoteIp = req.socket.remoteAddress ?? 'unknown';
+        if (isAuthRateLimited(remoteIp)) {
+          sendJson(req, res, 429, { error: 'too_many_attempts' }, allowedOrigins);
+          return;
+        }
         const body = await readJsonBody(req);
         const bearer = req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.slice(7).trim() : '';
         const submitted = (typeof body.token === 'string' ? body.token.trim() : '') || bearer;
         if (!submitted || !constantTimeEquals(submitted, authToken)) {
+          recordAuthFailure(remoteIp);
           sendJson(req, res, 401, { error: 'invalid_token' }, allowedOrigins);
           return;
         }
+        authFailuresByIp.delete(remoteIp);
         setCors(req, res, allowedOrigins);
         res.writeHead(200, {
           'content-type': 'application/json; charset=utf-8',
@@ -512,9 +567,14 @@ export async function startHarnessServer(
       }
 
       // Serve static GUI assets (index.html, JS/CSS, PWA manifest, icon, service worker)
-      if (method === 'GET' && staticRoot && !path.startsWith('/api/') && path !== '/mcp') {
+      const isApiPath = path === '/api' || path.startsWith('/api/');
+      if ((method === 'GET' || method === 'HEAD') && staticRoot && !isApiPath && path !== '/mcp') {
         const served = await tryServeStatic(staticRoot, path, req, res);
         if (served) return;
+        if (extname(path.replace(/^\/+/, ''))) {
+          sendJson(req, res, 404, { error: 'not_found' }, allowedOrigins);
+          return;
+        }
       }
 
       // Health (public; omit workspace path when authToken is enabled and caller is unauthenticated)
@@ -585,18 +645,30 @@ export async function startHarnessServer(
         const dirents = await readdir(targetDir, { withFileTypes: true }).catch(err => {
           throw new HttpClientError(400, err instanceof Error ? err.message : `Cannot read directory: ${targetDir}`);
         });
-        const entries = dirents
+        const filteredDirs = dirents
           .filter(d => d.isDirectory() && (showHidden || !d.name.startsWith('.')) && !isSensitiveHostPath(join(targetDir, d.name)))
-          .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }))
-          .map(d => {
-            const full = join(targetDir, d.name);
-            return {
-              name: d.name,
-              path: full,
-              isGitRepo: existsSync(join(full, '.git')),
-              hasHarness: existsSync(join(full, '.harness')),
-            };
-          });
+          .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+        const entries: Array<{ name: string; path: string; isGitRepo: boolean; hasHarness: boolean }> = [];
+        const CONCURRENCY = 32;
+        for (let i = 0; i < filteredDirs.length; i += CONCURRENCY) {
+          const batch = filteredDirs.slice(i, i + CONCURRENCY);
+          const batchEntries = await Promise.all(
+            batch.map(async d => {
+              const full = join(targetDir, d.name);
+              const [isGitRepo, hasHarness] = await Promise.all([
+                access(join(full, '.git')).then(() => true, () => false),
+                access(join(full, '.harness')).then(() => true, () => false),
+              ]);
+              return {
+                name: d.name,
+                path: full,
+                isGitRepo,
+                hasHarness,
+              };
+            }),
+          );
+          entries.push(...batchEntries);
+        }
         const parentDir = dirname(targetDir);
         sendJson(
           req,
@@ -1215,9 +1287,26 @@ export async function startHarnessServer(
       if (method === 'PUT' && path === '/api/config') {
         const body = await readJsonBody(req);
         const validProviders: ProviderKind[] = ['openai', 'anthropic', 'claude-cli', 'codex-cli'];
-        const provider = typeof body.provider === 'string' && validProviders.includes(body.provider as ProviderKind)
-          ? (body.provider as ProviderKind)
-          : undefined;
+        const validModes: ApprovalMode[] = ['autonomous', 'ask', 'allowlist', 'turbo'];
+        const validSandboxes = ['auto', 'strict', 'off'] as const;
+        const validThemes = ['dark', 'light'] as const;
+        if (body.provider !== undefined && (typeof body.provider !== 'string' || !validProviders.includes(body.provider as ProviderKind))) {
+          sendJson(req, res, 400, { error: 'Invalid provider (expected openai, anthropic, claude-cli, or codex-cli)' }, allowedOrigins);
+          return;
+        }
+        if (body.approvalMode !== undefined && (typeof body.approvalMode !== 'string' || !validModes.includes(body.approvalMode as ApprovalMode))) {
+          sendJson(req, res, 400, { error: 'Invalid approvalMode (expected autonomous, ask, allowlist, or turbo)' }, allowedOrigins);
+          return;
+        }
+        if (body.osSandbox !== undefined && (typeof body.osSandbox !== 'string' || !validSandboxes.includes(body.osSandbox as 'auto' | 'strict' | 'off'))) {
+          sendJson(req, res, 400, { error: 'Invalid osSandbox (expected auto, strict, or off)' }, allowedOrigins);
+          return;
+        }
+        if (body.theme !== undefined && (typeof body.theme !== 'string' || !validThemes.includes(body.theme as 'dark' | 'light'))) {
+          sendJson(req, res, 400, { error: 'Invalid theme (expected dark or light)' }, allowedOrigins);
+          return;
+        }
+        const provider = body.provider as ProviderKind | undefined;
         const voice = body.voice && typeof body.voice === 'object' && !Array.isArray(body.voice)
           ? (body.voice as VoiceConfig)
           : undefined;
@@ -1240,9 +1329,9 @@ export async function startHarnessServer(
             maxTurns: parseOptionalNumberOrNull(body.maxTurns),
             postEditCommand: typeof body.postEditCommand === 'string' ? body.postEditCommand : undefined,
             verifyOnStopCommand: typeof body.verifyOnStopCommand === 'string' ? body.verifyOnStopCommand : undefined,
-            approvalMode: typeof body.approvalMode === 'string' ? (body.approvalMode as ApprovalMode) : undefined,
-            osSandbox: body.osSandbox === 'auto' || body.osSandbox === 'strict' || body.osSandbox === 'off' ? body.osSandbox : undefined,
-            theme: body.theme === 'dark' || body.theme === 'light' ? body.theme : undefined,
+            approvalMode: body.approvalMode as ApprovalMode | undefined,
+            osSandbox: body.osSandbox as 'auto' | 'strict' | 'off' | undefined,
+            theme: body.theme as 'dark' | 'light' | undefined,
             voice,
           });
           sendJson(req, res, 200, settings, allowedOrigins);
@@ -1644,7 +1733,25 @@ export async function startHarnessServer(
               ? { inputHash: (body.confirmation as { inputHash: string }).inputHash }
               : undefined,
           });
-          sendJson(req, res, 200, out, allowedOrigins);
+          const status = out.receipt?.status === 'denied'
+            ? 403
+            : out.receipt?.status === 'pending'
+              ? 409
+              : out.receipt?.status === 'failed'
+                ? 400
+                : 200;
+          sendJson(
+            req,
+            res,
+            status,
+            status === 200
+              ? out
+              : {
+                  ...out,
+                  error: out.receipt?.decision?.reasonCode ?? `Action ${out.receipt?.status ?? 'failed'}`,
+                },
+            allowedOrigins,
+          );
         } catch (err) {
           const msg = err instanceof Error ? err.message : 'forbidden';
           sendJson(req, res, msg.startsWith('VIEW_ACTION_FORBIDDEN_CAPABILITY') ? 403 : 400, { error: msg }, allowedOrigins);
@@ -1752,6 +1859,17 @@ export async function startHarnessServer(
       sendJson(req, res, 404, { error: 'not_found' }, allowedOrigins);
     } catch (error) {
       if (error instanceof HttpClientError) {
+        if (error.status === 413) {
+          setCors(req, res, allowedOrigins);
+          res.writeHead(413, {
+            'content-type': 'application/json; charset=utf-8',
+            connection: 'close',
+          });
+          res.end(JSON.stringify({ error: error.message }), () => {
+            req.destroy();
+          });
+          return;
+        }
         sendJson(req, res, error.status, { error: error.message }, allowedOrigins);
         return;
       }
@@ -1759,15 +1877,25 @@ export async function startHarnessServer(
     }
   });
 
-  await new Promise<void>(resolve => {
-    server.listen(port, host, () => resolve());
+  await new Promise<void>((resolveListen, rejectListen) => {
+    const onError = (err: Error) => {
+      clearInterval(heartbeat);
+      unsubController();
+      rejectListen(err);
+    };
+    server.once('error', onError);
+    server.listen(port, host, () => {
+      server.off('error', onError);
+      resolveListen();
+    });
   });
   const addr = server.address();
   const actualPort = typeof addr === 'object' && addr ? addr.port : port;
   const sets = buildAllowedSets(host, actualPort, options.allowedOrigins);
   allowedOrigins = sets.origins;
   allowedHosts = sets.hosts;
-  const url = `http://${host}:${actualPort}`;
+  const displayHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+  const url = `http://${displayHost}:${actualPort}`;
 
   return {
     server,

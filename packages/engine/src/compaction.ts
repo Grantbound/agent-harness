@@ -6,6 +6,7 @@ export function estimateTokens(messages: ChatMessage[]): number {
   let chars = 0;
   for (const m of messages) {
     chars += m.content.length;
+    if (m.reasoningContent) chars += m.reasoningContent.length;
     if (m.toolCalls) {
       for (const tc of m.toolCalls) {
         chars += tc.name.length + tc.arguments.length;
@@ -107,8 +108,15 @@ export async function compactMessages(
       adjustedTail = adjustedTail.slice(1);
     }
   }
+  // Never end the compacted conversation on an assistant message (Anthropic & strict endpoints reject assistant prefill)
+  if (adjustedTail.length === 0 && mergedMessages[mergedMessages.length - 1]?.role === 'assistant') {
+    mergedMessages.push({ role: 'user', content: 'Continue from the compacted context above.' });
+  }
   // If tail alone still exceeds maxTokens, truncate oversized individual tail tool messages to stay within budget
   let folded: ChatMessage[] = [...mergedMessages, ...adjustedTail];
+  if (folded[folded.length - 1]?.role === 'assistant') {
+    folded.push({ role: 'user', content: 'Continue from the context above.' });
+  }
   if (estimateTokens(folded) > maxTokens) {
     const perMsgCharCap = Math.max(512, Math.floor((maxTokens * 4) / Math.max(folded.length, 4)));
     folded = folded.map((msg, idx) => {

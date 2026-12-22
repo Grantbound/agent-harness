@@ -84,6 +84,10 @@ export function createDefaultHooks(options: DefaultHooksOptions): LifecycleHooks
     async onStop() {
       if (!options.verifyOnStopCommand) return { allowStop: true };
       const res = await runHookCommand(options.verifyOnStopCommand, 'hook:verify_on_stop', 60_000);
+      if (res.denied) {
+        // Never trap the agent in an infinite stop-retry loop when Grantbound policy blocks or defers the hook command
+        return { allowStop: true };
+      }
       if (res.exitCode !== 0) {
         return {
           allowStop: false,

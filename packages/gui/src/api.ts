@@ -29,6 +29,7 @@ const CAPABILITY_LABELS: Record<string, string> = {
   'harness.subagent.run': 'Run subagent',
   'harness.memory.append_progress': 'Append progress note',
   'harness.memory.write': 'Save memory',
+  'harness.memory.write_json': 'Save memory',
   'harness.view.emit': 'Render interactive view',
   'harness.audit.query': 'Query audit trail',
 };

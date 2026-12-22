@@ -179,6 +179,11 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
           description: 'When true alongside `prompt`, saves the subagent spec under .harness/agents/<name>/ for future sessions. Defaults to false (ephemeral).',
         },
         maxTurns: { type: 'number', description: `Optional turn budget (default ${DEFAULT_SUBAGENT_MAX_TURNS}, cap ${DEFAULT_MAX_TURNS}).` },
+        reasoningEffort: {
+          type: 'string',
+          enum: ['low', 'medium', 'high'],
+          description: 'Optional reasoning effort tier for this subagent (defaults to low for fast scoped work).',
+        },
       },
     },
     handler: async (input: unknown, context: ExecutionContext) => {
@@ -193,7 +198,7 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
       if (!goal) throw new Error('SUBAGENT_GOAL_REQUIRED');
       const grantbound = runtime.grantbound;
       if (!grantbound) throw new Error('SUBAGENT_RUN_NO_CUP');
-      const model = runtime.model ?? createModel({});
+      const model = runtime.model ?? createModel({}, workspace.root);
       if (!model) throw new Error('SUBAGENT_RUN_NO_MODEL');
       const maxTurnsRaw = rec.maxTurns;
       const maxTurns = typeof maxTurnsRaw === 'number' && Number.isFinite(maxTurnsRaw) ? maxTurnsRaw : DEFAULT_SUBAGENT_MAX_TURNS;

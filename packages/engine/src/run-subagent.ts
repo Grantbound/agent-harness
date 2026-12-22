@@ -42,7 +42,10 @@ export async function runNamedSubagent(options: {
   /** Optional reasoning effort tier ('low' | 'medium' | 'high') to curb subagent thinking-token overhead. */
   reasoningEffort?: string;
 }): Promise<RunNamedSubagentResult> {
-  await ensureHarnessLayout(options.workspace);
+  const isEphemeral = Boolean(options.inlineSpec);
+  if (!isEphemeral) {
+    await ensureHarnessLayout(options.workspace);
+  }
   const { spec, prompt } = options.inlineSpec ?? await loadSubagent(options.workspace, options.name);
   const sub = subagentSubject(spec.name, options.workspace.root);
   const parent = options.parentSubject ?? coderSubject(options.workspace.root);
@@ -50,6 +53,10 @@ export async function runNamedSubagent(options: {
   const childSessionId = randomUUID();
 
   // Isolate subagent's own memory/session resources via Grantbound policies (read own only)
+  const hadOwnMemoryPolicy = Boolean(options.grantbound.policy.list().some(p => p.id === `${sub.id}-own-memory`));
+  const hadOwnSessionsPolicy = Boolean(options.grantbound.policy.list().some(p => p.id === `${sub.id}-own-sessions`));
+  const memResId = `memory:${sub.id}`;
+  const hadMemoryResource = Boolean(options.grantbound.getResource(memResId));
   installSubagentResourcePolicies(options.grantbound, sub.id);
   if (options.store) {
     registerMemoryResource(options.grantbound, options.store, sub.id);
@@ -103,11 +110,21 @@ export async function runNamedSubagent(options: {
       }
     }
 
-    const state = await loadHarnessState(options.workspace, options.store, sub.id);
+    const state = isEphemeral
+      ? {
+          agentsMd: await options.workspace.readText('AGENTS.md').catch(() => ''),
+          prompt,
+          progress: '',
+          memory: undefined,
+          featureList: undefined,
+          skills: [],
+          subagents: [],
+        }
+      : await loadHarnessState(options.workspace, options.store, sub.id);
     state.prompt = prompt;
     const session = new SessionLog(options.workspace, childSessionId, options.store, sub.id);
     const maxTurns = Math.max(1, Math.min(options.maxTurns ?? DEFAULT_MAX_TURNS, DEFAULT_MAX_TURNS));
-    const baseModel = spec.model ? (createModel({ model: spec.model }) ?? options.model) : options.model;
+    const baseModel = spec.model ? (createModel({ model: spec.model }, options.workspace.root) ?? options.model) : options.model;
     const effectiveModel = options.reasoningEffort && typeof baseModel.withReasoningEffort === 'function'
       ? baseModel.withReasoningEffort(options.reasoningEffort)
       : baseModel;
@@ -138,6 +155,11 @@ export async function runNamedSubagent(options: {
     // Always revoke temporary delegation grants and obligation policies when subagent finishes
     for (const polId of tempPolicyIds) {
       options.grantbound.policy.remove(polId);
+    }
+    if (isEphemeral) {
+      if (!hadOwnMemoryPolicy) options.grantbound.policy.remove(`${sub.id}-own-memory`);
+      if (!hadOwnSessionsPolicy) options.grantbound.policy.remove(`${sub.id}-own-sessions`);
+      if (!hadMemoryResource) options.grantbound.unregister(memResId);
     }
     for (const grant of grants) {
       await options.grantbound.revokeGrant(grant.id).catch(() => {});

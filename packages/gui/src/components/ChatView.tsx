@@ -53,6 +53,7 @@ import { DiffPreview, MarkdownContent } from './Markdown';
 
 interface ChatViewProps {
   workspaceName: string;
+  workspacePath?: string;
   sessionId: string | null;
   sessionTitle: string;
   chatMode: ApprovalMode;
@@ -396,6 +397,7 @@ const AssistantFeedBubble = React.memo(function AssistantFeedBubble({ item }: { 
 
 export function ChatView({
   workspaceName,
+  workspacePath,
   sessionId,
   sessionTitle,
   chatMode,
@@ -439,6 +441,8 @@ export function ChatView({
   const [titleDraft, setTitleDraft] = useState(sessionTitle);
   const [reasoningOpen, setReasoningOpen] = useState(false);
   const [undoingReceiptId, setUndoingReceiptId] = useState<string | null>(null);
+  const undoingReceiptIdRef = useRef<string | null>(null);
+  undoingReceiptIdRef.current = undoingReceiptId;
   const [undoingSession, setUndoingSession] = useState(false);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
 
@@ -458,6 +462,7 @@ export function ChatView({
   const browserRecRef = useRef<{ stop: () => void; cancel: () => void } | null>(null);
   const voiceTranscriptRef = useRef('');
   const voiceBasePromptRef = useRef('');
+  const voiceCancelledRef = useRef(false);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
@@ -468,26 +473,37 @@ export function ChatView({
     setTitleDraft(sessionTitle);
   }, [sessionTitle]);
 
-  // Reset file browser when workspace changes
+  const fileDirReqSeqRef = useRef(0);
+  const fileReadReqSeqRef = useRef(0);
+
+  // Reset file browser when workspace changes (keyed by full path so two projects with same basename still reset)
+  const workspaceKey = workspacePath || workspaceName;
   useEffect(() => {
+    fileDirReqSeqRef.current += 1;
+    fileReadReqSeqRef.current += 1;
     setFilesDir('');
     setSelectedFile(null);
     setFileEntries([]);
     setFilesError(null);
-  }, [workspaceName]);
+  }, [workspaceKey]);
 
   const loadFilesDir = useCallback(async (dir: string) => {
     if (!onListWorkspaceFiles) return;
+    const seq = ++fileDirReqSeqRef.current;
     setFilesLoading(true);
     setFilesError(null);
     try {
       const res = await onListWorkspaceFiles(dir);
+      if (seq !== fileDirReqSeqRef.current) return;
       setFilesDir(res.dir);
       setFileEntries(res.entries);
     } catch (err) {
+      if (seq !== fileDirReqSeqRef.current) return;
       setFilesError(err instanceof Error ? err.message : 'Unable to list workspace files');
     } finally {
-      setFilesLoading(false);
+      if (seq === fileDirReqSeqRef.current) {
+        setFilesLoading(false);
+      }
     }
   }, [onListWorkspaceFiles]);
 
@@ -499,11 +515,14 @@ export function ChatView({
 
   const handleOpenFile = async (relPath: string) => {
     if (!onReadWorkspaceFile) return;
+    const seq = ++fileReadReqSeqRef.current;
     setFilesError(null);
     try {
       const file = await onReadWorkspaceFile(relPath);
+      if (seq !== fileReadReqSeqRef.current) return;
       setSelectedFile(file);
     } catch (err) {
+      if (seq !== fileReadReqSeqRef.current) return;
       setFilesError(err instanceof Error ? err.message : 'Unable to read file');
     }
   };
@@ -576,6 +595,7 @@ export function ChatView({
 
   useEffect(() => {
     return () => {
+      voiceCancelledRef.current = true;
       recorderRef.current?.cancel();
       browserRecRef.current?.cancel();
     };
@@ -589,6 +609,22 @@ export function ChatView({
     }
   };
 
+  const [submitting, setSubmitting] = useState(false);
+
+  const sendSafe = async (text: string, restoreOnFailure = false) => {
+    if (submitting || isRunning) return;
+    setSubmitting(true);
+    try {
+      await onSendPrompt(text);
+    } catch {
+      if (restoreOnFailure) {
+        handleTextareaChange(text);
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   const applyTranscript = (text: string) => {
     const clean = text.trim();
     if (!clean) return;
@@ -596,7 +632,7 @@ export function ChatView({
     const combined = base ? `${base} ${clean}` : clean;
     if (voiceConfig?.autoSend) {
       handleTextareaChange('');
-      void onSendPrompt(combined);
+      void sendSafe(combined, true);
     } else {
       handleTextareaChange(combined);
       textareaRef.current?.focus();
@@ -616,6 +652,7 @@ export function ChatView({
       setVoiceError('Voice dictation is not configured yet. Download a local speech model or select Browser Speech in Voice Settings.');
       return;
     }
+    voiceCancelledRef.current = false;
     voiceBasePromptRef.current = prompt;
     voiceTranscriptRef.current = '';
     const engine = voiceConfig?.engine ?? 'local-http';
@@ -626,23 +663,25 @@ export function ChatView({
         browserRecRef.current = startBrowserSpeechRecognition(
           voiceConfig?.language,
           text => {
+            if (voiceCancelledRef.current) return;
             voiceTranscriptRef.current = text;
             const base = voiceBasePromptRef.current.trim();
             handleTextareaChange(base ? `${base} ${text}` : text);
           },
           err => {
-            setVoiceError(err);
+            if (!voiceCancelledRef.current) setVoiceError(err);
             setVoiceState('idle');
             browserRecRef.current = null;
           },
           () => {
             setVoiceState('idle');
             browserRecRef.current = null;
+            if (voiceCancelledRef.current) return;
             if (voiceConfig?.autoSend && voiceTranscriptRef.current.trim()) {
               const base = voiceBasePromptRef.current.trim();
               const combined = base ? `${base} ${voiceTranscriptRef.current.trim()}` : voiceTranscriptRef.current.trim();
               handleTextareaChange('');
-              void onSendPrompt(combined);
+              void sendSafe(combined, true);
             }
           },
         );
@@ -654,7 +693,11 @@ export function ChatView({
     }
 
     try {
-      recorderRef.current = await startWavRecording();
+      recorderRef.current = await startWavRecording({
+        onMaxDuration: () => {
+          void stopAndTranscribe();
+        },
+      });
       setVoiceState('recording');
     } catch (err) {
       setVoiceState('idle');
@@ -678,11 +721,13 @@ export function ChatView({
     setVoiceState('transcribing');
     try {
       const wavBlob = await rec.stop();
+      if (voiceCancelledRef.current) return;
       const res = await apiFetch('/api/voice/transcribe', {
         method: 'POST',
         headers: { 'content-type': 'audio/wav' },
         body: wavBlob,
       });
+      if (voiceCancelledRef.current) return;
       const data = await res.json().catch(() => ({})) as { text?: string; error?: string };
       if (!res.ok) {
         throw new Error(data.error ?? `Transcription failed (${res.status})`);
@@ -693,13 +738,17 @@ export function ChatView({
         applyTranscript(data.text);
       }
     } catch (err) {
-      setVoiceError(err instanceof Error ? err.message : 'Local transcription failed.');
+      if (!voiceCancelledRef.current) {
+        setVoiceError(err instanceof Error ? err.message : 'Local transcription failed.');
+      }
     } finally {
       setVoiceState('idle');
     }
   };
 
   const cancelDictation = () => {
+    voiceCancelledRef.current = true;
+    voiceTranscriptRef.current = '';
     if (recorderRef.current) {
       recorderRef.current.cancel();
       recorderRef.current = null;
@@ -707,6 +756,7 @@ export function ChatView({
     if (browserRecRef.current) {
       browserRecRef.current.cancel();
       browserRecRef.current = null;
+      handleTextareaChange(voiceBasePromptRef.current);
     }
     setVoiceState('idle');
   };
@@ -743,31 +793,19 @@ export function ChatView({
     return () => window.removeEventListener('keydown', onGlobalKeyDown);
   }, []);
 
-  const handleUndoReceipt = async (receiptId: string) => {
-    if (undoingReceiptId) return;
+  const handleUndoReceipt = useCallback(async (receiptId: string) => {
+    if (undoingReceiptIdRef.current) return;
     setUndoingReceiptId(receiptId);
     try {
       await onReverseReceipt(receiptId);
     } finally {
       setUndoingReceiptId(null);
     }
-  };
+  }, [onReverseReceipt]);
 
-  const [submitting, setSubmitting] = useState(false);
-
-  const sendSafe = async (text: string, restoreOnFailure = false) => {
-    if (submitting || isRunning) return;
-    setSubmitting(true);
-    try {
-      await onSendPrompt(text);
-    } catch {
-      if (restoreOnFailure) {
-        handleTextareaChange(text);
-      }
-    } finally {
-      setSubmitting(false);
-    }
-  };
+  const handleToolUndo = useCallback((receiptId: string) => {
+    void handleUndoReceipt(receiptId);
+  }, [handleUndoReceipt]);
 
   const submit = async () => {
     const trimmed = prompt.trim();
@@ -787,7 +825,7 @@ export function ChatView({
   const modeMeta = MODE_BY_ID[chatMode] ?? MODE_BY_ID.ask;
   const sessionApprovals = sessionId
     ? approvals.filter(a => a.sessionId === sessionId)
-    : approvals;
+    : [];
 
   const parsedStreaming = extractThinkBlocks(streamingText);
   const combinedStreamingReasoning = [streamingReasoning, parsedStreaming.reasoning].filter(Boolean).join('\n\n');
@@ -978,7 +1016,7 @@ export function ChatView({
                           key={item.id}
                           item={item}
                           undoing={Boolean(item.receiptId && undoingReceiptId === item.receiptId)}
-                          onUndo={id => void handleUndoReceipt(id)}
+                          onUndo={handleToolUndo}
                         />
                       );
                     }
@@ -1117,7 +1155,7 @@ export function ChatView({
                 value={prompt}
                 onChange={e => handleTextareaChange(e.target.value)}
                 onKeyDown={e => {
-                  if (e.key === 'Enter' && !e.shiftKey) {
+                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                     e.preventDefault();
                     void submit();
                   }

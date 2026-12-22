@@ -1,5 +1,6 @@
+import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, posix, resolve } from 'node:path';
 import { detectLocalCliProviders, type CliProviderKind, type DetectedCliProvider } from './cli-provider.js';
@@ -63,23 +64,37 @@ export async function loadUserConfig(env: NodeJS.ProcessEnv = process.env): Prom
   }
 }
 
+let configWriteQueue: Promise<unknown> = Promise.resolve();
+
 export async function saveUserConfig(patch: Partial<UserConfig>, env: NodeJS.ProcessEnv = process.env): Promise<{ path: string; config: UserConfig }> {
-  const path = userConfigPath(env);
-  const existing = await loadUserConfig(env);
-  const next: UserConfig = { ...existing, ...patch };
-  for (const [k, v] of Object.entries(next)) {
-    if (v === undefined || v === '') {
-      delete (next as Record<string, unknown>)[k];
+  const run = async (): Promise<{ path: string; config: UserConfig }> => {
+    const path = userConfigPath(env);
+    const existing = await loadUserConfig(env);
+    const next: UserConfig = { ...existing, ...patch };
+    for (const [k, v] of Object.entries(next)) {
+      if (v === undefined || v === '') {
+        delete (next as Record<string, unknown>)[k];
+      }
     }
-  }
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  await writeFile(path, `${JSON.stringify(next, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-  try {
-    await chmod(path, 0o600);
-  } catch {
-    // Ignore on filesystems that do not support POSIX chmod
-  }
-  return { path, config: next };
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+    const tmpPath = `${path}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+    try {
+      await writeFile(tmpPath, `${JSON.stringify(next, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+      try {
+        await chmod(tmpPath, 0o600);
+      } catch {
+        // Ignore on filesystems that do not support POSIX chmod
+      }
+      await rename(tmpPath, path);
+    } catch (err) {
+      await unlink(tmpPath).catch(() => {});
+      throw err;
+    }
+    return { path, config: next };
+  };
+  const nextOp = configWriteQueue.then(run, run);
+  configWriteQueue = nextOp.then(() => undefined, () => undefined);
+  return nextOp;
 }
 
 export async function addRecentWorkspace(workspaceDir: string, env: NodeJS.ProcessEnv = process.env): Promise<string[]> {
@@ -163,7 +178,7 @@ export async function runDoctor(
     ? { [userCfg.provider]: userCfg.cliPath }
     : undefined;
 
-  const probeKey = `${env.PATH ?? ''}|${customBins ? JSON.stringify(customBins) : ''}`;
+  const probeKey = `${env.PATH ?? ''}|${env.GRANTBOUND_CONFIG_DIR ?? ''}|${env.XDG_CONFIG_HOME ?? ''}|${customBins ? JSON.stringify(customBins) : ''}`;
   const cachedProbe = !options.forceRefresh ? doctorProbeCache.get(probeKey) : undefined;
   let osSandbox: OsSandboxKind;
   let detectedClis: DetectedCliProvider[];
@@ -175,12 +190,12 @@ export async function runDoctor(
   } else {
     osSandbox = detectOsSandbox();
     detectedClis = detectLocalCliProviders(customBins);
-    detectedVoiceBinaries = detectLocalVoiceBinaries();
+    detectedVoiceBinaries = detectLocalVoiceBinaries(env);
     if (doctorProbeCache.size > 16) doctorProbeCache.clear();
     doctorProbeCache.set(probeKey, { at: Date.now(), osSandbox, detectedClis, detectedVoiceBinaries });
   }
   if (osSandbox === 'none') {
-    warnings.push('No OS-level sandbox detected (install bubblewrap/bwrap on Linux for --sandbox auto)');
+    warnings.push('No OS-level sandbox detected (install bubblewrap/bwrap on Linux for --os-sandbox auto)');
   }
 
   const { SecretManager } = await import('./secrets.js');

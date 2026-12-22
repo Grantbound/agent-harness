@@ -66,6 +66,27 @@ function formatCellValue(val: unknown): string {
   return String(val);
 }
 
+function getFormDefaultValues(view: AgentViewDto): Record<string, string> {
+  if (view.kind !== 'form' || !view.data || typeof view.data !== 'object' || Array.isArray(view.data)) {
+    return {};
+  }
+  const obj = view.data as Record<string, unknown>;
+  const defaults: Record<string, string> = {};
+  if (Array.isArray(obj.fields)) {
+    (obj.fields as Array<{ name?: string; key?: string; defaultValue?: unknown }>).forEach((f, idx) => {
+      const key = f.name ?? f.key ?? `field_${idx}`;
+      if (f.defaultValue !== undefined && f.defaultValue !== null) {
+        defaults[key] = String(f.defaultValue);
+      }
+    });
+  } else {
+    for (const [k, v] of Object.entries(obj)) {
+      if (v !== undefined && v !== null) defaults[k] = String(v);
+    }
+  }
+  return defaults;
+}
+
 function ViewBody({
   view,
   formValues,
@@ -77,8 +98,13 @@ function ViewBody({
 }) {
   const [checkedItems, setCheckedItems] = useState<Record<number, boolean>>(() => {
     const initial: Record<number, boolean> = {};
-    if (view.kind === 'checklist' && Array.isArray(view.data)) {
-      view.data.forEach((item, idx) => {
+    if (view.kind === 'checklist' && view.data) {
+      const items = Array.isArray(view.data)
+        ? view.data
+        : typeof view.data === 'object' && Array.isArray((view.data as { items?: unknown[] }).items)
+          ? (view.data as { items: unknown[] }).items
+          : [];
+      items.forEach((item, idx) => {
         if (item && typeof item === 'object' && 'checked' in (item as Record<string, unknown>)) {
           initial[idx] = Boolean((item as { checked?: unknown }).checked);
         } else if (item && typeof item === 'object' && 'done' in (item as Record<string, unknown>)) {
@@ -278,13 +304,17 @@ export function GenerativeViewCard({
   const [preparedByIdx, setPreparedByIdx] = useState<Record<number, PreparedActionDto>>({});
   const [busyIdx, setBusyIdx] = useState<number | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [formValues, setFormValues] = useState<Record<string, string>>({});
+  const [formValues, setFormValues] = useState<Record<string, string>>(() => getFormDefaultValues(view));
 
   const buildActionInput = (presetInput?: Record<string, unknown>): Record<string, unknown> => {
-    if (view.kind !== 'form' || Object.keys(formValues).length === 0) {
+    if (view.kind !== 'form') {
       return presetInput ?? {};
     }
-    return { ...(presetInput ?? {}), ...formValues };
+    const merged = { ...getFormDefaultValues(view), ...formValues };
+    if (Object.keys(merged).length === 0) {
+      return presetInput ?? {};
+    }
+    return { ...(presetInput ?? {}), ...merged };
   };
 
   const handleReviewClick = async (idx: number, capabilityId: string, input: Record<string, unknown>) => {

@@ -44,8 +44,17 @@ const CLI_LABEL: Record<CliProviderKind, string> = {
   'codex-cli': 'Codex CLI',
 };
 
-const CLI_PATH_FORBIDDEN_RE = /[\x00-\x1f\x7f;&|`$<>]/;
+const CLI_PATH_FORBIDDEN_RE = /[\x00-\x1f\x7f;&|`$<>%^!()]/;
+const SAFE_CLI_MODEL_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:@/-]{0,127}$/;
 const KNOWN_CLI_BASENAMES = new Set(['claude', 'claude.exe', 'claude.cmd', 'codex', 'codex.exe', 'codex.cmd']);
+
+export function validateCliModelName(raw: string): string {
+  const trimmed = raw.trim();
+  if (!SAFE_CLI_MODEL_RE.test(trimmed)) {
+    throw new Error('INVALID_CLI_MODEL: model name contains disallowed characters');
+  }
+  return trimmed;
+}
 
 /** Validate a custom CLI provider binary path (rejects control chars, shell metacharacters, traversal, and unknown executables). */
 export function validateCliBinaryPath(raw: string): string {
@@ -99,10 +108,12 @@ export function detectLocalCliProviders(customBinaries?: Partial<Record<CliProvi
       }
     }
     try {
+      const useWinCmdShell = process.platform === 'win32' && /\.(cmd|bat)$/i.test(binary);
       const res = spawnSync(binary, ['--version'], {
         encoding: 'utf8',
         timeout: 3000,
         stdio: ['ignore', 'pipe', 'pipe'],
+        ...(useWinCmdShell ? { shell: true } : {}),
         env: cleanEnv,
       });
       if (!res.error && res.status === 0) {
@@ -223,14 +234,22 @@ export function parseCliToolCalls(rawText: string, tools: ToolSpec[]): { text: s
   return { text: cleaned.trim(), toolCalls };
 }
 
+const MAX_CLI_BUFFER_BYTES = 4 * 1024 * 1024;
+
 function killCliProcessGroup(pid: number | undefined, sig: NodeJS.Signals): void {
   if (!pid) return;
-  try {
-    if (process.platform !== 'win32') {
+  if (process.platform === 'win32') {
+    try {
+      const args = sig === 'SIGKILL' ? ['/PID', String(pid), '/T', '/F'] : ['/PID', String(pid), '/T'];
+      const res = spawnSync('taskkill', args, { stdio: 'ignore', windowsHide: true, timeout: 5000 });
+      if (res.status === 0) return;
+    } catch { /* fall back */ }
+  } else {
+    try {
       process.kill(-pid, sig);
       return;
-    }
-  } catch { /* fall back */ }
+    } catch { /* fall back */ }
+  }
   try { process.kill(pid, sig); } catch { /* already exited */ }
 }
 
@@ -249,17 +268,22 @@ function defaultRunProcess(req: {
       reject(new Error('CLI_PROVIDER_ABORTED'));
       return;
     }
+    const useWinCmdShell = process.platform === 'win32' && /\.(cmd|bat)$/i.test(req.binary);
     const child = spawn(req.binary, req.args, {
       cwd: req.cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
+      ...(useWinCmdShell ? { shell: true } : {}),
       env: sanitizeCliProviderEnv(process.env, req.provider),
     });
 
+    const stdoutDecoder = new TextDecoder('utf-8', { fatal: false });
+    const stderrDecoder = new TextDecoder('utf-8', { fatal: false });
     let stdout = '';
     let stderr = '';
     let lineBuf = '';
     let settled = false;
+    let aborted = false;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
 
     const terminate = () => {
@@ -275,12 +299,17 @@ function defaultRunProcess(req: {
       ? setTimeout(terminate, req.timeoutMs)
       : undefined;
 
-    const onAbort = () => terminate();
+    const onAbort = () => {
+      aborted = true;
+      terminate();
+    };
     req.signal?.addEventListener('abort', onAbort, { once: true });
 
     child.stdout.on('data', (chunk: Buffer) => {
-      const str = chunk.toString('utf8');
-      stdout += str;
+      const str = stdoutDecoder.decode(chunk, { stream: true });
+      if (stdout.length < MAX_CLI_BUFFER_BYTES) {
+        stdout += str.slice(0, MAX_CLI_BUFFER_BYTES - stdout.length);
+      }
       if (req.onStdoutLine) {
         lineBuf += str;
         const lines = lineBuf.split('\n');
@@ -292,7 +321,10 @@ function defaultRunProcess(req: {
     });
 
     child.stderr.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString('utf8');
+      const str = stderrDecoder.decode(chunk, { stream: true });
+      if (stderr.length < MAX_CLI_BUFFER_BYTES) {
+        stderr += str.slice(0, MAX_CLI_BUFFER_BYTES - stderr.length);
+      }
     });
 
     const cleanup = () => {
@@ -317,6 +349,18 @@ function defaultRunProcess(req: {
       if (settled) return;
       settled = true;
       cleanup();
+      const tailOut = stdoutDecoder.decode();
+      if (tailOut && stdout.length < MAX_CLI_BUFFER_BYTES) {
+        stdout += tailOut.slice(0, MAX_CLI_BUFFER_BYTES - stdout.length);
+      }
+      const tailErr = stderrDecoder.decode();
+      if (tailErr && stderr.length < MAX_CLI_BUFFER_BYTES) {
+        stderr += tailErr.slice(0, MAX_CLI_BUFFER_BYTES - stderr.length);
+      }
+      if (aborted || req.signal?.aborted) {
+        reject(new Error('CLI_PROVIDER_ABORTED'));
+        return;
+      }
       if (req.onStdoutLine && lineBuf.trim()) {
         req.onStdoutLine(lineBuf);
       }
@@ -441,7 +485,7 @@ export class CliModel implements LanguageModel {
         '1',
       ];
       if (this.model) {
-        args.push('--model', this.model);
+        args.push('--model', validateCliModelName(this.model));
       }
       const combined = system ? `<system_instructions>\n${system}\n</system_instructions>\n\n---\n\n${prompt}` : prompt;
       return { args, stdin: combined };
@@ -450,7 +494,7 @@ export class CliModel implements LanguageModel {
     // codex-cli: run in an isolated empty temp directory with read-only sandbox so Codex cannot natively inspect workspace files
     const args = ['exec', '--json', '--skip-git-repo-check', '--sandbox', 'read-only', '-c', 'sandbox_workspace_write.writable_roots=[]'];
     if (this.model) {
-      args.push('--model', this.model);
+      args.push('--model', validateCliModelName(this.model));
     }
     args.push('-');
     const combined = system ? `${system}\n\n---\n\n${prompt}` : prompt;

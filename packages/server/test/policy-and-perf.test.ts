@@ -3,10 +3,26 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { after, before, test } from 'node:test';
 import type { LanguageModel } from '@grantbound/harness-engine';
 import { HarnessSessionController } from '../src/controller.js';
 import { startHarnessServer } from '../src/http.js';
+
+let suiteCfgDir = '';
+let suitePrevCfgDir: string | undefined;
+
+before(async () => {
+  suiteCfgDir = join(tmpdir(), `harness-srv-perf-cfg-${randomUUID()}`);
+  await mkdir(suiteCfgDir, { recursive: true });
+  suitePrevCfgDir = process.env.GRANTBOUND_CONFIG_DIR;
+  process.env.GRANTBOUND_CONFIG_DIR = suiteCfgDir;
+});
+
+after(async () => {
+  if (suitePrevCfgDir === undefined) delete process.env.GRANTBOUND_CONFIG_DIR;
+  else process.env.GRANTBOUND_CONFIG_DIR = suitePrevCfgDir;
+  if (suiteCfgDir) await rm(suiteCfgDir, { recursive: true, force: true });
+});
 
 test('server clamps custom policy priority <= 40, paginates /api/receipts, and serves static assets with ETag/304', async () => {
   const root = join(tmpdir(), `harness-srv-perf-${randomUUID()}`);

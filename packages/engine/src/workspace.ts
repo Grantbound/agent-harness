@@ -1,7 +1,7 @@
-import { realpathSync } from 'node:fs';
-import { lstat, mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
+import { constants as fsConstants, realpathSync } from 'node:fs';
+import { lstat, mkdir, open, readFile, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { userConfigDir } from './user-config.js';
 
 function canonicalSync(p: string): string {
@@ -12,8 +12,12 @@ function canonicalSync(p: string): string {
   }
 }
 
+const CASE_INSENSITIVE_FS = process.platform === 'darwin' || process.platform === 'win32';
+
 function isInsideOrEqual(candidate: string, base: string): boolean {
-  const rel = relative(base, candidate);
+  const normCandidate = CASE_INSENSITIVE_FS ? candidate.toLowerCase() : candidate;
+  const normBase = CASE_INSENSITIVE_FS ? base.toLowerCase() : base;
+  const rel = relative(normBase, normCandidate);
   return rel === '' || (!isAbsolute(rel) && rel.split(sep)[0] !== '..');
 }
 
@@ -37,6 +41,12 @@ export function getSensitiveHostDirs(env: NodeJS.ProcessEnv = process.env): stri
     join(home, '.npmrc'),
     join(home, '.netrc'),
     join(home, '.git-credentials'),
+    join(home, '.config', 'gh'),
+    join(home, '.config', 'gcloud'),
+    join(home, '.azure'),
+    join(home, '.pypirc'),
+    join(home, '.claude'),
+    join(home, '.codex'),
   ];
   const out = new Set<string>();
   for (const d of dirs) {
@@ -70,6 +80,8 @@ export function isSensitiveHostPath(absPath: string, env: NodeJS.ProcessEnv = pr
 
 export class Workspace {
   readonly root: string;
+  private cachedCanonicalRoot?: string;
+  private cachedCanonicalRootSync?: string;
 
   constructor(root: string) {
     this.root = resolve(root);
@@ -77,6 +89,8 @@ export class Workspace {
 
   async ensureRoot(): Promise<void> {
     await mkdir(this.root, { recursive: true });
+    this.cachedCanonicalRoot = undefined;
+    this.cachedCanonicalRootSync = undefined;
   }
 
   resolvePath(input: string): string {
@@ -92,19 +106,27 @@ export class Workspace {
   assertInside(abs: string, baseRoot = this.root): void {
     if (isInsideOrEqual(abs, baseRoot)) return;
     if (baseRoot === this.root) {
-      const canonRoot = canonicalSync(this.root);
+      const canonRoot = this.cachedCanonicalRootSync ?? (this.cachedCanonicalRootSync = canonicalSync(this.root));
       if (canonRoot !== this.root && isInsideOrEqual(abs, canonRoot)) return;
     }
     throw new Error('PATH_OUTSIDE_WORKSPACE');
   }
 
-  private async canonicalRoot(): Promise<string> {
-    return realpath(this.root).catch(() => this.root);
+  async getCanonicalRoot(): Promise<string> {
+    if (this.cachedCanonicalRoot) return this.cachedCanonicalRoot;
+    try {
+      const resolved = await realpath(this.root);
+      this.cachedCanonicalRoot = resolved;
+      this.cachedCanonicalRootSync = resolved;
+      return resolved;
+    } catch {
+      return this.root;
+    }
   }
 
   async resolveExisting(input: string): Promise<string> {
     const abs = this.resolvePath(input);
-    const rootReal = await this.canonicalRoot();
+    const rootReal = await this.getCanonicalRoot();
     const real = await realpath(abs);
     this.assertInside(real, rootReal);
     if (isSensitiveHostPath(real)) {
@@ -115,7 +137,7 @@ export class Workspace {
 
   /** Verify every existing ancestor of `abs` and `abs` itself (if symlink) stay inside canonical workspace root. */
   private async assertWriteTargetInside(abs: string): Promise<void> {
-    const rootReal = await this.canonicalRoot();
+    const rootReal = await this.getCanonicalRoot();
     // Walk up until we find an existing ancestor and verify its realpath is inside rootReal
     let probe = dirname(abs);
     while (true) {
@@ -174,29 +196,44 @@ export class Workspace {
     const abs = this.resolvePath(input);
     await this.assertWriteTargetInside(abs);
     await mkdir(dirname(abs), { recursive: true });
-    // Re-verify parent realpath after mkdir
-    const rootReal = await this.canonicalRoot();
+    // Re-verify parent realpath after mkdir and open leaf with O_NOFOLLOW to prevent symlink TOCTOU
+    const rootReal = await this.getCanonicalRoot();
     const realParent = await realpath(dirname(abs));
     this.assertInside(realParent, rootReal);
-    await writeFile(abs, content, 'utf8');
+    if (isSensitiveHostPath(realParent)) {
+      throw new Error('PATH_SENSITIVE_HOST_DENIED');
+    }
+    const targetInRealParent = join(realParent, basename(abs));
+    const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | (fsConstants.O_NOFOLLOW ?? 0);
+    const fh = await open(targetInRealParent, flags, 0o644);
+    try {
+      await fh.writeFile(content, 'utf8');
+    } finally {
+      await fh.close();
+    }
     return { path: relative(this.root, abs) || '.', bytes: Buffer.byteLength(content) };
   }
 
-  async editText(input: string, oldString: string, newString: string): Promise<{ path: string; replacements: number }> {
+  async editText(
+    input: string,
+    oldString: string,
+    newString: string,
+  ): Promise<{ path: string; replacements: number; content: string }> {
     if (oldString === '') throw new Error('OLD_STRING_REQUIRED');
     const current = await this.readText(input);
     const parts = current.split(oldString);
     const replacements = parts.length - 1;
     if (replacements === 0) throw new Error('OLD_STRING_NOT_FOUND');
     if (replacements > 1) throw new Error(`OLD_STRING_NOT_UNIQUE:${replacements}`);
-    await this.writeText(input, parts.join(newString));
-    return { path: input, replacements };
+    const next = parts.join(newString);
+    await this.writeText(input, next);
+    return { path: input, replacements, content: next };
   }
 
   async editTextBatch(
     input: string,
     edits: Array<{ oldString: string; newString: string }>,
-  ): Promise<{ path: string; replacements: number }> {
+  ): Promise<{ path: string; replacements: number; content: string }> {
     if (!Array.isArray(edits) || edits.length === 0) throw new Error('EDITS_REQUIRED');
     let next = await this.readText(input);
     let totalReplacements = 0;
@@ -211,7 +248,7 @@ export class Workspace {
       totalReplacements += count;
     }
     await this.writeText(input, next);
-    return { path: input, replacements: totalReplacements };
+    return { path: input, replacements: totalReplacements, content: next };
   }
 
   rel(abs: string): string {
