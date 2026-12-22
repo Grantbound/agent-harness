@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { AtifTrajectoryWriter } from './atif.js';
 import { DEFAULT_MAX_TURNS } from './constants.js';
+import { isMemoryPreviewTruncated } from './context.js';
 import { openGrantboundStore } from './grantbound-store.js';
 import { createHarnessCup } from './host.js';
 import { ensureHarnessLayout, loadHarnessState } from './harness-state.js';
@@ -275,15 +276,9 @@ export async function runCli(argv: string[], write: (text: string) => void = tex
         })
       : undefined;
     const allToolsFlag = argv.includes('--all-tools');
-    const hasMemory = Boolean(
-      state.memory && typeof state.memory === 'object'
-      && Object.keys(state.memory as Record<string, unknown>).some(k => k !== '_deprecated'),
-    ) || Boolean(
-      state.progress.trim()
-      && !(state.progress.includes('No sessions yet.') && state.progress.includes('leftover scaffold')),
-    );
+    const memoryTruncated = isMemoryPreviewTruncated(state.memory);
     const hasFeatures = Array.isArray(state.featureList) && state.featureList.length > 0;
-    const mentionsMemory = /\b(memory|progress|remember)\b/i.test(goalPrompt);
+    const mentionsMemory = /\b(memory|progress|remember|persist)\b/i.test(goalPrompt);
     const mentionsAudit = /\b(audit|receipt|receipts|history|checkpoint|checkpoints|undo|revert|verify|chain|grantbound\.db)\b/i.test(goalPrompt);
     const filterCapabilities = allToolsFlag
       ? undefined
@@ -293,7 +288,10 @@ export async function runCli(argv: string[], write: (text: string) => void = tex
           if (cap.id === 'workspace.revert') return false;
           if (cap.id === 'harness.skill.read' && state.skills.length === 0) return false;
           if (cap.id === 'harness.features.read' && !hasFeatures) return false;
-          if ((cap.id === 'harness.memory.read' || cap.id === 'harness.memory.append_progress') && !hasMemory && !mentionsMemory) {
+          if (cap.id === 'harness.memory.read' && !memoryTruncated && !mentionsMemory) {
+            return false;
+          }
+          if ((cap.id === 'harness.memory.write_json' || cap.id === 'harness.memory.append_progress') && !mentionsMemory) {
             return false;
           }
           if (cap.id === 'harness.audit.query' && !mentionsAudit) return false;

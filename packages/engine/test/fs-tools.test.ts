@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { globWorkspace, runBash } from '../src/fs-tools.js';
+import { formatBashObservation, globWorkspace, runBash } from '../src/fs-tools.js';
 import { Workspace } from '../src/workspace.js';
 
 async function tempWorkspace(): Promise<Workspace> {
@@ -34,3 +34,32 @@ test('runBash timeout returns structured BASH_TIMEOUT instead of throwing', asyn
   assert.equal(result.exitCode, 124);
   assert.equal(result.timeoutMs, 80);
 });
+
+test('formatBashObservation compacts verbose passing TAP output while preserving full failing output', async () => {
+  const ws = await tempWorkspace();
+  const tapLines = ['TAP version 13'];
+  for (let i = 1; i <= 90; i++) {
+    tapLines.push(`ok ${i} - test case number ${i} with descriptive label`);
+  }
+  tapLines.push('1..90', '# tests 90', '# pass 90', '# fail 0');
+  const verboseTap = tapLines.join('\n');
+
+  const compact = await formatBashObservation(
+    ws,
+    { stdout: verboseTap, stderr: '', exitCode: 0, timedOut: false, signal: null, timeoutMs: 30_000 },
+    'bash-pass-test',
+  );
+  assert.match(compact, /verbose passing test lines compacted/);
+  assert.match(compact, /# pass 90/);
+  assert.ok(compact.length < verboseTap.length / 2);
+
+  // Non-zero exit code must NOT compact failing test details
+  const failed = await formatBashObservation(
+    ws,
+    { stdout: `${verboseTap}\nnot ok 91 - failing assertion details`, stderr: '', exitCode: 1, timedOut: false, signal: null, timeoutMs: 30_000 },
+    'bash-fail-test',
+  );
+  assert.equal(failed.includes('verbose passing test lines compacted'), false);
+  assert.match(failed, /not ok 91 - failing assertion details/);
+});
+

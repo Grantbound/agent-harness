@@ -378,7 +378,26 @@ test('harness.subagent.run supports 1-step inline creation with prompt + allow a
     });
     assert.equal(res.stopReason, 'model_halt');
     assert.equal(await workspace.readText('inline.txt'), 'ok\n');
-    const saved = await loadSubagent(workspace, 'inline-writer');
+    // Ephemeral by default: inline spawn does not pollute .harness/agents/
+    await assert.rejects(() => loadSubagent(workspace, 'inline-writer'), /SUBAGENT_NOT_FOUND/);
+
+    // Explicit persist: true saves the subagent spec to .harness/agents/
+    childTurn = 0;
+    const persisted = await grantbound.executeWithResult({
+      subject: coder,
+      capability: 'harness.subagent.run',
+      input: {
+        name: 'inline-persisted',
+        prompt: 'Write the requested file concisely.',
+        allow: ['workspace.write'],
+        persist: true,
+        goal: 'Write inline.txt again',
+      },
+      purpose: 'coding',
+      context: { purpose: 'coding', channel: 'cli' },
+    });
+    assert.equal(persisted.receipt.status, 'succeeded');
+    const saved = await loadSubagent(workspace, 'inline-persisted');
     assert.deepEqual(saved.spec.allow, ['workspace.write']);
   } finally {
     store.close();

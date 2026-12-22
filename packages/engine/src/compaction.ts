@@ -52,8 +52,8 @@ export async function compactMessages(
     return { messages, compacted: false, estimatedTokens: estRaw, droppedCount: 0 };
   }
 
-  // Stage 1: observation masking (only when over maxTokens)
-  const masked = maskObservations(messages);
+  // Stage 1: observation masking (only when over maxTokens; preserve small observations <= 400 chars to avoid redundant re-reads)
+  const masked = maskObservations(messages, undefined, 400);
   const est1 = estimateTokens(masked);
   if (est1 <= maxTokens || masked.length <= keepRecent + 2) {
     return { messages: masked, compacted: false, estimatedTokens: est1, droppedCount: 0 };

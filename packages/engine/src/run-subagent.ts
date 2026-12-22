@@ -11,7 +11,7 @@ import { createModel, type LanguageModel } from './provider.js';
 import { registerMemoryResource } from './resources.js';
 import { SecretManager } from './secrets.js';
 import { SessionLog } from './session.js';
-import { loadSubagent, subagentSubject } from './subagent.js';
+import { loadSubagent, subagentSubject, type SubagentSpec } from './subagent.js';
 import type { Workspace } from './workspace.js';
 
 export interface RunNamedSubagentResult extends LoopResult {
@@ -37,9 +37,11 @@ export async function runNamedSubagent(options: {
   initialProvenance?: string[];
   callbacks?: LoopCallbacks;
   signal?: AbortSignal;
+  /** Optional ephemeral spec + prompt so 1-step inline subagents run without polluting .harness/agents/. */
+  inlineSpec?: { spec: SubagentSpec; prompt: string };
 }): Promise<RunNamedSubagentResult> {
   await ensureHarnessLayout(options.workspace);
-  const { spec, prompt } = await loadSubagent(options.workspace, options.name);
+  const { spec, prompt } = options.inlineSpec ?? await loadSubagent(options.workspace, options.name);
   const sub = subagentSubject(spec.name, options.workspace.root);
   const parent = options.parentSubject ?? coderSubject(options.workspace.root);
   const ttlMs = options.ttlMs ?? 15 * 60_000;

@@ -89,3 +89,64 @@ test('server clamps custom policy priority <= 40, paginates /api/receipts, and s
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('controller multi-turn sessions keep byte-identical system prompt for KV caching, coalesce prior tool replay, and gate memory tools', async () => {
+  const root = join(tmpdir(), `harness-srv-kv-${randomUUID()}`);
+  await mkdir(root, { recursive: true });
+
+  const capturedCalls: Array<{ system: string; messages: Array<{ role: string; content: string }>; toolNames: string[] }> = [];
+  let callIndex = 0;
+  const mockModel: LanguageModel = {
+    async complete(messages, tools) {
+      callIndex += 1;
+      const sys = messages.find(m => m.role === 'system')?.content ?? '';
+      capturedCalls.push({
+        system: sys,
+        messages: messages.map(m => ({ role: m.role, content: m.content })),
+        toolNames: tools.map(t => t.name),
+      });
+      if (callIndex === 1) {
+        return {
+          text: '',
+          toolCalls: [
+            { id: 'c1', name: 'workspace.glob', arguments: JSON.stringify({ pattern: '*' }) },
+            { id: 'c2', name: 'workspace.write', arguments: JSON.stringify({ path: 'a.txt', content: 'hello\n' }) },
+          ],
+        };
+      }
+      if (callIndex === 2) {
+        return { text: 'Turn 1 complete.', toolCalls: [] };
+      }
+      return { text: 'Turn 2 complete.', toolCalls: [] };
+    },
+  };
+
+  const controller = await HarnessSessionController.create({
+    workspaceDir: root,
+    approvalMode: 'autonomous',
+    model: mockModel,
+  });
+
+  try {
+    const turn1 = controller.startMessage({ prompt: 'Create a.txt with hello' });
+    await turn1.promise;
+
+    const turn2 = controller.startMessage({ sessionId: turn1.sessionId, prompt: 'Now summarize what was created' });
+    await turn2.promise;
+
+    assert.equal(capturedCalls.length, 3);
+    // System prompt must be 100% byte-identical between Turn 1 and Turn 2 (no embedded ## Goal drift)
+    assert.equal(capturedCalls[0]!.system, capturedCalls[2]!.system);
+    assert.equal(capturedCalls[0]!.system.includes('## Goal'), false);
+    // Prior tool events + assistant reply from Turn 1 must coalesce into a single assistant message
+    const turn2Roles = capturedCalls[2]!.messages.map(m => m.role);
+    assert.deepEqual(turn2Roles, ['system', 'user', 'assistant', 'user']);
+    // Memory write/append tools stay hidden when prompt does not request memory/progress
+    assert.equal(capturedCalls[0]!.toolNames.includes('harness.memory.write_json'), false);
+    assert.equal(capturedCalls[0]!.toolNames.includes('harness.memory.append_progress'), false);
+  } finally {
+    controller.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+

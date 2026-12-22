@@ -37,3 +37,46 @@ test('observation masking keeps only the last N tool results', () => {
   assert.equal(tools[1]?.content.includes('omitted'), true);
   assert.equal(tools[2]?.content, 'C'.repeat(100));
 });
+
+test('progress preview slices newest tail and subagent catalog is capped', () => {
+  const oldProgress = `OLD_ENTRY_BEGIN\n${'x'.repeat(2500)}\nNEWEST_MILESTONE_END`;
+  const manySubagents = Array.from({ length: 20 }, (_, i) => ({
+    name: `worker-${i}`,
+    description: `Specialist worker number ${i} handling independent package directory ${i} with full verification.`,
+    path: `/tmp/ws/.harness/agents/worker-${i}/prompt.md`,
+  }));
+  const prompt = buildSystemPrompt(
+    { ...state, progress: oldProgress, subagents: manySubagents },
+    '/tmp/ws',
+  );
+  assert.match(prompt, /## Progress \(recent\)/);
+  assert.match(prompt, /NEWEST_MILESTONE_END/);
+  assert.equal(prompt.includes('OLD_ENTRY_BEGIN'), false);
+  assert.match(prompt, /sub-agent catalog truncated; 20 total saved/);
+
+  const subPrompt = buildSystemPrompt(
+    { ...state, agentsMd: 'A'.repeat(4000), subagents: manySubagents },
+    '/tmp/ws',
+    'sub goal',
+    { isSubagent: true },
+  );
+  assert.equal(subPrompt.includes('## Skills'), false);
+  assert.equal(subPrompt.includes('## Sub-agent specs'), false);
+  assert.match(subPrompt, /AGENTS\.md truncated/);
+});
+
+test('maskObservations preserves small tool outputs when minCharsToMask is set', () => {
+  const messages: ChatMessage[] = [
+    { role: 'system', content: 's' },
+    { role: 'user', content: 'u' },
+    { role: 'tool', content: 'export { Foo } from "./foo.mjs";', toolCallId: 'small' },
+    { role: 'tool', content: 'L'.repeat(1200), toolCallId: 'large' },
+    { role: 'tool', content: 'latest output', toolCallId: 'last' },
+  ];
+  const masked = maskObservations(messages, 1, 400);
+  const tools = masked.filter(m => m.role === 'tool');
+  assert.equal(tools[0]?.content, 'export { Foo } from "./foo.mjs";');
+  assert.match(tools[1]?.content ?? '', /omitted/);
+  assert.equal(tools[2]?.content, 'latest output');
+});
+

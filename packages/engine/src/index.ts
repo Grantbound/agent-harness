@@ -48,7 +48,7 @@ export {
 } from './loop.js';
 export { Workspace, getSensitiveHostDirs, isSensitiveHostPath } from './workspace.js';
 export { createUnimplementedRlm } from './repl.js';
-export { buildSystemPrompt, maskObservations, type ChatMessage, type ToolCall } from './context.js';
+export { buildSystemPrompt, isMemoryPreviewTruncated, maskObservations, type ChatMessage, type ToolCall } from './context.js';
 export {
   AtifTrajectoryWriter,
   type AtifTrajectory,

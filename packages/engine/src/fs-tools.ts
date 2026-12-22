@@ -252,12 +252,45 @@ export async function runBash(
   });
 }
 
+const PASSING_TEST_COMPACT_CHARS = 2_400;
+const PASSING_TEST_COMPACT_LINES = 50;
+
+function looksLikePassingTestOutput(stdout: string): boolean {
+  return (
+    stdout.includes('TAP version')
+    || /\n# tests \d+\n/.test(stdout)
+    || /\n# pass \d+\n/.test(stdout)
+    || /(?:^|\n)(?:ok \d+ - |PASS |✓ |✔ )/m.test(stdout)
+    || /\d+ passed(?:,|\s+in\s+)/i.test(stdout)
+  );
+}
+
 export async function formatBashObservation(workspace: Workspace, result: BashResult, label: string): Promise<string> {
   const timeoutLine = result.timedOut
     ? `timedOut=true reason=${result.reason ?? 'BASH_TIMEOUT'} timeoutMs=${result.timeoutMs}\n`
     : result.reason
       ? `reason=${result.reason}\n`
       : '';
-  const raw = `${timeoutLine}exit ${result.exitCode}\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`;
+  let stdout = result.stdout;
+  if (
+    result.exitCode === 0
+    && !result.timedOut
+    && (stdout.length > PASSING_TEST_COMPACT_CHARS || stdout.split('\n').length > PASSING_TEST_COMPACT_LINES)
+    && looksLikePassingTestOutput(stdout)
+  ) {
+    const lines = stdout.split('\n');
+    if (lines.length > 32) {
+      const fullRaw = `${timeoutLine}exit ${result.exitCode}\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`;
+      const artifactRel = join('.harness', 'artifacts', `${label}.txt`);
+      const { mkdir, writeFile } = await import('node:fs/promises');
+      await mkdir(workspace.join('.harness', 'artifacts'), { recursive: true });
+      await writeFile(workspace.join(artifactRel), fullRaw, 'utf8');
+      const head = lines.slice(0, 6).join('\n');
+      const tail = lines.slice(-20).join('\n');
+      const omitted = lines.length - 26;
+      stdout = `${head}\n... [${omitted} verbose passing test lines compacted; full output at ${artifactRel}] ...\n${tail}`;
+    }
+  }
+  const raw = `${timeoutLine}exit ${result.exitCode}\nstdout:\n${stdout}\nstderr:\n${result.stderr}`;
   return capObservationSync(raw, workspace, label);
 }

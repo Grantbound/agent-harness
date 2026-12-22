@@ -11,8 +11,11 @@ import { createModel } from './provider.js';
 import { registerSubagentResource } from './resources.js';
 import type { HarnessRuntime } from './runtime.js';
 import { runNamedSubagent } from './run-subagent.js';
-import { createSubagent, DEFAULT_SUBAGENT_ALLOW } from './subagent.js';
+import { createSubagent, DEFAULT_SUBAGENT_ALLOW, subagentSubjectId, type SubagentSpec } from './subagent.js';
 import type { Workspace } from './workspace.js';
+
+const SUBAGENT_NAME_PATTERN = /^[a-zA-Z0-9_-]+$/;
+const DEFAULT_SUBAGENT_MAX_TURNS = 30;
 
 const FORBIDDEN_CHILD_CAPABILITIES = new Set<string>([
   'harness.subagent.create',
@@ -29,16 +32,13 @@ function str(input: Record<string, unknown>, key: string): string {
   return typeof value === 'string' ? value : '';
 }
 
-async function validateAndCreateSubagent(options: {
+async function validateSubagentAllowList(options: {
   workspace: Workspace;
   runtime: HarnessRuntime;
   context: ExecutionContext;
-  name: string;
-  prompt: string;
   allowRaw: unknown;
-  displayName?: string;
-}): Promise<{ name: string; id: string; allow: string[]; displayName?: string }> {
-  const { workspace, runtime, context, name, prompt, allowRaw, displayName } = options;
+}): Promise<string[]> {
+  const { workspace, runtime, context, allowRaw } = options;
   const grantbound = runtime.grantbound;
   if (!grantbound) throw new Error('SUBAGENT_CREATE_NO_CUP');
 
@@ -49,7 +49,6 @@ async function validateAndCreateSubagent(options: {
     true,
   );
 
-  let allowList: string[];
   if (Array.isArray(allowRaw) && allowRaw.length > 0) {
     const cleaned = [...new Set(allowRaw.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map(x => x.trim()))];
     for (const capId of cleaned) {
@@ -71,11 +70,25 @@ async function validateAndCreateSubagent(options: {
         throw new Error(`SUBAGENT_DELEGATION_NOT_AUTHORIZED:${capId}:${dec.reasonCode}`);
       }
     }
-    allowList = cleaned;
-  } else {
-    allowList = [...DEFAULT_SUBAGENT_ALLOW];
+    return cleaned;
   }
+  return [...DEFAULT_SUBAGENT_ALLOW];
+}
 
+async function validateAndCreateSubagent(options: {
+  workspace: Workspace;
+  runtime: HarnessRuntime;
+  context: ExecutionContext;
+  name: string;
+  prompt: string;
+  allowRaw: unknown;
+  displayName?: string;
+}): Promise<{ name: string; id: string; allow: string[]; displayName?: string }> {
+  const { workspace, runtime, context, name, prompt, allowRaw, displayName } = options;
+  const grantbound = runtime.grantbound;
+  if (!grantbound) throw new Error('SUBAGENT_CREATE_NO_CUP');
+
+  const allowList = await validateSubagentAllowList({ workspace, runtime, context, allowRaw });
   const spec = await createSubagent(workspace, {
     name,
     promptText: `${prompt}\n`,
@@ -144,7 +157,7 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
     confirmation: 'none',
     idempotency: 'none',
     description:
-      'Run a specialist subagent in-process with attenuated Grantbound delegation grants (auto-revoked on completion). Pass inline `prompt` and `allow` to create and run a new specialist in 1 step, or omit them to run an existing saved subagent. Emitting multiple harness.subagent.run calls for distinct names in the same turn executes them in parallel.',
+      'Run a specialist subagent in-process with attenuated Grantbound delegation grants (auto-revoked on completion). Pass inline `prompt` and `allow` to run an ephemeral specialist in 1 step (set `persist: true` only to save it under .harness/agents/), or omit `prompt` to run an existing saved subagent. Emitting multiple harness.subagent.run calls for distinct names in the same turn executes them in parallel.',
     risk: 'high',
     sideEffects: ['process_spawn'],
     reversibility: 'irreversible',
@@ -153,15 +166,19 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
       type: 'object',
       required: ['name', 'goal'],
       properties: {
-        name: { type: 'string', description: 'Subagent name matching ^[a-zA-Z0-9_-]+$ (existing or created inline when prompt is provided).' },
+        name: { type: 'string', description: 'Subagent name matching ^[a-zA-Z0-9_-]+$ (existing or ephemeral inline when prompt is provided).' },
         goal: { type: 'string', description: 'Concrete task goal, owned file paths, and interface contracts for this subagent.' },
-        prompt: { type: 'string', description: 'Optional specialist system prompt; if provided, creates/updates the subagent on disk before running in 1 step.' },
+        prompt: { type: 'string', description: 'Optional specialist system prompt; if provided, runs ephemerally in 1 step without writing .harness/agents/ unless persist=true.' },
         allow: {
           type: 'array',
           items: { type: 'string' },
           description: 'Optional delegated capabilities when creating inline (e.g. ["workspace.read","workspace.write","workspace.edit","workspace.glob","workspace.grep","workspace.bash"]).',
         },
-        maxTurns: { type: 'number', description: `Optional turn budget (default 20, cap ${DEFAULT_MAX_TURNS}).` },
+        persist: {
+          type: 'boolean',
+          description: 'When true alongside `prompt`, saves the subagent spec under .harness/agents/<name>/ for future sessions. Defaults to false (ephemeral).',
+        },
+        maxTurns: { type: 'number', description: `Optional turn budget (default ${DEFAULT_SUBAGENT_MAX_TURNS}, cap ${DEFAULT_MAX_TURNS}).` },
       },
     },
     handler: async (input: unknown, context: ExecutionContext) => {
@@ -169,6 +186,7 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
       const name = str(rec, 'name').trim();
       const goal = str(rec, 'goal').trim();
       const inlinePrompt = str(rec, 'prompt').trim();
+      const persistInline = rec.persist === true;
       if (!name) throw new Error('SUBAGENT_NAME_REQUIRED');
       if (!goal) throw new Error('SUBAGENT_GOAL_REQUIRED');
       const grantbound = runtime.grantbound;
@@ -176,7 +194,7 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
       const model = runtime.model ?? createModel({});
       if (!model) throw new Error('SUBAGENT_RUN_NO_MODEL');
       const maxTurnsRaw = rec.maxTurns;
-      const maxTurns = typeof maxTurnsRaw === 'number' && Number.isFinite(maxTurnsRaw) ? maxTurnsRaw : 20;
+      const maxTurns = typeof maxTurnsRaw === 'number' && Number.isFinite(maxTurnsRaw) ? maxTurnsRaw : DEFAULT_SUBAGENT_MAX_TURNS;
       const rawSessionId = (context as Record<string, unknown>).sessionId;
       const ctxSessionId = typeof rawSessionId === 'string' ? rawSessionId : undefined;
       const actorId = context.actorId ?? CODER_SUBJECT_ID;
@@ -186,16 +204,34 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
         true,
       );
 
-      // 1-step inline creation when `prompt` is provided (still enforces monotonic delegation & no recursive subagents)
+      // 1-step inline spawn when `prompt` is provided (still enforces monotonic delegation & no recursive subagents).
+      // Ephemeral by default so one-off parallel workers do not bloat .harness/agents/ and future system prompts.
+      let inlineSpec: { spec: SubagentSpec; prompt: string } | undefined;
       if (inlinePrompt) {
-        await validateAndCreateSubagent({
-          workspace,
-          runtime,
-          context,
-          name,
-          prompt: inlinePrompt,
-          allowRaw: rec.allow,
-        });
+        if (!SUBAGENT_NAME_PATTERN.test(name)) {
+          throw new Error(`INVALID_SUBAGENT_NAME: ${name} must match ${SUBAGENT_NAME_PATTERN.source}`);
+        }
+        if (persistInline) {
+          await validateAndCreateSubagent({
+            workspace,
+            runtime,
+            context,
+            name,
+            prompt: inlinePrompt,
+            allowRaw: rec.allow,
+          });
+        } else {
+          const allowList = await validateSubagentAllowList({ workspace, runtime, context, allowRaw: rec.allow });
+          const now = new Date().toISOString();
+          const ephemeralSpec: SubagentSpec = {
+            id: subagentSubjectId(name),
+            name,
+            allow: allowList,
+            createdAt: now,
+            updatedAt: now,
+          };
+          inlineSpec = { spec: ephemeralSpec, prompt: `${inlinePrompt}\n` };
+        }
       }
 
       const subResourceId = `subagent:${name}`;
@@ -241,6 +277,7 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
         checkpoints: runtime.checkpoints,
         secrets: runtime.secrets,
         maxTurns,
+        inlineSpec,
         parentSessionId: ctxSessionId ?? (typeof context.requestId === 'string' ? context.requestId : undefined),
         initialProvenance: context.provenance,
         callbacks: {

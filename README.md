@@ -153,12 +153,12 @@ Requires **Node.js >= 22.5** (uses built-in `node:sqlite` with zero native datab
 ```bash
 git clone https://github.com/Grantbound/agent-harness.git
 cd agent-harness
-npm install              # resolves @grantbound/core ^0.5.0 from npm
-npm run build:all        # builds engine -> server -> tui -> gui -> desktop -> root CLI
-npm link                 # installs `grantbound`, `gb`, and `harness` onto PATH
+npm install --allow-git=all   # required on npm 12+ while @grantbound/core is pinned via GitHub
+npm run build                 # builds engine -> server -> tui -> root CLI (use build:all for Studio GUI/Desktop)
+npm link                      # installs `grantbound`, `gb`, and `harness` onto PATH
 ```
 
-> **Note:** `npm run build:all` rebuilds the Studio Web GUI (`packages/gui/dist`) and Desktop app in addition to the CLI packages. OS sandboxing (`bwrap` on Linux, `sandbox-exec` on macOS) defaults to `auto` (with fail-closed `strict` mode supported).
+> **Note:** On npm 12+, git dependencies are disabled by default (`EALLOWGIT`), so pass `--allow-git=all` until `@grantbound/core` is published to npm. If you run `npm run build:all` or `npm run bundle:cli` on npm 12+, also approve `esbuild` install scripts (`npm install-scripts approve esbuild`). OS sandboxing (`bwrap` on Linux, `sandbox-exec` on macOS) defaults to `auto` (with fail-closed `strict` mode supported).
 
 ### Standalone Packaging Scripts
 
