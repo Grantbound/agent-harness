@@ -20,12 +20,14 @@ import type {
   HealthDto,
   InstructionsSnapshotDto,
   MemorySnapshotDto,
+  MessageAttachmentDto,
   NavSection,
   PendingApproval,
   PolicyCatalogEntryDto,
   PolicyDto,
   PreparedActionDto,
   ProviderKind,
+  QueuedMessageDto,
   ReceiptChainVerificationDto,
   ReceiptDto,
   ResourceDto,
@@ -46,6 +48,7 @@ import type {
 
 const EMPTY_RECENT_WORKSPACES: string[] = [];
 const EMPTY_MODELS: ConfiguredModelDto[] = [];
+const EMPTY_QUEUED: QueuedMessageDto[] = [];
 
 export function App() {
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
@@ -87,6 +90,7 @@ export function App() {
   const [streamingText, setStreamingText] = useState('');
   const [streamingReasoning, setStreamingReasoning] = useState('');
   const [runningSessions, setRunningSessions] = useState<Set<string>>(() => new Set());
+  const [queuedBySession, setQueuedBySession] = useState<Record<string, QueuedMessageDto[]>>({});
 
   // Grantbound state
   const [coderView, setCoderView] = useState<AuthorizedViewDto | null>(null);
@@ -447,6 +451,10 @@ export function App() {
         }
       }
       setFeed(eventsToFeed(detail.events, mergedReversible));
+      setQueuedBySession(prev => ({
+        ...prev,
+        [sessionId]: Array.isArray(detail.queuedMessages) ? detail.queuedMessages : [],
+      }));
       if (!options?.preserveNav) {
         setNav('chat');
       }
@@ -479,6 +487,7 @@ export function App() {
       setStreamingText('');
       setStreamingReasoning('');
       setRunningSessions(new Set());
+      setQueuedBySession({});
       setApprovals([]);
       setViews([]);
       setGlobalError(null);
@@ -642,6 +651,32 @@ export function App() {
           if (msg.sessionId === currentSid && msg.mode) {
             setChatMode(msg.mode as ApprovalMode);
           }
+          if (msg.sessionId === currentSid && msg.fromQueueId) {
+            const drainedPrompt = typeof msg.prompt === 'string' ? msg.prompt : '';
+            const drainedAttachments = Array.isArray(msg.attachments) ? (msg.attachments as MessageAttachmentDto[]) : undefined;
+            if (drainedPrompt || (drainedAttachments && drainedAttachments.length > 0)) {
+              setFeed(prev => {
+                if (prev.some(item => item.id === `q-u-${msg.fromQueueId}`)) return prev;
+                return [
+                  ...prev,
+                  {
+                    id: `q-u-${msg.fromQueueId}`,
+                    kind: 'user',
+                    text: drainedPrompt,
+                    ...(drainedAttachments && drainedAttachments.length > 0 ? { attachments: drainedAttachments } : {}),
+                    ...(typeof msg.modelId === 'string' ? { modelId: msg.modelId } : {}),
+                    ...(typeof msg.modelLabel === 'string' ? { modelLabel: msg.modelLabel } : {}),
+                    ...(typeof msg.thinkingLevel === 'string' ? { thinkingLevel: msg.thinkingLevel as ThinkingLevel } : {}),
+                  },
+                ];
+              });
+            }
+          }
+        } else if (msg.type === 'queue_updated' && msg.sessionId) {
+          setQueuedBySession(prev => ({
+            ...prev,
+            [msg.sessionId]: Array.isArray(msg.queue) ? (msg.queue as QueuedMessageDto[]) : [],
+          }));
         } else if (msg.type === 'text_delta' && msg.sessionId === currentSid) {
           streamingTextRef.current += msg.text;
           pendingTextDelta += msg.text;
@@ -973,7 +1008,11 @@ export function App() {
 
   const handleSendPrompt = async (
     trimmed: string,
-    options?: { modelId?: string; thinkingLevel?: ThinkingLevel },
+    options?: {
+      modelId?: string;
+      thinkingLevel?: ThinkingLevel;
+      attachments?: MessageAttachmentDto[];
+    },
   ) => {
     userInteractedRef.current = true;
     setGlobalError(null);
@@ -981,6 +1020,9 @@ export function App() {
     const chosenModelId = options?.modelId ?? (selectedModelId || settings?.defaultModelId || undefined);
     const chosenThinking: ThinkingLevel = options?.thinkingLevel ?? selectedThinkingLevel;
     const chosenModelObj = (settings?.models ?? EMPTY_MODELS).find(m => m.id === chosenModelId);
+    const chosenAttachments = options?.attachments ?? [];
+    const attachmentIds = chosenAttachments.map(a => a.id);
+    const titleSeed = trimmed.replace(/\s+/g, ' ').slice(0, 72) || chosenAttachments.map(a => a.name).join(', ').slice(0, 72) || 'Attached files';
     let targetSessionId = activeSessionId;
     let appendedUserBubble = false;
 
@@ -990,15 +1032,57 @@ export function App() {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
-            title: trimmed.replace(/\s+/g, ' ').slice(0, 72),
+            title: titleSeed,
             approvalMode: effectiveMode,
           }),
         });
         targetSessionId = created.session.runId;
         activeSessionRef.current = targetSessionId;
         setActiveSessionId(targetSessionId);
-        setSessionTitle(trimmed.replace(/\s+/g, ' ').slice(0, 72));
+        setSessionTitle(titleSeed);
         setChatMode(created.session.approvalMode ?? effectiveMode);
+      }
+
+      const alreadyRunning = runningSessions.has(targetSessionId);
+      if (alreadyRunning) {
+        const res = await apiJson<{
+          sessionId: string;
+          queued?: boolean;
+          queue?: QueuedMessageDto[];
+        }>(`/api/sessions/${encodeURIComponent(targetSessionId)}/message`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            prompt: trimmed,
+            ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
+            approvalMode: effectiveMode,
+            ...(chosenModelId ? { modelId: chosenModelId } : {}),
+            thinkingLevel: chosenThinking,
+            queue: true,
+          }),
+        });
+        if (res.queued) {
+          if (Array.isArray(res.queue)) {
+            setQueuedBySession(prev => ({ ...prev, [targetSessionId!]: res.queue! }));
+          }
+          return;
+        }
+        // Race: the active run finished just before our request reached the server, so it started immediately
+        setFeed(prev => [
+          ...prev,
+          {
+            id: `u-${Date.now()}`,
+            kind: 'user',
+            text: trimmed,
+            ...(chosenAttachments.length > 0 ? { attachments: chosenAttachments } : {}),
+            ...(chosenModelId ? { modelId: chosenModelId } : {}),
+            ...(chosenModelObj?.label ? { modelLabel: chosenModelObj.label } : {}),
+            thinkingLevel: chosenThinking,
+          },
+        ]);
+        setRunningSessions(prev => new Set(prev).add(targetSessionId!));
+        void refreshRuntimeState(true, targetSessionId);
+        return;
       }
 
       setFeed(prev => [
@@ -1007,6 +1091,7 @@ export function App() {
           id: `u-${Date.now()}`,
           kind: 'user',
           text: trimmed,
+          ...(chosenAttachments.length > 0 ? { attachments: chosenAttachments } : {}),
           ...(chosenModelId ? { modelId: chosenModelId } : {}),
           ...(chosenModelObj?.label ? { modelLabel: chosenModelObj.label } : {}),
           thinkingLevel: chosenThinking,
@@ -1015,19 +1100,28 @@ export function App() {
       appendedUserBubble = true;
       setRunningSessions(prev => new Set(prev).add(targetSessionId!));
 
-      await apiJson(`/api/sessions/${encodeURIComponent(targetSessionId)}/message`, {
+      const res = await apiJson<{
+        sessionId: string;
+        queued?: boolean;
+        queue?: QueuedMessageDto[];
+      }>(`/api/sessions/${encodeURIComponent(targetSessionId)}/message`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           prompt: trimmed,
+          ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
           approvalMode: effectiveMode,
           ...(chosenModelId ? { modelId: chosenModelId } : {}),
           thinkingLevel: chosenThinking,
+          queue: true,
         }),
       });
+      if (res.queued && Array.isArray(res.queue)) {
+        setQueuedBySession(prev => ({ ...prev, [targetSessionId!]: res.queue! }));
+      }
       void refreshRuntimeState(true, targetSessionId);
     } catch (err) {
-      if (targetSessionId) {
+      if (targetSessionId && appendedUserBubble) {
         setRunningSessions(prev => {
           const next = new Set(prev);
           next.delete(targetSessionId!);
@@ -1043,6 +1137,36 @@ export function App() {
       if (!appendedUserBubble) {
         throw err;
       }
+    }
+  };
+
+  const handleRemoveQueuedMessage = async (queueId: string) => {
+    if (!activeSessionId) return;
+    try {
+      const res = await apiJson<{ queue?: QueuedMessageDto[] }>(
+        `/api/sessions/${encodeURIComponent(activeSessionId)}/queue/${encodeURIComponent(queueId)}`,
+        { method: 'DELETE' },
+      );
+      if (Array.isArray(res.queue)) {
+        setQueuedBySession(prev => ({ ...prev, [activeSessionId]: res.queue! }));
+      }
+    } catch (err) {
+      reportError(err, 'Failed to remove queued message');
+    }
+  };
+
+  const handleSendQueuedNow = async (queueId: string) => {
+    if (!activeSessionId) return;
+    try {
+      const res = await apiJson<{ queue?: QueuedMessageDto[] }>(
+        `/api/sessions/${encodeURIComponent(activeSessionId)}/queue/${encodeURIComponent(queueId)}/send-now`,
+        { method: 'POST' },
+      );
+      if (Array.isArray(res.queue)) {
+        setQueuedBySession(prev => ({ ...prev, [activeSessionId]: res.queue! }));
+      }
+    } catch (err) {
+      reportError(err, 'Failed to send queued message now');
     }
   };
 
@@ -1309,9 +1433,14 @@ export function App() {
     return apiJson<{ dir: string; entries: WorkspaceFileEntryDto[] }>(`/api/workspace/files${query}`);
   }, []);
 
-  const handleReadWorkspaceFile = useCallback(async (relPath: string): Promise<WorkspaceFileContentDto> => {
-    return apiJson<WorkspaceFileContentDto>(`/api/workspace/file?path=${encodeURIComponent(relPath)}`);
-  }, []);
+  const handleReadWorkspaceFile = useCallback(
+    async (relPath: string, options?: { resolveBasename?: boolean }): Promise<WorkspaceFileContentDto> => {
+      const qs = new URLSearchParams({ path: relPath, allowBinary: '1' });
+      if (options?.resolveBasename) qs.set('resolve', '1');
+      return apiJson<WorkspaceFileContentDto>(`/api/workspace/file?${qs.toString()}`);
+    },
+    [],
+  );
 
   const handleRefreshSettings = useCallback(async () => {
     const cfg = await apiJson<StudioSettingsDto>('/api/config').catch(() => null);
@@ -1814,7 +1943,10 @@ export function App() {
             receipts={receipts}
             sessionReceipts={sessionReceipts}
             sessionUsage={activeSessionId ? sessionUsage[activeSessionId] : undefined}
+            queuedMessages={activeSessionId ? (queuedBySession[activeSessionId] ?? EMPTY_QUEUED) : EMPTY_QUEUED}
             onSendPrompt={handleSendPrompt}
+            onRemoveQueuedMessage={handleRemoveQueuedMessage}
+            onSendQueuedNow={handleSendQueuedNow}
             onCancelRun={handleCancelRun}
             onChangeChatMode={handleChangeChatMode}
             onRenameChat={title => (activeSessionId ? handleRenameSession(activeSessionId, title) : Promise.resolve())}

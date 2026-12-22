@@ -682,4 +682,120 @@ test('Studio GUI renders multi-model profile list in Settings and per-message mo
   assert.match(settingsHtml, /Default Thinking Level for this Model/);
 });
 
+test('MarkdownContent turns mentioned filenames into clickable artifact links without false positives', () => {
+  const realAgentMessage = [
+    'Done — diarized transcript created.',
+    '',
+    'The workspace already had a complete timestamped, speaker-labelled transcript (elizbeth-bunn-call_eng.txt, 28:51, Speaker 0/1). I validated it against the MP3 and normalized it with names:',
+    '',
+    'Outputs:',
+    '',
+    'elizbeth-bunn-call_transcript_diarized.md — 204 merged speaker turns (readable)',
+    'elizbeth-bunn-call_transcript_diarized.srt — 256 cues, named speakers (verified sequential, last cue ends 00:28:51,128)',
+    'elizbeth-bunn-call_transcript_diarized.txt — segment-level, named speakers',
+    'Generator: transcribe_diarize.py (re-runnable).',
+    '',
+    'Built with Node.js, contact dev@example.com or visit https://example.com/docs/readme.md.',
+  ].join('\n');
 
+  const html = renderToStaticMarkup(
+    React.createElement(MarkdownContent, {
+      text: realAgentMessage,
+      onOpenFile: () => {},
+    }),
+  );
+
+  // All 5 workspace files are clickable artifact links
+  assert.match(html, /data-file-path="elizbeth-bunn-call_eng\.txt"/);
+  assert.match(html, /data-file-path="elizbeth-bunn-call_transcript_diarized\.md"/);
+  assert.match(html, /data-file-path="elizbeth-bunn-call_transcript_diarized\.srt"/);
+  assert.match(html, /data-file-path="elizbeth-bunn-call_transcript_diarized\.txt"/);
+  assert.match(html, /data-file-path="transcribe_diarize\.py"/);
+
+  // Non-file brands, emails, and external URLs must NOT become workspace file links
+  assert.doesNotMatch(html, /data-file-path="Node\.js"/i);
+  assert.doesNotMatch(html, /data-file-path="example\.com"/i);
+  assert.doesNotMatch(html, /data-file-path="readme\.md"/i);
+});
+
+test('ChatView renders message attachments, attach button, clickable file links, and live queued messages tray while running', () => {
+  const html = renderToStaticMarkup(
+    React.createElement(ChatView, {
+      workspaceName: 'transcripts',
+      sessionId: 'sess-q',
+      sessionTitle: 'Diarize Call',
+      chatMode: 'ask',
+      allowlistCount: 0,
+      modelLabel: 'claude-sonnet',
+      modelConfigured: true,
+      isRunning: true,
+      feed: [
+        {
+          id: 'u1',
+          kind: 'user',
+          text: 'Please transcribe this audio and check the screenshot',
+          attachments: [
+            { id: 'att-1', name: 'call_notes.md', mimeType: 'text/markdown', sizeBytes: 2048, kind: 'text' },
+            { id: 'att-2', name: 'waveform.png', mimeType: 'image/png', sizeBytes: 12000, kind: 'image' },
+          ],
+        },
+        {
+          id: 'a1',
+          kind: 'assistant',
+          text: 'Created elizbeth-bunn-call_transcript_diarized.md and transcribe_diarize.py.',
+        },
+      ],
+      queuedMessages: [
+        {
+          id: 'q-1',
+          prompt: 'Now generate an executive summary',
+          createdAt: '2026-12-22T00:00:00Z',
+          thinkingLevel: 'high',
+          attachments: [
+            { id: 'att-3', name: 'template.md', mimeType: 'text/markdown', sizeBytes: 512, kind: 'text' },
+          ],
+        },
+      ],
+      streamingText: '',
+      streamingReasoning: '',
+      approvals: [],
+      views: [],
+      humanView: null,
+      receipts: [],
+      sessionReceipts: [],
+      onSendPrompt: async () => {},
+      onRemoveQueuedMessage: async () => {},
+      onSendQueuedNow: async () => {},
+      onCancelRun: async () => {},
+      onChangeChatMode: async () => {},
+      onRenameChat: async () => {},
+      onResolveApproval: async () => {},
+      onReverseReceipt: async () => {},
+      onRunViewAction: async () => {},
+      onReadWorkspaceFile: async p => ({ path: p, content: '# Hi', sizeBytes: 4, truncated: false, kind: 'markdown' }),
+      onOpenAllowlistSettings: () => {},
+      onOpenModelSettings: () => {},
+      onOpenVoiceSettings: () => {},
+    }),
+  );
+
+  // User attachments (chip + image thumbnail)
+  assert.match(html, /call_notes\.md/);
+  assert.match(html, /waveform\.png/);
+  assert.match(html, /\/api\/attachments\/att-2/);
+
+  // Assistant file hyperlinks
+  assert.match(html, /data-file-path="elizbeth-bunn-call_transcript_diarized\.md"/);
+  assert.match(html, /data-file-path="transcribe_diarize\.py"/);
+
+  // Attach button + dual Stop + Queue buttons while running
+  assert.match(html, /aria-label="Attach files"/);
+  assert.match(html, /aria-label="Stop run"/);
+  assert.match(html, /aria-label="Queue message"/);
+
+  // Queued messages tray with Send now + Remove controls
+  assert.match(html, /aria-label="Queued messages"/);
+  assert.match(html, /Now generate an executive summary/);
+  assert.match(html, /Send now/);
+  assert.match(html, /aria-label="Remove queued message"/);
+});

@@ -175,6 +175,12 @@ export async function runAgentLoop(options: {
   atifWriter?: AtifTrajectoryWriter;
   /** Optional model & thinking metadata stamped onto persisted user/assistant session events. */
   modelMeta?: { modelId?: string; modelLabel?: string; thinkingLevel?: string };
+  /** Optional structured attachment metadata persisted on the user SessionEvent. */
+  userAttachments?: import('./context.js').MessageAttachment[];
+  /** Optional inline raster images sent natively to multimodal providers on this user turn. */
+  userImages?: import('./context.js').ChatMessageImage[];
+  /** Optional augmented prompt passed to the model (e.g. with attached file context) while keeping persisted SessionEvent.text clean. */
+  userPromptForModel?: string;
 }): Promise<LoopResult & { messages?: ChatMessage[] }> {
   const {
     grantbound,
@@ -203,6 +209,9 @@ export async function runAgentLoop(options: {
     contextWindow,
     atifWriter,
     modelMeta,
+    userAttachments,
+    userImages,
+    userPromptForModel,
   } = options;
 
   const resolveContext = (): Record<string, unknown> => {
@@ -306,11 +315,20 @@ export async function runAgentLoop(options: {
       return tok;
     };
 
+    const effectiveUserText = userPromptForModel ?? goal;
+    const hasUserTurn = Boolean(effectiveUserText || (userImages && userImages.length > 0) || (userAttachments && userAttachments.length > 0));
+    const userMessage: ChatMessage | undefined = hasUserTurn
+      ? {
+          role: 'user',
+          content: effectiveUserText || 'Please inspect the attached file(s).',
+          ...(userImages && userImages.length > 0 ? { images: userImages } : {}),
+        }
+      : undefined;
     const messages: ChatMessage[] = options.initialMessages
-      ? [...options.initialMessages, ...(goal ? [{ role: 'user' as const, content: goal }] : [])]
+      ? [...options.initialMessages, ...(userMessage ? [userMessage] : [])]
       : [
           { role: 'system', content: buildSystemPrompt(state, workspace.root, goal, { isSubagent: coder.id.startsWith('agent:sub:') }) },
-          { role: 'user', content: goal },
+          userMessage ?? { role: 'user', content: goal },
         ];
     const sessionModelFields = modelMeta
       ? {
@@ -319,9 +337,15 @@ export async function runAgentLoop(options: {
           ...(modelMeta.thinkingLevel ? { thinkingLevel: modelMeta.thinkingLevel } : {}),
         }
       : {};
-    if (goal) {
-      await session.append({ kind: 'user', at: nowIso(), text: goal, ...sessionModelFields });
-      atifWriter?.recordUser(goal);
+    if (goal || (userAttachments && userAttachments.length > 0)) {
+      await session.append({
+        kind: 'user',
+        at: nowIso(),
+        text: goal,
+        ...(userAttachments && userAttachments.length > 0 ? { attachments: userAttachments } : {}),
+        ...sessionModelFields,
+      });
+      atifWriter?.recordUser(effectiveUserText || goal);
       if (atifWriter) await atifWriter.flush().catch(() => {});
     }
 

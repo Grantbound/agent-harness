@@ -20,34 +20,137 @@ function findMatchingParen(text: string, openIdx: number): number {
   return -1;
 }
 
-export function renderInline(text: string): React.ReactNode[] {
+const LINKABLE_FILE_EXTENSIONS = new Set([
+  'md', 'markdown', 'mdx', 'txt', 'srt', 'vtt', 'csv', 'tsv', 'json', 'jsonl', 'yaml', 'yml', 'toml',
+  'py', 'ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'rb', 'go', 'rs', 'java', 'kt', 'swift', 'php',
+  'c', 'cc', 'cpp', 'h', 'hpp', 'cs', 'r', 'ipynb', 'sh', 'bash', 'zsh', 'sql', 'graphql', 'proto', 'prisma',
+  'html', 'htm', 'css', 'scss', 'less', 'vue', 'svelte', 'astro', 'xml', 'svg',
+  'png', 'jpg', 'jpeg', 'webp', 'gif', 'pdf', 'mp3', 'wav', 'm4a', 'ogg', 'flac', 'mp4',
+  'log', 'ini', 'cfg', 'conf', 'env', 'diff', 'patch', 'tf', 'docx', 'xlsx', 'pptx', 'zip', 'tar', 'gz',
+]);
+
+const NON_FILE_BRAND_NAMES = new Set([
+  'node.js', 'next.js', 'nuxt.js', 'vue.js', 'react.js', 'express.js', 'three.js', 'd3.js',
+  'chart.js', 'alpine.js', 'solid.js', 'svelte.js', 'ember.js', 'backbone.js', 'angular.js',
+  'p5.js', 'pixi.js', 'anime.js', 'moment.js', 'day.js', 'lodash.js', 'underscore.js',
+  'require.js', 'system.js', 'reveal.js', 'pdf.js', 'prism.js', 'highlight.js',
+]);
+
+export function normalizeFileLinkCandidate(raw: string): string | null {
+  const trimmed = raw.trim().replace(/^["'(<[{]+/, '').replace(/[>"')\]}.,;:!?]+$/, '');
+  if (!trimmed || trimmed.length > 260) return null;
+  if (/^(?:https?:|mailto:|javascript:|data:|tel:|#)/i.test(trimmed)) return null;
+  if (trimmed.includes('@') || trimmed.includes('://') || trimmed.includes('..') || /\s/.test(trimmed)) return null;
+  const cleaned = trimmed
+    .replace(/^file:\/\//i, '')
+    .replace(/#L\d+(?:-L?\d+)?$/i, '')
+    .replace(/:\d+(?:-\d+)?(?::\d+)?$/, '')
+    .replace(/^\.\//, '');
+  if (!cleaned || cleaned.startsWith('/') || cleaned.startsWith('.harness/') || cleaned.startsWith('.git/')) {
+    return null;
+  }
+  const lower = cleaned.toLowerCase();
+  if (NON_FILE_BRAND_NAMES.has(lower)) return null;
+  const lastSegment = cleaned.split('/').pop() ?? '';
+  const dotIdx = lastSegment.lastIndexOf('.');
+  if (dotIdx <= 0 || dotIdx === lastSegment.length - 1) return null;
+  const stem = lastSegment.slice(0, dotIdx);
+  const ext = lastSegment.slice(dotIdx + 1).toLowerCase();
+  if (!LINKABLE_FILE_EXTENSIONS.has(ext)) return null;
+  // Avoid matching numeric version strings like `1.2` or single-char prose abbreviations
+  if (/^\d+(?:\.\d+)*$/.test(stem)) return null;
+  if (stem.length < 2 && !cleaned.includes('/')) return null;
+  return cleaned;
+}
+
+function renderPlainTextSegment(
+  segment: string,
+  keyBase: () => number,
+  onOpenFile?: (filePath: string) => void,
+): React.ReactNode[] {
+  if (!onOpenFile || !segment) return [segment];
+  const out: React.ReactNode[] = [];
+  // Match URLs first (to leave untouched / non-file), or candidate relative paths/filenames
+  const pattern = /(https?:\/\/[^\s<>()]+|[a-zA-Z0-9._-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}|(?<![a-zA-Z0-9_@/:])(?:\.\/)?(?:[a-zA-Z0-9_.-]+\/)*[a-zA-Z0-9][a-zA-Z0-9._-]*\.[a-zA-Z0-9]{1,8}(?::\d+(?:-\d+)?)?(?![a-zA-Z0-9_/-]))/g;
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = pattern.exec(segment)) !== null) {
+    const token = m[0];
+    const start = m.index;
+    const end = start + token.length;
+    if (/^https?:\/\//i.test(token) || token.includes('@')) {
+      continue;
+    }
+    const candidate = normalizeFileLinkCandidate(token);
+    if (!candidate) continue;
+    if (start > last) {
+      out.push(segment.slice(last, start));
+    }
+    out.push(
+      <button
+        key={keyBase()}
+        type="button"
+        className="md-file-link"
+        data-file-path={candidate}
+        title={`Open ${candidate} in artifact / file viewer`}
+        onClick={() => onOpenFile(candidate)}
+      >
+        {token}
+      </button>,
+    );
+    last = end;
+  }
+  if (last === 0) return [segment];
+  if (last < segment.length) out.push(segment.slice(last));
+  return out;
+}
+
+export function renderInline(text: string, onOpenFile?: (filePath: string) => void): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
   const tokenRegex = /(`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|\*[^*]+\*|\[([^\]]+)\]\()/g;
   let cursor = 0;
   let key = 0;
+  const nextKey = () => key++;
 
   while (cursor < text.length) {
     tokenRegex.lastIndex = cursor;
     const match = tokenRegex.exec(text);
     if (!match) {
-      nodes.push(text.slice(cursor));
+      nodes.push(...renderPlainTextSegment(text.slice(cursor), nextKey, onOpenFile));
       break;
     }
     if (match.index > cursor) {
-      nodes.push(text.slice(cursor, match.index));
+      nodes.push(...renderPlainTextSegment(text.slice(cursor, match.index), nextKey, onOpenFile));
     }
     const token = match[0];
     if (token.startsWith('`')) {
-      nodes.push(<code key={key++} className="inline-code">{token.slice(1, -1)}</code>);
+      const inner = token.slice(1, -1);
+      const fileCandidate = onOpenFile ? normalizeFileLinkCandidate(inner) : null;
+      if (fileCandidate && onOpenFile) {
+        nodes.push(
+          <button
+            key={nextKey()}
+            type="button"
+            className="md-file-link is-code"
+            data-file-path={fileCandidate}
+            title={`Open ${fileCandidate} in artifact / file viewer`}
+            onClick={() => onOpenFile(fileCandidate)}
+          >
+            <code className="inline-code">{inner}</code>
+          </button>,
+        );
+      } else {
+        nodes.push(<code key={nextKey()} className="inline-code">{inner}</code>);
+      }
       cursor = match.index + token.length;
     } else if (token.startsWith('**')) {
-      nodes.push(<strong key={key++}>{token.slice(2, -2)}</strong>);
+      nodes.push(<strong key={nextKey()}>{renderInline(token.slice(2, -2), onOpenFile)}</strong>);
       cursor = match.index + token.length;
     } else if (token.startsWith('~~')) {
-      nodes.push(<del key={key++}>{token.slice(2, -2)}</del>);
+      nodes.push(<del key={nextKey()}>{renderInline(token.slice(2, -2), onOpenFile)}</del>);
       cursor = match.index + token.length;
     } else if (token.startsWith('*')) {
-      nodes.push(<em key={key++}>{token.slice(1, -1)}</em>);
+      nodes.push(<em key={nextKey()}>{renderInline(token.slice(1, -1), onOpenFile)}</em>);
       cursor = match.index + token.length;
     } else if (match[2] !== undefined) {
       const openParenIdx = match.index + token.length - 1;
@@ -55,11 +158,31 @@ export function renderInline(text: string): React.ReactNode[] {
       const url = closeParenIdx > openParenIdx ? text.slice(openParenIdx + 1, closeParenIdx) : '';
       if (url && /^https?:\/\//i.test(url)) {
         nodes.push(
-          <a key={key++} href={url} target="_blank" rel="noreferrer" className="md-link">
+          <a key={nextKey()} href={url} target="_blank" rel="noreferrer" className="md-link">
             {match[2]}
           </a>,
         );
         cursor = closeParenIdx + 1;
+      } else if (url && onOpenFile) {
+        const fileCandidate = normalizeFileLinkCandidate(url);
+        if (fileCandidate) {
+          nodes.push(
+            <button
+              key={nextKey()}
+              type="button"
+              className="md-file-link"
+              data-file-path={fileCandidate}
+              title={`Open ${fileCandidate} in artifact / file viewer`}
+              onClick={() => onOpenFile(fileCandidate)}
+            >
+              {match[2]}
+            </button>,
+          );
+          cursor = closeParenIdx + 1;
+        } else {
+          nodes.push(token);
+          cursor = match.index + token.length;
+        }
       } else {
         nodes.push(token);
         cursor = match.index + token.length;
@@ -140,7 +263,15 @@ function isBlockStarter(line: string, nextLine?: string): boolean {
 
 const MAX_BLOCKQUOTE_DEPTH = 16;
 
-export const MarkdownContent = React.memo(function MarkdownContent({ text, depth = 0 }: { text: string; depth?: number }) {
+export const MarkdownContent = React.memo(function MarkdownContent({
+  text,
+  depth = 0,
+  onOpenFile,
+}: {
+  text: string;
+  depth?: number;
+  onOpenFile?: (filePath: string) => void;
+}) {
   const blocks: React.ReactNode[] = [];
   const lines = text.split('\n');
   let i = 0;
@@ -180,7 +311,7 @@ export const MarkdownContent = React.memo(function MarkdownContent({ text, depth
     const hMatch = line.match(/^(#{1,6})\s+(.+)$/);
     if (hMatch) {
       const level = hMatch[1]!.length;
-      const content = renderInline(hMatch[2]!);
+      const content = renderInline(hMatch[2]!, onOpenFile);
       if (level === 1) blocks.push(<h3 key={key++} className="md-h1">{content}</h3>);
       else if (level === 2) blocks.push(<h4 key={key++} className="md-h2">{content}</h4>);
       else if (level === 3) blocks.push(<h5 key={key++} className="md-h3">{content}</h5>);
@@ -204,7 +335,7 @@ export const MarkdownContent = React.memo(function MarkdownContent({ text, depth
             <thead>
               <tr>
                 {headers.map((h, hIdx) => (
-                  <th key={hIdx}>{renderInline(h)}</th>
+                  <th key={hIdx}>{renderInline(h, onOpenFile)}</th>
                 ))}
               </tr>
             </thead>
@@ -212,7 +343,7 @@ export const MarkdownContent = React.memo(function MarkdownContent({ text, depth
               {rows.map((row, rIdx) => (
                 <tr key={rIdx}>
                   {headers.map((_, cIdx) => (
-                    <td key={cIdx}>{renderInline(row[cIdx] ?? '')}</td>
+                    <td key={cIdx}>{renderInline(row[cIdx] ?? '', onOpenFile)}</td>
                   ))}
                 </tr>
               ))}
@@ -233,9 +364,9 @@ export const MarkdownContent = React.memo(function MarkdownContent({ text, depth
       blocks.push(
         <blockquote key={key++} className="md-blockquote">
           {depth < MAX_BLOCKQUOTE_DEPTH ? (
-            <MarkdownContent text={quoteLines.join('\n')} depth={depth + 1} />
+            <MarkdownContent text={quoteLines.join('\n')} depth={depth + 1} onOpenFile={onOpenFile} />
           ) : (
-            <p className="md-p">{renderInline(quoteLines.join('\n'))}</p>
+            <p className="md-p">{renderInline(quoteLines.join('\n'), onOpenFile)}</p>
           )}
         </blockquote>,
       );
@@ -248,10 +379,10 @@ export const MarkdownContent = React.memo(function MarkdownContent({ text, depth
       while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i]!)) {
         const rawLine = lines[i]!;
         const indentMatch = rawLine.match(/^(\s*)/);
-        const depth = Math.min(3, Math.floor((indentMatch?.[1]?.length ?? 0) / 2));
+        const indentDepth = Math.min(3, Math.floor((indentMatch?.[1]?.length ?? 0) / 2));
         items.push(
-          <li key={items.length} style={depth > 0 ? { marginLeft: `${depth * 18}px` } : undefined}>
-            {renderInline(rawLine.replace(/^\s*[-*+]\s+/, ''))}
+          <li key={items.length} style={indentDepth > 0 ? { marginLeft: `${indentDepth * 18}px` } : undefined}>
+            {renderInline(rawLine.replace(/^\s*[-*+]\s+/, ''), onOpenFile)}
           </li>,
         );
         i++;
@@ -266,10 +397,10 @@ export const MarkdownContent = React.memo(function MarkdownContent({ text, depth
       while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i]!)) {
         const rawLine = lines[i]!;
         const indentMatch = rawLine.match(/^(\s*)/);
-        const depth = Math.min(3, Math.floor((indentMatch?.[1]?.length ?? 0) / 2));
+        const indentDepth = Math.min(3, Math.floor((indentMatch?.[1]?.length ?? 0) / 2));
         items.push(
-          <li key={items.length} style={depth > 0 ? { marginLeft: `${depth * 18}px` } : undefined}>
-            {renderInline(rawLine.replace(/^\s*\d+\.\s+/, ''))}
+          <li key={items.length} style={indentDepth > 0 ? { marginLeft: `${indentDepth * 18}px` } : undefined}>
+            {renderInline(rawLine.replace(/^\s*\d+\.\s+/, ''), onOpenFile)}
           </li>,
         );
         i++;
@@ -288,7 +419,16 @@ export const MarkdownContent = React.memo(function MarkdownContent({ text, depth
       paraLines.push(lines[i]!);
       i++;
     }
-    blocks.push(<p key={key++} className="md-p">{renderInline(paraLines.join('\n'))}</p>);
+    blocks.push(
+      <p key={key++} className="md-p">
+        {paraLines.map((pl, idx) => (
+          <React.Fragment key={idx}>
+            {idx > 0 && <br />}
+            {renderInline(pl, onOpenFile)}
+          </React.Fragment>
+        ))}
+      </p>,
+    );
   }
 
   return <div className="md-body">{blocks}</div>;

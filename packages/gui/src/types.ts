@@ -218,10 +218,33 @@ export interface SessionSummaryDto {
   lastAt: string;
 }
 
+export interface MessageAttachmentDto {
+  id: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  kind: 'image' | 'text' | 'binary';
+  workspacePath?: string;
+  truncated?: boolean;
+}
+
+export interface QueuedMessageDto {
+  id: string;
+  sessionId: string;
+  prompt: string;
+  attachments?: MessageAttachmentDto[];
+  approvalMode?: ApprovalMode;
+  modelId?: string;
+  model?: string;
+  thinkingLevel?: ThinkingLevel;
+  queuedAt: string;
+}
+
 export interface SessionEventDto {
   kind: 'user' | 'assistant' | 'tool' | 'denied' | 'stop';
   at: string;
   text?: string;
+  attachments?: MessageAttachmentDto[];
   name?: string;
   input?: unknown;
   observation?: string;
@@ -239,6 +262,7 @@ export interface SessionDetailDto {
   approvalMode: ApprovalMode;
   hasCustomMode: boolean;
   events: SessionEventDto[];
+  queuedMessages?: QueuedMessageDto[];
   createdAt?: string;
   updatedAt?: string;
 }
@@ -462,11 +486,16 @@ export interface WorkspaceFileEntryDto {
   sizeBytes?: number;
 }
 
+export type WorkspaceFileKind = 'markdown' | 'csv' | 'code' | 'text' | 'image' | 'audio' | 'binary';
+
 export interface WorkspaceFileContentDto {
   path: string;
   content: string;
   sizeBytes: number;
   truncated: boolean;
+  mimeType?: string;
+  kind?: WorkspaceFileKind;
+  isBinary?: boolean;
 }
 
 export interface SkillContentDto {
@@ -505,6 +534,7 @@ export interface FeedItem {
   id: string;
   kind: 'user' | 'assistant' | 'tool' | 'error';
   text: string;
+  attachments?: MessageAttachmentDto[];
   reasoning?: string;
   at?: string;
   modelId?: string;

@@ -6,6 +6,7 @@ export function estimateTokens(messages: ChatMessage[]): number {
   let chars = 0;
   for (const m of messages) {
     chars += m.content.length;
+    if (m.images?.length) chars += m.images.length * 4000;
     if (m.reasoningContent) chars += m.reasoningContent.length;
     if (m.toolCalls) {
       for (const tc of m.toolCalls) {

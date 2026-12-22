@@ -1,9 +1,32 @@
 import { AGENTS_MD_BYTE_BUDGET, KEEP_LAST_FULL_OBSERVATIONS } from './constants.js';
 import { skillCatalogText, type HarnessState } from './harness-state.js';
 
+export interface MessageAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  kind: 'image' | 'text' | 'binary';
+  /** Workspace-relative path (e.g. `.grantbound-uploads/...`) staged for workspace tools. */
+  workspacePath?: string;
+  /** Optional bounded inline text preview/content for text/code attachments. */
+  textPreview?: string;
+  /** True when textPreview was truncated from a larger file. */
+  truncated?: boolean;
+}
+
+export interface ChatMessageImage {
+  mimeType: string;
+  /** Raw base64 payload (no data: prefix). */
+  base64: string;
+  name?: string;
+}
+
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
+  /** Optional inline raster images sent as native multimodal content blocks on user turns. */
+  images?: ChatMessageImage[];
   /** Model chain-of-thought reasoning preserved across tool-call turns (e.g. DeepSeek/GLM/Qwen reasoning_content). */
   reasoningContent?: string;
   toolCallId?: string;

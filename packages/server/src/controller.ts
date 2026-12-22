@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, open, readdir, readFile, realpath, rm, stat } from 'node:fs/promises';
-import { basename, join, relative, resolve } from 'node:path';
+import { chmod, lstat, mkdir, open, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { basename, extname, join, relative, resolve } from 'node:path';
 import {
   conditions,
   verifyReceiptChain,
@@ -77,6 +77,7 @@ import {
   type ApprovalRequest,
   type ApprovalResponse,
   type ChatMessage,
+  type ChatMessageImage,
   type CheckpointManagerOptions,
   type CheckpointPreflightResult,
   type ConfiguredModelSummary,
@@ -86,6 +87,7 @@ import {
   type LanguageModel,
   type LoopResult,
   type McpServerConfig,
+  type MessageAttachment,
   type ModelConfigOverrides,
   type ModelProfile,
   type ProviderKind,
@@ -107,8 +109,42 @@ import {
 
 export type StreamLoopResult = Omit<LoopResult, 'messages'> & { messages?: ChatMessage[] };
 
+export interface QueuedMessageDto {
+  id: string;
+  sessionId: string;
+  prompt: string;
+  attachments?: MessageAttachment[];
+  approvalMode?: ApprovalMode;
+  modelId?: string;
+  model?: string;
+  thinkingLevel?: ThinkingLevel;
+  queuedAt: string;
+}
+
+export type WorkspaceFileKind = 'markdown' | 'csv' | 'code' | 'text' | 'image' | 'audio' | 'binary';
+
+export interface WorkspaceFileReadResult {
+  path: string;
+  content: string;
+  sizeBytes: number;
+  truncated: boolean;
+  mimeType: string;
+  kind: WorkspaceFileKind;
+  isBinary: boolean;
+}
+
 export type HarnessStreamEvent =
-  | { type: 'session_started'; sessionId: string; mode: ApprovalMode; modelId?: string; modelLabel?: string; thinkingLevel?: ThinkingLevel }
+  | {
+      type: 'session_started';
+      sessionId: string;
+      mode: ApprovalMode;
+      modelId?: string;
+      modelLabel?: string;
+      thinkingLevel?: ThinkingLevel;
+      prompt?: string;
+      attachments?: MessageAttachment[];
+      fromQueueId?: string;
+    }
   | { type: 'text_delta'; sessionId: string; text: string }
   | { type: 'reasoning_delta'; sessionId: string; text: string }
   | { type: 'tool_start'; sessionId: string; callId: string; name: string; arguments: string }
@@ -119,6 +155,7 @@ export type HarnessStreamEvent =
   | { type: 'view_emitted'; view: AgentGeneratedView }
   | { type: 'view_dismissed'; viewId: string }
   | { type: 'view_invalidated'; event: ViewInvalidationEvent }
+  | { type: 'queue_updated'; sessionId: string; queue: QueuedMessageDto[] }
   | { type: 'run_finished'; sessionId: string; result: StreamLoopResult; modelId?: string; modelLabel?: string; thinkingLevel?: ThinkingLevel }
   | { type: 'workspace_changed'; workspace: string; workspaceName: string; mode: ApprovalMode }
   | { type: 'error'; sessionId?: string; message: string };
@@ -167,6 +204,7 @@ export interface SessionDetailDto {
   approvalMode: ApprovalMode;
   hasCustomMode: boolean;
   events: unknown[];
+  queuedMessages?: QueuedMessageDto[];
   createdAt?: string;
   updatedAt?: string;
 }
@@ -371,6 +409,109 @@ function parseAllowlistPolicy(policy: Policy): AllowlistRuleDto | null {
   };
 }
 
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024; // 10 MiB per attachment
+const MAX_ATTACHMENTS_PER_MESSAGE = 8;
+const MAX_ATTACHMENT_INLINE_TEXT_BYTES = 48 * 1024;
+const MAX_MESSAGE_INLINE_TEXT_BYTES = 128 * 1024;
+const MAX_RAW_WORKSPACE_FILE_BYTES = 25 * 1024 * 1024; // 25 MiB cap for raw download/preview
+const ATTACHMENT_ID_REGEX = /^att_[a-f0-9-]{8,64}$/;
+const SAFE_RASTER_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+const MARKDOWN_EXTS = new Set(['.md', '.markdown', '.mdx']);
+const CSV_EXTS = new Set(['.csv', '.tsv']);
+const AUDIO_EXTS = new Set(['.mp3', '.wav', '.m4a', '.ogg', '.flac', '.aac']);
+const CODE_EXTS = new Set([
+  '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.py', '.rb', '.go', '.rs', '.java', '.kt', '.swift',
+  '.c', '.cc', '.cpp', '.h', '.hpp', '.cs', '.php', '.sh', '.bash', '.zsh', '.sql', '.json', '.jsonl',
+  '.yaml', '.yml', '.toml', '.xml', '.html', '.htm', '.css', '.scss', '.less', '.vue', '.svelte',
+  '.astro', '.graphql', '.proto', '.prisma', '.tf', '.dockerfile', '.ini', '.conf', '.cfg', '.diff', '.patch',
+]);
+const EXT_TO_MIME: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.m4a': 'audio/mp4',
+  '.ogg': 'audio/ogg',
+  '.flac': 'audio/flac',
+  '.pdf': 'application/pdf',
+  '.md': 'text/markdown; charset=utf-8',
+  '.markdown': 'text/markdown; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.srt': 'text/plain; charset=utf-8',
+  '.vtt': 'text/vtt; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8',
+  '.tsv': 'text/tab-separated-values; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.jsonl': 'application/x-ndjson; charset=utf-8',
+  '.yaml': 'text/yaml; charset=utf-8',
+  '.yml': 'text/yaml; charset=utf-8',
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.ts': 'text/typescript; charset=utf-8',
+  '.tsx': 'text/tsx; charset=utf-8',
+  '.py': 'text/x-python; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
+  '.zip': 'application/zip',
+};
+
+function detectRasterImageMime(buf: Buffer): string | undefined {
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) {
+    return 'image/png';
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (buf.length >= 6 && (buf.subarray(0, 6).toString('ascii') === 'GIF87a' || buf.subarray(0, 6).toString('ascii') === 'GIF89a')) {
+    return 'image/gif';
+  }
+  if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
+    return 'image/webp';
+  }
+  return undefined;
+}
+
+function sanitizeAttachmentName(raw: string): string {
+  const base = basename(String(raw ?? '').replace(/\\/g, '/').replace(/\0/g, '').trim());
+  const cleaned = base
+    .replace(/[^a-zA-Z0-9._ -]/g, '_')
+    .replace(/\s+/g, '_')
+    .replace(/^\.+/, '')
+    .slice(0, 120);
+  return cleaned || 'attachment.bin';
+}
+
+function inferMimeForPath(relPath: string, fallbackMime?: string): string {
+  const ext = extname(relPath).toLowerCase();
+  if (ext && EXT_TO_MIME[ext]) return EXT_TO_MIME[ext]!;
+  if (fallbackMime && /^[a-zA-Z0-9.+-]+\/[a-zA-Z0-9.+-]+$/.test(fallbackMime.split(';')[0]?.trim() ?? '')) {
+    return fallbackMime.split(';')[0]!.trim().toLowerCase();
+  }
+  return 'application/octet-stream';
+}
+
+function classifyWorkspaceFileKind(relPath: string, isBinary: boolean, mimeType: string): WorkspaceFileKind {
+  const ext = extname(relPath).toLowerCase();
+  const baseMime = mimeType.split(';')[0]?.trim().toLowerCase() ?? '';
+  if (SAFE_RASTER_IMAGE_MIMES.has(baseMime)) return 'image';
+  if (AUDIO_EXTS.has(ext) || baseMime.startsWith('audio/')) return 'audio';
+  if (isBinary) return 'binary';
+  if (MARKDOWN_EXTS.has(ext)) return 'markdown';
+  if (CSV_EXTS.has(ext)) return 'csv';
+  if (CODE_EXTS.has(ext)) return 'code';
+  return 'text';
+}
+
+interface QueuedMessageRecord extends QueuedMessageDto {
+  attachmentIds?: string[];
+  maxTurns?: number;
+}
+
 /**
  * Transport-agnostic headless controller (shared seam for HTTP/SSE, MCP, TUI, and future ACP).
  */
@@ -387,6 +528,8 @@ export class HarnessSessionController {
   private readonly hasInjectedModel: boolean;
   private readonly pendingApprovals = new Map<string, PendingApproval>();
   private readonly activeControllers = new Map<string, AbortController>();
+  private readonly queuedMessages = new Map<string, QueuedMessageRecord[]>();
+  private readonly pendingImmediateDispatch = new Map<string, QueuedMessageRecord>();
   private readonly sessionModes = new Map<string, ApprovalMode>();
   private readonly connectorStatuses = new Map<string, ConnectorRuntimeStatus>();
   private readonly mountedConnectors = new Map<string, MountedRemote>();
@@ -1228,13 +1371,61 @@ export class HarnessSessionController {
     return { dir: canonicalDir, entries };
   }
 
-  async readWorkspaceFile(relPath: string): Promise<{ path: string; content: string; sizeBytes: number; truncated: boolean }> {
-    const clean = relPath.trim().replace(/^\/+/, '');
+  private async findWorkspaceFileByBasename(targetName: string): Promise<string | undefined> {
+    const cleanName = targetName.trim();
+    if (!cleanName || cleanName.includes('/') || cleanName.includes('\\') || cleanName === '.' || cleanName === '..') {
+      return undefined;
+    }
+    const maxDepth = 4;
+    const maxEntries = 1500;
+    let visited = 0;
+    const ignoredDirs = new Set(['.harness', '.git', 'node_modules', '.next', 'dist', 'build', '.venv', '__pycache__']);
+    const queue: Array<{ abs: string; rel: string; depth: number }> = [{ abs: this.workspace.root, rel: '', depth: 0 }];
+    while (queue.length > 0 && visited < maxEntries) {
+      const cur = queue.shift()!;
+      const entries = await readdir(cur.abs, { withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+        if (++visited > maxEntries) break;
+        if (entry.isSymbolicLink()) continue;
+        const nextRel = cur.rel ? `${cur.rel}/${entry.name}` : entry.name;
+        if (this.isInternalWorkspacePath(nextRel)) continue;
+        if (entry.isFile() && entry.name === cleanName) {
+          return nextRel;
+        }
+        if (entry.isDirectory() && cur.depth < maxDepth && !ignoredDirs.has(entry.name.toLowerCase())) {
+          queue.push({ abs: join(cur.abs, entry.name), rel: nextRel, depth: cur.depth + 1 });
+        }
+      }
+    }
+    return undefined;
+  }
+
+  private async resolveSafeWorkspaceFile(
+    relPath: string,
+    options?: { resolveBasename?: boolean },
+  ): Promise<{ abs: string; canonRel: string; sizeBytes: number }> {
+    let clean = relPath.trim().replace(/^\/+/, '').replace(/^\.\//, '');
     if (!clean || this.isInternalWorkspacePath(clean)) {
       throw new Error('WORKSPACE_INTERNAL_PATH_DENIED');
     }
-    await this.assertNoSymlinkInWorkspaceRelPath(clean);
-    const abs = await this.workspace.resolveExisting(clean);
+    let abs: string;
+    try {
+      await this.assertNoSymlinkInWorkspaceRelPath(clean);
+      abs = await this.workspace.resolveExisting(clean);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      const msg = err instanceof Error ? err.message : '';
+      const isMissing = code === 'ENOENT' || msg.includes('ENOENT');
+      if (isMissing && options?.resolveBasename && !clean.includes('/') && !clean.includes('\\')) {
+        const found = await this.findWorkspaceFileByBasename(clean);
+        if (!found) throw err;
+        clean = found;
+        await this.assertNoSymlinkInWorkspaceRelPath(clean);
+        abs = await this.workspace.resolveExisting(clean);
+      } else {
+        throw err;
+      }
+    }
     const canonRel = await this.workspaceRelativePath(abs);
     if (!canonRel || this.isInternalWorkspacePath(canonRel)) {
       throw new Error('WORKSPACE_INTERNAL_PATH_DENIED');
@@ -1243,8 +1434,16 @@ export class HarnessSessionController {
     if (!st.isFile()) {
       throw new Error('NOT_A_FILE');
     }
+    return { abs, canonRel, sizeBytes: st.size };
+  }
+
+  async readWorkspaceFile(
+    relPath: string,
+    options?: { resolveBasename?: boolean; allowBinary?: boolean },
+  ): Promise<WorkspaceFileReadResult> {
+    const { abs, canonRel, sizeBytes } = await this.resolveSafeWorkspaceFile(relPath, options);
     const maxBytes = 256 * 1024;
-    const toRead = Math.min(st.size, maxBytes + 1);
+    const toRead = Math.min(sizeBytes, maxBytes + 1);
     let raw: Buffer;
     if (toRead === 0) {
       raw = Buffer.alloc(0);
@@ -1263,16 +1462,231 @@ export class HarnessSessionController {
         await handle.close().catch(() => {});
       }
     }
-    const truncated = raw.length > maxBytes || st.size > maxBytes;
+    const truncated = raw.length > maxBytes || sizeBytes > maxBytes;
     const slice = raw.length > maxBytes ? raw.subarray(0, maxBytes) : raw;
-    if (slice.includes(0)) {
+    const detectedImgMime = detectRasterImageMime(slice);
+    const isBinary = Boolean(detectedImgMime) || slice.includes(0);
+    if (isBinary && !options?.allowBinary) {
       throw new Error('BINARY_FILE_NOT_SUPPORTED');
     }
+    const mimeType = detectedImgMime ?? inferMimeForPath(canonRel);
+    const kind = classifyWorkspaceFileKind(canonRel, isBinary, mimeType);
     return {
       path: canonRel,
-      content: slice.toString('utf8'),
-      sizeBytes: st.size,
-      truncated,
+      content: isBinary ? '' : slice.toString('utf8'),
+      sizeBytes,
+      truncated: isBinary ? false : truncated,
+      mimeType,
+      kind,
+      isBinary,
+    };
+  }
+
+  async readWorkspaceFileRaw(
+    relPath: string,
+    options?: { resolveBasename?: boolean },
+  ): Promise<{ path: string; name: string; mimeType: string; data: Buffer; isSafeInlineImage: boolean }> {
+    const { abs, canonRel, sizeBytes } = await this.resolveSafeWorkspaceFile(relPath, options);
+    if (sizeBytes > MAX_RAW_WORKSPACE_FILE_BYTES) {
+      throw new Error('FILE_TOO_LARGE');
+    }
+    const data = await readFile(abs);
+    const detectedImgMime = detectRasterImageMime(data);
+    const mimeType = detectedImgMime ?? inferMimeForPath(canonRel);
+    return {
+      path: canonRel,
+      name: basename(canonRel),
+      mimeType,
+      data,
+      isSafeInlineImage: Boolean(detectedImgMime && SAFE_RASTER_IMAGE_MIMES.has(detectedImgMime)),
+    };
+  }
+
+  // ---- Chat Message Attachments (.harness/attachments + .grantbound-uploads staging) ----
+
+  private attachmentsRoot(): string {
+    return join(this.workspace.root, '.harness', 'attachments');
+  }
+
+  private async stageAttachmentInWorkspace(safeName: string, data: Buffer): Promise<string | undefined> {
+    const uploadsRelDir = '.grantbound-uploads';
+    const uploadsAbsDir = join(this.workspace.root, uploadsRelDir);
+    const existingDir = await lstat(uploadsAbsDir).catch(() => undefined);
+    if (existingDir) {
+      if (existingDir.isSymbolicLink() || !existingDir.isDirectory()) {
+        throw new Error('UNSAFE_UPLOADS_DIR');
+      }
+    } else {
+      await mkdir(uploadsAbsDir, { recursive: true });
+    }
+    // Keep git working tree clean by ignoring staged uploads directory
+    const gitignorePath = join(uploadsAbsDir, '.gitignore');
+    const giStat = await lstat(gitignorePath).catch(() => undefined);
+    if (!giStat) {
+      await writeFile(gitignorePath, '*\n', 'utf8');
+    }
+    const ext = extname(safeName);
+    const stem = ext ? safeName.slice(0, -ext.length) : safeName;
+    let candidateName = safeName;
+    for (let attempt = 0; attempt < 50; attempt++) {
+      const candidatePath = join(uploadsAbsDir, candidateName);
+      const exists = await lstat(candidatePath).catch(() => undefined);
+      if (!exists) {
+        await writeFile(candidatePath, data);
+        return `${uploadsRelDir}/${candidateName}`;
+      }
+      candidateName = `${stem}-${attempt + 2}${ext}`;
+    }
+    const fallbackName = `${stem}-${randomUUID().slice(0, 8)}${ext}`;
+    await writeFile(join(uploadsAbsDir, fallbackName), data);
+    return `${uploadsRelDir}/${fallbackName}`;
+  }
+
+  async uploadAttachment(input: {
+    name: string;
+    mimeType?: string;
+    dataBase64: string;
+  }): Promise<MessageAttachment> {
+    if (typeof input.dataBase64 !== 'string' || !input.dataBase64.trim()) {
+      throw new Error('INVALID_ATTACHMENT: dataBase64 is required');
+    }
+    const cleanedB64 = input.dataBase64.replace(/^data:[^;]+;base64,/, '').replace(/\s+/g, '');
+    const data = Buffer.from(cleanedB64, 'base64');
+    if (data.length === 0) {
+      throw new Error('INVALID_ATTACHMENT: attachment is empty');
+    }
+    if (data.length > MAX_ATTACHMENT_BYTES) {
+      throw new Error(`ATTACHMENT_TOO_LARGE: max ${Math.round(MAX_ATTACHMENT_BYTES / (1024 * 1024))} MiB per file`);
+    }
+    const safeName = sanitizeAttachmentName(input.name);
+    const detectedImgMime = detectRasterImageMime(data);
+    const isRasterImage = Boolean(detectedImgMime && SAFE_RASTER_IMAGE_MIMES.has(detectedImgMime));
+    const hasNulByte = data.subarray(0, Math.min(data.length, 65536)).includes(0);
+    const inferredMime = detectedImgMime ?? inferMimeForPath(safeName, input.mimeType);
+    const baseMime = inferredMime.split(';')[0]?.trim().toLowerCase() ?? 'application/octet-stream';
+    const isTextLike =
+      !isRasterImage &&
+      !hasNulByte &&
+      (baseMime.startsWith('text/') ||
+        baseMime === 'application/json' ||
+        baseMime === 'application/x-ndjson' ||
+        baseMime === 'application/xml' ||
+        baseMime === 'image/svg+xml' ||
+        CODE_EXTS.has(extname(safeName).toLowerCase()) ||
+        MARKDOWN_EXTS.has(extname(safeName).toLowerCase()) ||
+        CSV_EXTS.has(extname(safeName).toLowerCase()) ||
+        extname(safeName).toLowerCase() === '.txt' ||
+        extname(safeName).toLowerCase() === '.srt' ||
+        extname(safeName).toLowerCase() === '.vtt' ||
+        extname(safeName).toLowerCase() === '.log');
+
+    const kind: MessageAttachment['kind'] = isRasterImage ? 'image' : isTextLike ? 'text' : 'binary';
+    let textPreview: string | undefined;
+    let truncated: boolean | undefined;
+    if (kind === 'text') {
+      const slice = data.length > MAX_ATTACHMENT_INLINE_TEXT_BYTES ? data.subarray(0, MAX_ATTACHMENT_INLINE_TEXT_BYTES) : data;
+      textPreview = slice.toString('utf8');
+      truncated = data.length > MAX_ATTACHMENT_INLINE_TEXT_BYTES;
+    }
+
+    const id = `att_${randomUUID()}`;
+    const workspacePath = await this.stageAttachmentInWorkspace(safeName, data).catch(() => undefined);
+    const meta: MessageAttachment = {
+      id,
+      name: safeName,
+      mimeType: isRasterImage ? detectedImgMime! : inferredMime,
+      sizeBytes: data.length,
+      kind,
+      ...(workspacePath ? { workspacePath } : {}),
+      ...(textPreview !== undefined ? { textPreview } : {}),
+      ...(truncated ? { truncated: true } : {}),
+    };
+
+    const dir = join(this.attachmentsRoot(), id);
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await writeFile(join(dir, 'data.bin'), data, { mode: 0o600 });
+    await writeFile(join(dir, 'meta.json'), `${JSON.stringify(meta, null, 2)}\n`, { mode: 0o600 });
+    await chmod(dir, 0o700).catch(() => {});
+    return meta;
+  }
+
+  async getAttachment(attachmentId: string): Promise<{ meta: MessageAttachment; data: Buffer; isSafeInlineImage: boolean } | undefined> {
+    if (!ATTACHMENT_ID_REGEX.test(attachmentId)) return undefined;
+    const dir = join(this.attachmentsRoot(), attachmentId);
+    try {
+      const [metaRaw, data] = await Promise.all([
+        readFile(join(dir, 'meta.json'), 'utf8'),
+        readFile(join(dir, 'data.bin')),
+      ]);
+      const meta = JSON.parse(metaRaw) as MessageAttachment;
+      const detected = detectRasterImageMime(data);
+      return {
+        meta,
+        data,
+        isSafeInlineImage: Boolean(detected && SAFE_RASTER_IMAGE_MIMES.has(detected)),
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async resolveAttachmentsForTurn(attachmentIds: string[]): Promise<{
+    attachments: MessageAttachment[];
+    images: ChatMessageImage[];
+    promptContext: string;
+  }> {
+    const cleanIds = [...new Set(attachmentIds.filter(id => typeof id === 'string' && ATTACHMENT_ID_REGEX.test(id)))].slice(
+      0,
+      MAX_ATTACHMENTS_PER_MESSAGE,
+    );
+    const attachments: MessageAttachment[] = [];
+    const images: ChatMessageImage[] = [];
+    const contextParts: string[] = [];
+    let inlineTextBudget = MAX_MESSAGE_INLINE_TEXT_BYTES;
+
+    for (const id of cleanIds) {
+      const loaded = await this.getAttachment(id);
+      if (!loaded) continue;
+      const { meta, data, isSafeInlineImage } = loaded;
+      // Persist compact metadata on session event (omit full textPreview from session log to keep SQLite small)
+      attachments.push({
+        id: meta.id,
+        name: meta.name,
+        mimeType: meta.mimeType,
+        sizeBytes: meta.sizeBytes,
+        kind: meta.kind,
+        ...(meta.workspacePath ? { workspacePath: meta.workspacePath } : {}),
+        ...(meta.truncated ? { truncated: true } : {}),
+      });
+      if (meta.kind === 'image' && isSafeInlineImage) {
+        images.push({
+          mimeType: meta.mimeType,
+          base64: data.toString('base64'),
+          name: meta.name,
+        });
+        contextParts.push(
+          `<attached_file name="${meta.name}" kind="image" mime="${meta.mimeType}" bytes="${meta.sizeBytes}"${meta.workspacePath ? ` workspace_path="${meta.workspacePath}"` : ''} />`,
+        );
+      } else if (meta.kind === 'text') {
+        const rawText = meta.textPreview ?? data.subarray(0, MAX_ATTACHMENT_INLINE_TEXT_BYTES).toString('utf8');
+        const allowedChars = Math.max(0, inlineTextBudget);
+        const excerpt = rawText.slice(0, allowedChars);
+        inlineTextBudget -= excerpt.length;
+        const wasCut = meta.truncated || excerpt.length < rawText.length;
+        contextParts.push(
+          `<attached_file name="${meta.name}" kind="text" mime="${meta.mimeType}" bytes="${meta.sizeBytes}"${meta.workspacePath ? ` workspace_path="${meta.workspacePath}"` : ''}${wasCut ? ' truncated="true"' : ''}>\n${excerpt}\n</attached_file>`,
+        );
+      } else {
+        contextParts.push(
+          `<attached_file name="${meta.name}" kind="binary" mime="${meta.mimeType}" bytes="${meta.sizeBytes}"${meta.workspacePath ? ` workspace_path="${meta.workspacePath}"` : ''}>Binary file staged in workspace${meta.workspacePath ? ` at ${meta.workspacePath}` : ''}. Use workspace tools/scripts to inspect or process it.</attached_file>`,
+        );
+      }
+    }
+
+    return {
+      attachments,
+      images,
+      promptContext: contextParts.length > 0 ? `\n\n${contextParts.join('\n\n')}` : '',
     };
   }
 
@@ -2188,6 +2602,7 @@ export class HarnessSessionController {
       approvalMode: customMode ?? this.approvalMode,
       hasCustomMode: Boolean(customMode),
       events,
+      queuedMessages: this.listQueuedMessages(sessionId),
       createdAt: meta?.createdAt,
       updatedAt: meta?.updatedAt,
     };
@@ -2212,6 +2627,8 @@ export class HarnessSessionController {
   }
 
   async deleteSession(sessionId: string): Promise<boolean> {
+    this.queuedMessages.delete(sessionId);
+    this.pendingImmediateDispatch.delete(sessionId);
     this.cancelSession(sessionId);
     this.sessionModes.delete(sessionId);
     clearSessionApprovalMode(this.grantbound, sessionId, this.coder.id);
@@ -2350,14 +2767,166 @@ export class HarnessSessionController {
     return [...this.activeControllers.keys()];
   }
 
-  startMessage(options: {
+  private closed = false;
+
+  private toQueuedDto(item: QueuedMessageRecord): QueuedMessageDto {
+    return {
+      id: item.id,
+      sessionId: item.sessionId,
+      prompt: item.prompt,
+      ...(item.attachments && item.attachments.length > 0 ? { attachments: item.attachments } : {}),
+      ...(item.approvalMode ? { approvalMode: item.approvalMode } : {}),
+      ...(item.modelId ? { modelId: item.modelId } : {}),
+      ...(item.model ? { model: item.model } : {}),
+      ...(item.thinkingLevel ? { thinkingLevel: item.thinkingLevel } : {}),
+      queuedAt: item.queuedAt,
+    };
+  }
+
+  listQueuedMessages(sessionId: string): QueuedMessageDto[] {
+    return (this.queuedMessages.get(sessionId) ?? []).map(item => this.toQueuedDto(item));
+  }
+
+  private emitQueueUpdated(sessionId: string): void {
+    this.emit({ type: 'queue_updated', sessionId, queue: this.listQueuedMessages(sessionId) });
+  }
+
+  async enqueueMessage(options: {
     sessionId?: string;
     prompt: string;
+    attachmentIds?: string[];
     maxTurns?: number;
     approvalMode?: ApprovalMode;
     modelId?: string;
     model?: string;
     thinkingLevel?: ThinkingLevel | string;
+  }): Promise<
+    | { sessionId: string; queued: false; promise: Promise<LoopResult> }
+    | { sessionId: string; queued: true; queueItem: QueuedMessageDto; queue: QueuedMessageDto[] }
+  > {
+    const sessionId = options.sessionId ?? randomUUID();
+    const trimmedPrompt = options.prompt.trim();
+    const cleanAttachmentIds = Array.isArray(options.attachmentIds)
+      ? [...new Set(options.attachmentIds.filter(id => typeof id === 'string' && ATTACHMENT_ID_REGEX.test(id)))].slice(
+          0,
+          MAX_ATTACHMENTS_PER_MESSAGE,
+        )
+      : [];
+    if (!trimmedPrompt && cleanAttachmentIds.length === 0) {
+      throw new Error('PROMPT_OR_ATTACHMENT_REQUIRED');
+    }
+    let normalizedThinking: ThinkingLevel | undefined;
+    if (options.thinkingLevel !== undefined && String(options.thinkingLevel).trim() !== '') {
+      normalizedThinking = normalizeThinkingLevel(String(options.thinkingLevel));
+      if (!normalizedThinking) {
+        throw new Error('INVALID_THINKING_LEVEL: expected default, off, low, medium, high, or max');
+      }
+    }
+    if (!this.activeControllers.has(sessionId)) {
+      const started = this.startMessage({
+        sessionId,
+        prompt: trimmedPrompt,
+        attachmentIds: cleanAttachmentIds.length > 0 ? cleanAttachmentIds : undefined,
+        maxTurns: options.maxTurns,
+        approvalMode: options.approvalMode,
+        modelId: options.modelId,
+        model: options.model,
+        thinkingLevel: normalizedThinking,
+      });
+      return { sessionId: started.sessionId, queued: false, promise: started.promise };
+    }
+    const existing = this.queuedMessages.get(sessionId) ?? [];
+    if (existing.length >= 20) {
+      throw new Error('QUEUE_FULL: Maximum 20 queued messages per chat.');
+    }
+    const attachments: MessageAttachment[] = [];
+    for (const attId of cleanAttachmentIds) {
+      const loaded = await this.getAttachment(attId);
+      if (loaded) {
+        attachments.push({
+          id: loaded.meta.id,
+          name: loaded.meta.name,
+          mimeType: loaded.meta.mimeType,
+          sizeBytes: loaded.meta.sizeBytes,
+          kind: loaded.meta.kind,
+          ...(loaded.meta.workspacePath ? { workspacePath: loaded.meta.workspacePath } : {}),
+        });
+      }
+    }
+    const record: QueuedMessageRecord = {
+      id: `q_${randomUUID().slice(0, 12)}`,
+      sessionId,
+      prompt: trimmedPrompt,
+      ...(attachments.length > 0 ? { attachments } : {}),
+      ...(cleanAttachmentIds.length > 0 ? { attachmentIds: cleanAttachmentIds } : {}),
+      ...(options.maxTurns !== undefined ? { maxTurns: options.maxTurns } : {}),
+      ...(options.approvalMode ? { approvalMode: options.approvalMode } : {}),
+      ...(options.modelId?.trim() ? { modelId: options.modelId.trim() } : {}),
+      ...(options.model?.trim() ? { model: options.model.trim() } : {}),
+      ...(normalizedThinking ? { thinkingLevel: normalizedThinking } : {}),
+      queuedAt: new Date().toISOString(),
+    };
+    existing.push(record);
+    this.queuedMessages.set(sessionId, existing);
+    this.emitQueueUpdated(sessionId);
+    return {
+      sessionId,
+      queued: true,
+      queueItem: this.toQueuedDto(record),
+      queue: this.listQueuedMessages(sessionId),
+    };
+  }
+
+  removeQueuedMessage(sessionId: string, queueId: string): boolean {
+    const existing = this.queuedMessages.get(sessionId);
+    if (!existing) return false;
+    const idx = existing.findIndex(item => item.id === queueId);
+    if (idx < 0) return false;
+    existing.splice(idx, 1);
+    if (existing.length === 0) this.queuedMessages.delete(sessionId);
+    this.emitQueueUpdated(sessionId);
+    return true;
+  }
+
+  sendQueuedMessageNow(sessionId: string, queueId: string): boolean {
+    const existing = this.queuedMessages.get(sessionId);
+    if (!existing) return false;
+    const idx = existing.findIndex(item => item.id === queueId);
+    if (idx < 0) return false;
+    const [item] = existing.splice(idx, 1);
+    if (!item) return false;
+    if (existing.length === 0) this.queuedMessages.delete(sessionId);
+    this.emitQueueUpdated(sessionId);
+    if (this.activeControllers.has(sessionId)) {
+      this.pendingImmediateDispatch.set(sessionId, item);
+      this.cancelSession(sessionId);
+    } else {
+      const { promise } = this.startMessage({
+        sessionId,
+        prompt: item.prompt,
+        attachmentIds: item.attachmentIds,
+        maxTurns: item.maxTurns,
+        approvalMode: item.approvalMode,
+        modelId: item.modelId,
+        model: item.model,
+        thinkingLevel: item.thinkingLevel,
+        fromQueueId: item.id,
+      });
+      promise.catch(() => {});
+    }
+    return true;
+  }
+
+  startMessage(options: {
+    sessionId?: string;
+    prompt: string;
+    attachmentIds?: string[];
+    maxTurns?: number;
+    approvalMode?: ApprovalMode;
+    modelId?: string;
+    model?: string;
+    thinkingLevel?: ThinkingLevel | string;
+    fromQueueId?: string;
   }): { sessionId: string; promise: Promise<LoopResult> } {
     const sessionId = options.sessionId ?? randomUUID();
     if (this.activeControllers.has(sessionId)) {
@@ -2372,6 +2941,7 @@ export class HarnessSessionController {
     }
     const requestedModelId = options.modelId?.trim() || undefined;
     const requestedModel = options.model?.trim() || undefined;
+    const rawAttachmentIds = Array.isArray(options.attachmentIds) ? options.attachmentIds : [];
 
     if (options.approvalMode && isValidMode(options.approvalMode)) {
       this.sessionModes.set(sessionId, options.approvalMode);
@@ -2382,16 +2952,23 @@ export class HarnessSessionController {
     const effectiveMode = this.getMode(sessionId);
     const ac = new AbortController();
     this.activeControllers.set(sessionId, ac);
-    this.emit({
-      type: 'session_started',
-      sessionId,
-      mode: effectiveMode,
-      ...(requestedModelId ? { modelId: requestedModelId } : {}),
-      ...(normalizedThinking ? { thinkingLevel: normalizedThinking } : {}),
-    });
 
     const promise = (async (): Promise<LoopResult> => {
       try {
+        const resolvedAtts = rawAttachmentIds.length > 0
+          ? await this.resolveAttachmentsForTurn(rawAttachmentIds)
+          : { attachments: [], images: [], promptContext: '' };
+
+        this.emit({
+          type: 'session_started',
+          sessionId,
+          mode: effectiveMode,
+          ...(requestedModelId ? { modelId: requestedModelId } : {}),
+          ...(normalizedThinking ? { thinkingLevel: normalizedThinking } : {}),
+          ...(options.fromQueueId ? { fromQueueId: options.fromQueueId, prompt: options.prompt } : {}),
+          ...(resolvedAtts.attachments.length > 0 ? { attachments: resolvedAtts.attachments } : {}),
+        });
+
         let turnModel: LanguageModel | undefined;
         let resolvedModelId: string | undefined = requestedModelId;
         let resolvedModelLabel: string | undefined;
@@ -2491,10 +3068,19 @@ export class HarnessSessionController {
             history.push({ role: 'assistant', content: pendingAssistantParts.join('\n') });
             pendingAssistantParts = [];
           };
-          for (const ev of priorEvents as Array<{ kind?: string; text?: string; name?: string; observation?: string }>) {
-            if (ev.kind === 'user' && ev.text) {
+          for (const ev of priorEvents as Array<{
+            kind?: string;
+            text?: string;
+            attachments?: MessageAttachment[];
+            name?: string;
+            observation?: string;
+          }>) {
+            if (ev.kind === 'user' && (ev.text || (ev.attachments && ev.attachments.length > 0))) {
               flushAssistant();
-              history.push({ role: 'user', content: ev.text });
+              const attSummary = ev.attachments && ev.attachments.length > 0
+                ? `\n[Attached files: ${ev.attachments.map(a => a.workspacePath ? `${a.name} (${a.workspacePath})` : a.name).join(', ')}]`
+                : '';
+              history.push({ role: 'user', content: `${ev.text ?? ''}${attSummary}`.trim() });
             } else if (ev.kind === 'assistant' && ev.text) {
               pendingAssistantParts.push(ev.text);
             } else if (ev.kind === 'tool' && ev.name) {
@@ -2509,12 +3095,17 @@ export class HarnessSessionController {
           ...history,
         ];
 
+        const basePrompt = options.prompt.trim();
+        const modelPrompt = resolvedAtts.promptContext
+          ? `${basePrompt || 'Please inspect the attached file(s).'}${resolvedAtts.promptContext}`
+          : basePrompt;
+
         const memoryTruncated = isMemoryPreviewTruncated(state.memory);
         const hasFeatures = Array.isArray(state.featureList) && state.featureList.length > 0;
-        const mentionsMemory = /\b(memory|progress|remember|persist)\b/i.test(options.prompt);
-        const mentionsAudit = /\b(audit|receipt|receipts|history|checkpoint|checkpoints|undo|revert|verify|chain|grantbound\.db)\b/i.test(options.prompt);
-        const mentionsSubagentCreate = /\b(subagent|sub-agent|specialist|persona|reusable agent)\b/i.test(options.prompt);
-        const mentionsArtifact = /\bartifact/i.test(options.prompt);
+        const mentionsMemory = /\b(memory|progress|remember|persist)\b/i.test(basePrompt);
+        const mentionsAudit = /\b(audit|receipt|receipts|history|checkpoint|checkpoints|undo|revert|verify|chain|grantbound\.db)\b/i.test(basePrompt);
+        const mentionsSubagentCreate = /\b(subagent|sub-agent|specialist|persona|reusable agent)\b/i.test(basePrompt);
+        const mentionsArtifact = /\bartifact/i.test(basePrompt);
         const filterCapabilities = (cap: { id: string }): boolean => {
           if (cap.id === 'workspace.revert') return false;
           if (cap.id === 'harness.skill.read' && state.skills.length === 0) return false;
@@ -2537,7 +3128,10 @@ export class HarnessSessionController {
           workspace: this.workspace,
           state,
           model: turnModel,
-          goal: options.prompt,
+          goal: basePrompt,
+          userPromptForModel: modelPrompt,
+          ...(resolvedAtts.attachments.length > 0 ? { userAttachments: resolvedAtts.attachments } : {}),
+          ...(resolvedAtts.images.length > 0 ? { userImages: resolvedAtts.images } : {}),
           maxTurns: options.maxTurns ?? this.defaultMaxTurns ?? 40,
           contextWindow: effectiveContextWindow,
           session,
@@ -2608,6 +3202,43 @@ export class HarnessSessionController {
         throw err;
       } finally {
         this.activeControllers.delete(sessionId);
+        if (!this.closed) {
+          const immediate = this.pendingImmediateDispatch.get(sessionId);
+          if (immediate) {
+            this.pendingImmediateDispatch.delete(sessionId);
+            const nextRun = this.startMessage({
+              sessionId,
+              prompt: immediate.prompt,
+              attachmentIds: immediate.attachmentIds,
+              maxTurns: immediate.maxTurns,
+              approvalMode: immediate.approvalMode,
+              modelId: immediate.modelId,
+              model: immediate.model,
+              thinkingLevel: immediate.thinkingLevel,
+              fromQueueId: immediate.id,
+            });
+            nextRun.promise.catch(() => {});
+          } else if (!ac.signal.aborted) {
+            const q = this.queuedMessages.get(sessionId);
+            const nextItem = q?.shift();
+            if (nextItem) {
+              if (q && q.length === 0) this.queuedMessages.delete(sessionId);
+              this.emitQueueUpdated(sessionId);
+              const nextRun = this.startMessage({
+                sessionId,
+                prompt: nextItem.prompt,
+                attachmentIds: nextItem.attachmentIds,
+                maxTurns: nextItem.maxTurns,
+                approvalMode: nextItem.approvalMode,
+                modelId: nextItem.modelId,
+                model: nextItem.model,
+                thinkingLevel: nextItem.thinkingLevel,
+                fromQueueId: nextItem.id,
+              });
+              nextRun.promise.catch(() => {});
+            }
+          }
+        }
       }
     })();
 
@@ -2615,6 +3246,9 @@ export class HarnessSessionController {
   }
 
   close(): void {
+    this.closed = true;
+    this.queuedMessages.clear();
+    this.pendingImmediateDispatch.clear();
     this.unsubView();
     if (this.voiceInstallAbort) {
       this.voiceInstallAbort.abort();
