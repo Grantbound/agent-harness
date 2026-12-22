@@ -1,11 +1,15 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   apiFetch,
+  attachmentRawUrl,
   extractThinkBlocks,
+  formatBytes,
   formatCapabilityLabel,
   formatRelativeTime,
   formatTokenCount,
   suggestCommandPrefix,
+  uploadAttachmentFile,
+  workspaceRawUrl,
 } from '../api';
 import {
   startBrowserSpeechRecognition,
@@ -25,8 +29,10 @@ import {
   type ApprovalMode,
   type ConfiguredModelDto,
   type FeedItem,
+  type MessageAttachmentDto,
   type PendingApproval,
   type PreparedActionDto,
+  type QueuedMessageDto,
   type ReceiptDto,
   type SessionReverseResultDto,
   type ThinkingLevel,
@@ -41,16 +47,21 @@ import {
   CheckListIcon,
   ChevronDownIcon,
   ChevronRightIcon,
+  CopyIcon,
+  DownloadIcon,
+  FileTextIcon,
   FolderIcon,
   GrantboundLogo,
   InfoIcon,
   MicIcon,
+  PaperclipIcon,
   SendIcon,
   ShieldIcon,
   SparklesIcon,
   StopIcon,
   TerminalIcon,
   UndoIcon,
+  XIcon,
   ZapIcon,
 } from './Icons';
 import { DiffPreview, MarkdownContent } from './Markdown';
@@ -80,7 +91,17 @@ interface ChatViewProps {
   receipts: ReceiptDto[];
   sessionReceipts?: ReceiptDto[];
   sessionUsage?: TokenUsageDto;
-  onSendPrompt: (prompt: string, options?: { modelId?: string; thinkingLevel?: ThinkingLevel }) => Promise<void>;
+  queuedMessages?: QueuedMessageDto[];
+  onSendPrompt: (
+    prompt: string,
+    options?: {
+      modelId?: string;
+      thinkingLevel?: ThinkingLevel;
+      attachments?: MessageAttachmentDto[];
+    },
+  ) => Promise<void>;
+  onRemoveQueuedMessage?: (queueId: string) => Promise<void>;
+  onSendQueuedNow?: (queueId: string) => Promise<void>;
   onCancelRun: () => Promise<void>;
   onChangeChatMode: (mode: ApprovalMode) => Promise<void>;
   onRenameChat: (title: string) => Promise<void>;
@@ -104,7 +125,10 @@ interface ChatViewProps {
   ) => Promise<void>;
   onDismissView?: (viewId: string) => Promise<void>;
   onListWorkspaceFiles?: (dir?: string) => Promise<{ dir: string; entries: WorkspaceFileEntryDto[] }>;
-  onReadWorkspaceFile?: (relPath: string) => Promise<WorkspaceFileContentDto>;
+  onReadWorkspaceFile?: (
+    relPath: string,
+    options?: { resolveBasename?: boolean },
+  ) => Promise<WorkspaceFileContentDto>;
   onOpenMobileSidebar?: () => void;
   onOpenAllowlistSettings: () => void;
   onOpenModelSettings: () => void;
@@ -123,6 +147,92 @@ function ModeIcon({ mode, size = 14 }: { mode: ApprovalMode; size?: number }) {
   if (mode === 'allowlist') return <CheckListIcon size={size} />;
   if (mode === 'turbo') return <ZapIcon size={size} />;
   return <SparklesIcon size={size} />;
+}
+
+const MAX_PENDING_ATTACHMENTS = 8;
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+
+interface PendingAttachment {
+  localId: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  kind: MessageAttachmentDto['kind'];
+  previewUrl?: string;
+  uploading: boolean;
+  uploaded?: MessageAttachmentDto;
+  error?: string;
+}
+
+function isMarkdownFile(file: WorkspaceFileContentDto): boolean {
+  return file.kind === 'markdown' || /\.(md|markdown|mdx)$/i.test(file.path);
+}
+
+function isDelimitedTableFile(file: WorkspaceFileContentDto): boolean {
+  return file.kind === 'csv' || /\.(csv|tsv)$/i.test(file.path);
+}
+
+function parseDelimitedTable(
+  content: string,
+  delimiter: string,
+  maxRows = 120,
+): { headers: string[]; rows: string[][]; truncated: boolean } {
+  const allRows: string[][] = [];
+  let row: string[] = [];
+  let cell = '';
+  let inQuotes = false;
+  let truncated = false;
+
+  for (let i = 0; i < content.length; i++) {
+    const ch = content[i];
+    if (inQuotes) {
+      if (ch === '"' && content[i + 1] === '"') {
+        cell += '"';
+        i++;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        cell += ch;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === delimiter) {
+      row.push(cell);
+      cell = '';
+    } else if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && content[i + 1] === '\n') i++;
+      row.push(cell);
+      if (row.some(v => v.length > 0)) {
+        allRows.push(row);
+        if (allRows.length > maxRows + 1) {
+          truncated = true;
+          break;
+        }
+      }
+      row = [];
+      cell = '';
+    } else {
+      cell += ch;
+    }
+  }
+  if (!truncated && (cell.length > 0 || row.length > 0)) {
+    row.push(cell);
+    if (row.some(v => v.length > 0)) allRows.push(row);
+  }
+  const headers = allRows[0] ?? [];
+  const rows = allRows.slice(1, maxRows + 1);
+  return { headers, rows, truncated: truncated || allRows.length > maxRows + 1 };
+}
+
+function inferLocalKind(mimeType: string, name: string): MessageAttachmentDto['kind'] {
+  const lowerMime = mimeType.toLowerCase();
+  if (lowerMime.startsWith('image/') && !lowerMime.includes('svg')) return 'image';
+  if (lowerMime.startsWith('text/') || /\.(md|markdown|txt|srt|vtt|csv|tsv|json|yaml|yml|toml|py|ts|tsx|js|jsx|go|rs|sh|sql|html|css|xml|log)$/i.test(name)) {
+    return 'text';
+  }
+  return 'binary';
 }
 
 function suggestPathPrefix(rawPath: string): string {
@@ -377,7 +487,13 @@ const ToolActivityRow = React.memo(function ToolActivityRow({
   );
 });
 
-const AssistantFeedBubble = React.memo(function AssistantFeedBubble({ item }: { item: FeedItem }) {
+const AssistantFeedBubble = React.memo(function AssistantFeedBubble({
+  item,
+  onOpenFile,
+}: {
+  item: FeedItem;
+  onOpenFile?: (filePath: string) => void;
+}) {
   const [showThoughts, setShowThoughts] = useState(false);
   const thinkingMeta = item.thinkingLevel && item.thinkingLevel !== 'default'
     ? THINKING_LEVEL_BY_ID[item.thinkingLevel]
@@ -407,7 +523,7 @@ const AssistantFeedBubble = React.memo(function AssistantFeedBubble({ item }: { 
             {showThoughts && <pre className="reasoning-text">{item.reasoning}</pre>}
           </div>
         )}
-        {item.text && <MarkdownContent text={item.text} />}
+        {item.text && <MarkdownContent text={item.text} onOpenFile={onOpenFile} />}
       </div>
     </div>
   );
@@ -438,7 +554,10 @@ export function ChatView({
   receipts,
   sessionReceipts,
   sessionUsage,
+  queuedMessages = [],
   onSendPrompt,
+  onRemoveQueuedMessage,
+  onSendQueuedNow,
   onCancelRun,
   onChangeChatMode,
   onRenameChat,
@@ -471,12 +590,25 @@ export function ChatView({
   const [undoingSession, setUndoingSession] = useState(false);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
 
-  // Workspace Files Drawer state
+  // Workspace Files / Artifact Drawer state
   const [filesDir, setFilesDir] = useState('');
   const [fileEntries, setFileEntries] = useState<WorkspaceFileEntryDto[]>([]);
   const [filesLoading, setFilesLoading] = useState(false);
+  const [fileLoading, setFileLoading] = useState(false);
   const [filesError, setFilesError] = useState<string | null>(null);
   const [selectedFile, setSelectedFile] = useState<WorkspaceFileContentDto | null>(null);
+  const [fileViewMode, setFileViewMode] = useState<'rendered' | 'raw'>('rendered');
+  const [fileCopied, setFileCopied] = useState(false);
+
+  // Composer attachment & queue state
+  const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
+  const [attachError, setAttachError] = useState<string | null>(null);
+  const [composerDragging, setComposerDragging] = useState(false);
+  const [queueBusyId, setQueueBusyId] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const dragDepthRef = useRef(0);
+  const pendingAttachmentsRef = useRef<PendingAttachment[]>([]);
+  pendingAttachmentsRef.current = pendingAttachments;
 
   // Voice dictation state
   const [voiceState, setVoiceState] = useState<'idle' | 'recording' | 'transcribing'>('idle');
@@ -494,6 +626,12 @@ export function ChatView({
   const modeRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
+  const revokePreviewUrl = (url?: string) => {
+    if (url && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+      URL.revokeObjectURL(url);
+    }
+  };
+
   useEffect(() => {
     setTitleDraft(sessionTitle);
   }, [sessionTitle]);
@@ -501,7 +639,7 @@ export function ChatView({
   const fileDirReqSeqRef = useRef(0);
   const fileReadReqSeqRef = useRef(0);
 
-  // Reset file browser when workspace changes (keyed by full path so two projects with same basename still reset)
+  // Reset file browser and pending attachments when workspace changes (keyed by full path so two projects with same basename still reset)
   const workspaceKey = workspacePath || workspaceName;
   useEffect(() => {
     fileDirReqSeqRef.current += 1;
@@ -510,6 +648,12 @@ export function ChatView({
     setSelectedFile(null);
     setFileEntries([]);
     setFilesError(null);
+    setFileLoading(false);
+    setAttachError(null);
+    for (const att of pendingAttachmentsRef.current) {
+      revokePreviewUrl(att.previewUrl);
+    }
+    setPendingAttachments([]);
   }, [workspaceKey]);
 
   const loadFilesDir = useCallback(async (dir: string) => {
@@ -538,17 +682,181 @@ export function ChatView({
     }
   }, [rightDrawer, filesDir, loadFilesDir, onListWorkspaceFiles]);
 
-  const handleOpenFile = async (relPath: string) => {
+  const handleOpenFile = useCallback(async (relPath: string, options?: { resolveBasename?: boolean }) => {
     if (!onReadWorkspaceFile) return;
     const seq = ++fileReadReqSeqRef.current;
+    setRightDrawer('files');
+    setFileLoading(true);
     setFilesError(null);
+    setFileCopied(false);
     try {
-      const file = await onReadWorkspaceFile(relPath);
+      const file = await onReadWorkspaceFile(relPath, options);
       if (seq !== fileReadReqSeqRef.current) return;
       setSelectedFile(file);
+      setFileViewMode('rendered');
+      const slash = file.path.lastIndexOf('/');
+      setFilesDir(slash > 0 ? file.path.slice(0, slash) : '');
     } catch (err) {
       if (seq !== fileReadReqSeqRef.current) return;
-      setFilesError(err instanceof Error ? err.message : 'Unable to read file');
+      setSelectedFile(null);
+      setFilesError(err instanceof Error ? err.message : `Unable to open "${relPath}"`);
+    } finally {
+      if (seq === fileReadReqSeqRef.current) {
+        setFileLoading(false);
+      }
+    }
+  }, [onReadWorkspaceFile]);
+
+  const handleOpenFileFromMessage = useCallback((relPath: string) => {
+    void handleOpenFile(relPath, { resolveBasename: true });
+  }, [handleOpenFile]);
+
+  const handleOpenAttachmentInViewer = (att: MessageAttachmentDto) => {
+    if (att.workspacePath && onReadWorkspaceFile) {
+      void handleOpenFile(att.workspacePath, { resolveBasename: false });
+      return;
+    }
+    window.open(attachmentRawUrl(att.id), '_blank', 'noopener,noreferrer');
+  };
+
+  const handleCopyFileContent = () => {
+    if (!selectedFile || selectedFile.isBinary) return;
+    const markCopied = () => {
+      setFileCopied(true);
+      window.setTimeout(() => setFileCopied(false), 1500);
+    };
+    if (navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(selectedFile.content).then(markCopied, () => {});
+      return;
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = selectedFile.content;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+      markCopied();
+    } catch {
+      // ignore clipboard error in restricted environments
+    }
+  };
+
+  const handleFilesSelected = async (incoming: FileList | File[]) => {
+    const files = Array.from(incoming);
+    if (files.length === 0) return;
+    setAttachError(null);
+
+    const existingCount = pendingAttachmentsRef.current.length;
+    const availableSlots = Math.max(0, MAX_PENDING_ATTACHMENTS - existingCount);
+    if (availableSlots === 0) {
+      setAttachError(`You can attach up to ${MAX_PENDING_ATTACHMENTS} files per message.`);
+      return;
+    }
+
+    const errors: string[] = [];
+    if (files.length > availableSlots) {
+      errors.push(`Only the first ${availableSlots} file${availableSlots === 1 ? '' : 's'} were added (max ${MAX_PENDING_ATTACHMENTS} per message).`);
+    }
+
+    const accepted: Array<{ file: File; entry: PendingAttachment }> = [];
+    for (const file of files.slice(0, availableSlots)) {
+      if (file.size > MAX_ATTACHMENT_BYTES) {
+        errors.push(`"${file.name}" exceeds the ${formatBytes(MAX_ATTACHMENT_BYTES)} attachment limit.`);
+        continue;
+      }
+      const mimeType = file.type || 'application/octet-stream';
+      const kind = inferLocalKind(mimeType, file.name);
+      const previewUrl =
+        kind === 'image' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
+          ? URL.createObjectURL(file)
+          : undefined;
+      const localId = `att_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+      accepted.push({
+        file,
+        entry: {
+          localId,
+          name: file.name || 'attachment',
+          mimeType,
+          sizeBytes: file.size,
+          kind,
+          previewUrl,
+          uploading: true,
+        },
+      });
+    }
+
+    if (errors.length > 0) {
+      setAttachError(errors.join(' '));
+    }
+    if (accepted.length === 0) return;
+
+    setPendingAttachments(prev => [...prev, ...accepted.map(a => a.entry)]);
+
+    await Promise.all(
+      accepted.map(async ({ file, entry }) => {
+        try {
+          const uploaded = await uploadAttachmentFile(file);
+          setPendingAttachments(prev =>
+            prev.map(item =>
+              item.localId === entry.localId
+                ? {
+                    ...item,
+                    uploading: false,
+                    uploaded,
+                    kind: uploaded.kind,
+                    mimeType: uploaded.mimeType,
+                    sizeBytes: uploaded.sizeBytes,
+                    error: undefined,
+                  }
+                : item,
+            ),
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Upload failed';
+          setAttachError(prev => (prev ? `${prev} ${entry.name}: ${msg}` : `${entry.name}: ${msg}`));
+          setPendingAttachments(prev =>
+            prev.map(item =>
+              item.localId === entry.localId
+                ? { ...item, uploading: false, error: msg }
+                : item,
+            ),
+          );
+        }
+      }),
+    );
+  };
+
+  const handleRemovePendingAttachment = (localId: string) => {
+    setPendingAttachments(prev => {
+      const target = prev.find(a => a.localId === localId);
+      if (target?.previewUrl) revokePreviewUrl(target.previewUrl);
+      return prev.filter(a => a.localId !== localId);
+    });
+  };
+
+  const handleComposerPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const dt = e.clipboardData;
+    if (!dt) return;
+    const files: File[] = [];
+    if (dt.files && dt.files.length > 0) {
+      for (const f of Array.from(dt.files)) files.push(f);
+    } else if (dt.items) {
+      for (const item of Array.from(dt.items)) {
+        if (item.kind === 'file') {
+          const f = item.getAsFile();
+          if (f) files.push(f);
+        }
+      }
+    }
+    if (files.length > 0) {
+      const hasPlainText = Boolean(dt.getData('text/plain'));
+      if (!hasPlainText) {
+        e.preventDefault();
+      }
+      void handleFilesSelected(files);
     }
   };
 
@@ -625,6 +933,9 @@ export function ChatView({
       voiceCancelledRef.current = true;
       recorderRef.current?.cancel();
       browserRecRef.current?.cancel();
+      for (const att of pendingAttachmentsRef.current) {
+        revokePreviewUrl(att.previewUrl);
+      }
     };
   }, []);
 
@@ -644,17 +955,35 @@ export function ChatView({
     ?? models[0];
   const effectiveThinkingMeta = THINKING_LEVEL_BY_ID[selectedThinkingLevel] ?? THINKING_LEVEL_BY_ID.default;
 
-  const sendSafe = async (text: string, restoreOnFailure = false) => {
-    if (submitting || isRunning) return;
+  const hasUploadingAttachments = pendingAttachments.some(a => a.uploading);
+  const readyAttachments = pendingAttachments
+    .map(a => a.uploaded)
+    .filter((a): a is MessageAttachmentDto => Boolean(a));
+  const canSubmit = !submitting && !hasUploadingAttachments && (Boolean(prompt.trim()) || readyAttachments.length > 0);
+
+  const sendSafe = async (
+    text: string,
+    restoreOnFailure = false,
+    attachments?: MessageAttachmentDto[],
+    pendingRestore?: PendingAttachment[],
+  ) => {
+    if (submitting) return;
     setSubmitting(true);
     try {
       await onSendPrompt(text, {
         ...(activeModel?.id ? { modelId: activeModel.id } : {}),
         thinkingLevel: selectedThinkingLevel,
+        ...(attachments && attachments.length > 0 ? { attachments } : {}),
       });
+      if (pendingRestore) {
+        for (const att of pendingRestore) revokePreviewUrl(att.previewUrl);
+      }
     } catch {
       if (restoreOnFailure) {
         handleTextareaChange(text);
+        if (pendingRestore && pendingRestore.length > 0) {
+          setPendingAttachments(pendingRestore);
+        }
       }
     } finally {
       setSubmitting(false);
@@ -845,11 +1174,15 @@ export function ChatView({
 
   const submit = async () => {
     const trimmed = prompt.trim();
-    if (!trimmed || submitting || isRunning) return;
+    if (!canSubmit) return;
+    const pendingSnapshot = pendingAttachments;
+    const attached = readyAttachments;
     setPrompt('');
+    setPendingAttachments([]);
+    setAttachError(null);
     if (textareaRef.current) textareaRef.current.style.height = 'auto';
     stickToBottomRef.current = true;
-    await sendSafe(trimmed, true);
+    await sendSafe(trimmed, true, attached, pendingSnapshot);
   };
 
   const formatTimer = (sec: number) => `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
@@ -887,7 +1220,13 @@ export function ChatView({
     }
   };
 
-  const isEmpty = feed.length === 0 && !streamingText && !streamingReasoning && sessionApprovals.length === 0 && views.length === 0;
+  const isEmpty =
+    feed.length === 0
+    && !streamingText
+    && !streamingReasoning
+    && sessionApprovals.length === 0
+    && views.length === 0
+    && queuedMessages.length === 0;
 
   return (
     <div className="chat-stage">
@@ -973,7 +1312,7 @@ export function ChatView({
               type="button"
               className={`header-pill ${rightDrawer === 'files' ? 'active' : ''}`}
               onClick={() => setRightDrawer(d => (d === 'files' ? 'none' : 'files'))}
-              title="Browse workspace files (read-only)"
+              title="Browse workspace files & artifacts (read-only)"
             >
               <FolderIcon size={14} />
               <span>Files</span>
@@ -1042,7 +1381,39 @@ export function ChatView({
                     if (item.kind === 'user') {
                       return (
                         <div key={item.id} className="bubble-row user">
-                          <div className="bubble user">{item.text}</div>
+                          <div className="bubble user">
+                            {item.attachments && item.attachments.length > 0 && (
+                              <div className="user-attachments">
+                                {item.attachments.map(att =>
+                                  att.kind === 'image' ? (
+                                    <button
+                                      key={att.id}
+                                      type="button"
+                                      className="user-att-thumb"
+                                      title={`View ${att.name} (${formatBytes(att.sizeBytes)})`}
+                                      onClick={() => handleOpenAttachmentInViewer(att)}
+                                    >
+                                      <img src={attachmentRawUrl(att.id)} alt={att.name} loading="lazy" />
+                                      <span>{att.name}</span>
+                                    </button>
+                                  ) : (
+                                    <button
+                                      key={att.id}
+                                      type="button"
+                                      className="user-att-chip"
+                                      title={`Open ${att.name} (${formatBytes(att.sizeBytes)})`}
+                                      onClick={() => handleOpenAttachmentInViewer(att)}
+                                    >
+                                      <FileTextIcon size={13} />
+                                      <span className="user-att-name">{att.name}</span>
+                                      <span className="user-att-size">{formatBytes(att.sizeBytes)}</span>
+                                    </button>
+                                  ),
+                                )}
+                              </div>
+                            )}
+                            {item.text && <div className="user-bubble-text">{item.text}</div>}
+                          </div>
                         </div>
                       );
                     }
@@ -1070,7 +1441,13 @@ export function ChatView({
                         </div>
                       );
                     }
-                    return <AssistantFeedBubble key={item.id} item={item} />;
+                    return (
+                      <AssistantFeedBubble
+                        key={item.id}
+                        item={item}
+                        onOpenFile={onReadWorkspaceFile ? handleOpenFileFromMessage : undefined}
+                      />
+                    );
                   })}
 
                   {views.map(v => (
@@ -1113,7 +1490,10 @@ export function ChatView({
                       </div>
                       <div className="bubble assistant">
                         {visibleStreamingText ? (
-                          <MarkdownContent text={`${visibleStreamingText}▌`} />
+                          <MarkdownContent
+                            text={`${visibleStreamingText}▌`}
+                            onOpenFile={onReadWorkspaceFile ? handleOpenFileFromMessage : undefined}
+                          />
                         ) : (
                           <span className="thinking-dots">Working…</span>
                         )}
@@ -1133,7 +1513,7 @@ export function ChatView({
             </div>
           )}
 
-          {/* Floating Composer with Per-Chat Mode Picker + Voice Dictation */}
+          {/* Floating Composer with Per-Chat Mode Picker + Attachments + Live Queue + Voice Dictation */}
           <div className="composer-wrap">
             {voiceError && (
               <div className="voice-error-banner">
@@ -1149,7 +1529,135 @@ export function ChatView({
               </div>
             )}
 
-            <div className={`composer-box ${voiceState === 'recording' ? 'recording' : ''}`}>
+            {attachError && (
+              <div className="voice-error-banner" role="alert">
+                <span>{attachError}</span>
+                <button type="button" className="btn subtle" onClick={() => setAttachError(null)}>
+                  Dismiss
+                </button>
+              </div>
+            )}
+
+            {queuedMessages.length > 0 && (
+              <div className="queued-tray" role="region" aria-label="Queued messages">
+                <div className="queued-tray-head">
+                  <span className="queued-tray-title">
+                    Queued ({queuedMessages.length}) · sends automatically when the current step finishes
+                  </span>
+                </div>
+                <div className="queued-tray-list">
+                  {queuedMessages.map((q, idx) => {
+                    const busy = queueBusyId === q.id;
+                    const qModel = q.modelId ? models.find(m => m.id === q.modelId)?.label : undefined;
+                    const qThink = q.thinkingLevel && q.thinkingLevel !== 'default'
+                      ? THINKING_LEVEL_BY_ID[q.thinkingLevel]?.shortLabel
+                      : undefined;
+                    return (
+                      <div key={q.id} className="queued-item">
+                        <span className="queued-index">{idx + 1}</span>
+                        <div className="queued-item-body">
+                          <div className="queued-item-text">
+                            {q.prompt || (q.attachments?.length ? `(${q.attachments.length} attachment${q.attachments.length === 1 ? '' : 's'})` : '')}
+                          </div>
+                          {(qModel || qThink || (q.attachments && q.attachments.length > 0)) && (
+                            <div className="queued-item-meta">
+                              {q.attachments && q.attachments.length > 0 && (
+                                <span className="badge">
+                                  <PaperclipIcon size={10} /> {q.attachments.length} file{q.attachments.length === 1 ? '' : 's'}
+                                </span>
+                              )}
+                              {qModel && <span className="badge">{qModel}</span>}
+                              {qThink && <span className="badge">Think: {qThink}</span>}
+                            </div>
+                          )}
+                        </div>
+                        <div className="queued-item-actions">
+                          {onSendQueuedNow && (
+                            <button
+                              type="button"
+                              className="btn subtle tiny"
+                              disabled={busy}
+                              title="Interrupt current run and send this message immediately"
+                              onClick={async () => {
+                                setQueueBusyId(q.id);
+                                try {
+                                  await onSendQueuedNow(q.id);
+                                } finally {
+                                  setQueueBusyId(null);
+                                }
+                              }}
+                            >
+                              Send now
+                            </button>
+                          )}
+                          {onRemoveQueuedMessage && (
+                            <button
+                              type="button"
+                              className="icon-btn tiny"
+                              disabled={busy}
+                              aria-label="Remove queued message"
+                              title="Remove from queue"
+                              onClick={async () => {
+                                setQueueBusyId(q.id);
+                                try {
+                                  await onRemoveQueuedMessage(q.id);
+                                } finally {
+                                  setQueueBusyId(null);
+                                }
+                              }}
+                            >
+                              <XIcon size={13} />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <div
+              className={`composer-box ${voiceState === 'recording' ? 'recording' : ''} ${composerDragging ? 'drag-active' : ''}`}
+              onDragEnter={e => {
+                if (e.dataTransfer.types.includes('Files')) {
+                  dragDepthRef.current += 1;
+                  setComposerDragging(true);
+                }
+              }}
+              onDragOver={e => {
+                if (e.dataTransfer.types.includes('Files')) {
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'copy';
+                }
+              }}
+              onDragLeave={() => {
+                dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+                if (dragDepthRef.current === 0) setComposerDragging(false);
+              }}
+              onDrop={e => {
+                e.preventDefault();
+                dragDepthRef.current = 0;
+                setComposerDragging(false);
+                if (e.dataTransfer.files?.length) {
+                  void handleFilesSelected(e.dataTransfer.files);
+                }
+              }}
+            >
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                style={{ display: 'none' }}
+                aria-label="Attach files"
+                onChange={e => {
+                  if (e.target.files?.length) {
+                    void handleFilesSelected(e.target.files);
+                  }
+                  e.target.value = '';
+                }}
+              />
+
               {voiceState !== 'idle' && (
                 <div className="voice-recording-bar">
                   {voiceState === 'recording' ? (
@@ -1185,18 +1693,55 @@ export function ChatView({
                 </div>
               )}
 
+              {pendingAttachments.length > 0 && (
+                <div className="composer-attachments" aria-label="Pending attachments">
+                  {pendingAttachments.map(att => (
+                    <div
+                      key={att.localId}
+                      className={`composer-att-chip ${att.error ? 'has-error' : ''} ${att.uploading ? 'is-uploading' : ''}`}
+                      title={att.error ? `${att.name}: ${att.error}` : `${att.name} (${formatBytes(att.sizeBytes)})`}
+                    >
+                      {att.previewUrl ? (
+                        <img className="composer-att-thumb" src={att.previewUrl} alt={att.name} />
+                      ) : (
+                        <FileTextIcon size={14} />
+                      )}
+                      <div className="composer-att-info">
+                        <span className="composer-att-name">{att.name}</span>
+                        <span className="composer-att-meta">
+                          {att.uploading ? 'Uploading…' : att.error ? 'Failed' : formatBytes(att.sizeBytes)}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="composer-att-remove"
+                        aria-label={`Remove ${att.name}`}
+                        onClick={() => handleRemovePendingAttachment(att.localId)}
+                      >
+                        <XIcon size={12} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               <textarea
                 ref={textareaRef}
                 rows={1}
                 value={prompt}
                 onChange={e => handleTextareaChange(e.target.value)}
+                onPaste={handleComposerPaste}
                 onKeyDown={e => {
                   if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                     e.preventDefault();
                     void submit();
                   }
                 }}
-                placeholder={`Ask Grantbound to inspect, edit, or test ${workspaceName}…`}
+                placeholder={
+                  isRunning
+                    ? 'Queue a follow-up message while Grantbound is working…'
+                    : `Ask Grantbound to inspect, edit, or test ${workspaceName}… (or drop/paste files)`
+                }
               />
 
               <div className="composer-bar">
@@ -1482,7 +2027,18 @@ export function ChatView({
                 </div>
 
                 <div className="composer-send-group">
-                  <span className="composer-hint">Enter to send · Alt+M voice</span>
+                  <span className="composer-hint">
+                    {isRunning ? 'Enter to queue · Esc to stop' : 'Enter to send · Alt+M voice'}
+                  </span>
+                  <button
+                    type="button"
+                    className="mic-btn attach-btn"
+                    title={`Attach files (max ${MAX_PENDING_ATTACHMENTS} files, ${formatBytes(MAX_ATTACHMENT_BYTES)} each)`}
+                    aria-label="Attach files"
+                    onClick={() => fileInputRef.current?.click()}
+                  >
+                    <PaperclipIcon size={15} />
+                  </button>
                   <button
                     type="button"
                     className={`mic-btn ${voiceState === 'recording' ? 'recording' : ''}`}
@@ -1502,26 +2058,27 @@ export function ChatView({
                   >
                     <MicIcon size={15} />
                   </button>
-                  {isRunning ? (
+                  {isRunning && (
                     <button
                       type="button"
                       className="send-btn stop"
                       onClick={() => void onCancelRun()}
+                      aria-label="Stop run"
                       title="Stop run (Esc)"
                     >
                       <StopIcon size={13} />
                     </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="send-btn"
-                      disabled={!prompt.trim() || submitting}
-                      onClick={() => void submit()}
-                      title="Send message"
-                    >
-                      <SendIcon size={15} />
-                    </button>
                   )}
+                  <button
+                    type="button"
+                    className={`send-btn ${isRunning ? 'queue' : ''}`}
+                    disabled={!canSubmit}
+                    onClick={() => void submit()}
+                    aria-label={isRunning ? 'Queue message' : 'Send message'}
+                    title={isRunning ? 'Queue message to run next (Enter)' : 'Send message (Enter)'}
+                  >
+                    <SendIcon size={15} />
+                  </button>
                 </div>
               </div>
             </div>
@@ -1616,11 +2173,18 @@ export function ChatView({
           </aside>
         )}
 
-        {/* Read-Only Workspace Files Drawer */}
+        {/* Read-Only Workspace Files & Artifact Viewer Drawer */}
         {rightDrawer === 'files' && (
-          <aside className="activity-drawer files-drawer" aria-label="Workspace files">
+          <aside
+            className={`activity-drawer files-drawer ${selectedFile ? 'viewing-file' : ''}`}
+            aria-label={selectedFile ? `Artifact viewer: ${selectedFile.path}` : 'Workspace files'}
+          >
             <div className="drawer-header">
-              <strong>Files · {workspaceName}</strong>
+              <strong>
+                {selectedFile
+                  ? `Artifact · ${selectedFile.path.split('/').pop() ?? selectedFile.path}`
+                  : `Files · ${workspaceName}`}
+              </strong>
               <button type="button" className="btn subtle" onClick={() => setRightDrawer('none')}>Close</button>
             </div>
             <div className="files-breadcrumb">
@@ -1655,19 +2219,123 @@ export function ChatView({
             </div>
             <div className="drawer-scroll">
               {filesError && <p className="inline-error">{filesError}</p>}
-              {selectedFile ? (
+              {fileLoading ? (
+                <div className="sidebar-empty">Loading file…</div>
+              ) : selectedFile ? (
                 <div className="file-preview-pane">
                   <div className="file-preview-bar">
                     <button type="button" className="btn subtle tiny" onClick={() => setSelectedFile(null)}>
                       ← Back
                     </button>
                     <code className="mono" title={selectedFile.path}>{selectedFile.path}</code>
-                    <span className="muted-tiny">{selectedFile.sizeBytes} B</span>
+                    <span className="muted-tiny">{formatBytes(selectedFile.sizeBytes)}</span>
                   </div>
+
+                  <div className="file-preview-actions">
+                    {!selectedFile.isBinary && (isMarkdownFile(selectedFile) || isDelimitedTableFile(selectedFile)) && (
+                      <div className="segmented-control file-view-toggle" role="tablist" aria-label="View mode">
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={fileViewMode === 'rendered'}
+                          className={fileViewMode === 'rendered' ? 'active' : ''}
+                          onClick={() => setFileViewMode('rendered')}
+                        >
+                          {isDelimitedTableFile(selectedFile) ? 'Table' : 'Rendered'}
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={fileViewMode === 'raw'}
+                          className={fileViewMode === 'raw' ? 'active' : ''}
+                          onClick={() => setFileViewMode('raw')}
+                        >
+                          Raw
+                        </button>
+                      </div>
+                    )}
+                    <div className="row-actions" style={{ marginLeft: 'auto' }}>
+                      {!selectedFile.isBinary && (
+                        <button type="button" className="btn subtle tiny" onClick={handleCopyFileContent}>
+                          <CopyIcon size={12} /> {fileCopied ? 'Copied' : 'Copy'}
+                        </button>
+                      )}
+                      <a
+                        className="btn subtle tiny"
+                        href={workspaceRawUrl(selectedFile.path, { download: true })}
+                        download={selectedFile.path.split('/').pop() ?? 'file'}
+                      >
+                        <DownloadIcon size={12} /> Download
+                      </a>
+                    </div>
+                  </div>
+
                   {selectedFile.truncated && (
-                    <p className="hint-text">Showing first 256 KB of {selectedFile.sizeBytes} bytes.</p>
+                    <p className="hint-text">Showing first 256 KB of {formatBytes(selectedFile.sizeBytes)}.</p>
                   )}
-                  <pre className="code file-preview-code"><code>{selectedFile.content}</code></pre>
+
+                  {selectedFile.kind === 'image' ? (
+                    <div className="file-preview-media">
+                      <img src={workspaceRawUrl(selectedFile.path)} alt={selectedFile.path} />
+                    </div>
+                  ) : selectedFile.kind === 'audio' ? (
+                    <div className="file-preview-media">
+                      <audio controls src={workspaceRawUrl(selectedFile.path)} />
+                    </div>
+                  ) : selectedFile.isBinary ? (
+                    <div className="file-preview-binary">
+                      <FileTextIcon size={24} />
+                      <div className="file-preview-binary-meta">
+                        <strong>Binary file preview not available inline</strong>
+                        <span className="muted-tiny">
+                          {selectedFile.mimeType ?? 'application/octet-stream'} · {formatBytes(selectedFile.sizeBytes)}
+                        </span>
+                      </div>
+                    </div>
+                  ) : isMarkdownFile(selectedFile) && fileViewMode === 'rendered' ? (
+                    <div className="file-preview-rich">
+                      <MarkdownContent
+                        text={selectedFile.content}
+                        onOpenFile={onReadWorkspaceFile ? handleOpenFileFromMessage : undefined}
+                      />
+                    </div>
+                  ) : isDelimitedTableFile(selectedFile) && fileViewMode === 'rendered' ? (
+                    (() => {
+                      const delimiter = selectedFile.path.toLowerCase().endsWith('.tsv') ? '\t' : ',';
+                      const parsed = parseDelimitedTable(selectedFile.content, delimiter);
+                      return parsed.headers.length > 0 ? (
+                        <div className="file-preview-table">
+                          <div className="md-table-wrap">
+                            <table className="md-table">
+                              <thead>
+                                <tr>
+                                  {parsed.headers.map((h, idx) => (
+                                    <th key={idx}>{h}</th>
+                                  ))}
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {parsed.rows.map((r, rIdx) => (
+                                  <tr key={rIdx}>
+                                    {parsed.headers.map((_, cIdx) => (
+                                      <td key={cIdx}>{r[cIdx] ?? ''}</td>
+                                    ))}
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                          {parsed.truncated && (
+                            <p className="hint-text">Showing first 120 rows. Switch to Raw or Download for the complete file.</p>
+                          )}
+                        </div>
+                      ) : (
+                        <pre className="code file-preview-code"><code>{selectedFile.content}</code></pre>
+                      );
+                    })()
+                  ) : (
+                    <pre className="code file-preview-code"><code>{selectedFile.content}</code></pre>
+                  )}
                 </div>
               ) : filesLoading ? (
                 <div className="sidebar-empty">Loading files…</div>
@@ -1691,7 +2359,7 @@ export function ChatView({
                       <span className="file-list-kind">{entry.kind === 'dir' ? '📁' : '📄'}</span>
                       <span className="file-list-name">{entry.name}</span>
                       {entry.kind === 'file' && entry.sizeBytes !== undefined && (
-                        <span className="muted-tiny">{entry.sizeBytes < 1024 ? `${entry.sizeBytes} B` : `${(entry.sizeBytes / 1024).toFixed(1)} KB`}</span>
+                        <span className="muted-tiny">{formatBytes(entry.sizeBytes)}</span>
                       )}
                     </button>
                   ))}

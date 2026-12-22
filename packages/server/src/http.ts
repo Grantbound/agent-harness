@@ -27,6 +27,7 @@ const execFileAsync = promisify(execFile);
 const gzipAsync = promisify(gzip);
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_ATTACHMENT_BODY_BYTES = 16 * 1024 * 1024;
 const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
 const MAX_SSE_CONNECTIONS = 32;
 const SESSION_COOKIE_NAME = 'gb_session';
@@ -619,14 +620,81 @@ export async function startHarnessServer(
       }
       if (method === 'GET' && path === '/api/workspace/file') {
         const filePath = urlObj.searchParams.get('path') ?? '';
+        const resolveBasename = urlObj.searchParams.get('resolve') === '1' || urlObj.searchParams.get('resolve') === 'true';
+        const allowBinary = urlObj.searchParams.get('allowBinary') === '1' || urlObj.searchParams.get('allowBinary') === 'true';
         try {
-          const file = await controller.readWorkspaceFile(filePath);
+          const file = await controller.readWorkspaceFile(filePath, { resolveBasename, allowBinary });
           sendJson(req, res, 200, file, allowedOrigins);
         } catch (err) {
           const msg = err instanceof Error ? err.message : 'Unable to read file';
           const status = msg === 'WORKSPACE_INTERNAL_PATH_DENIED' ? 403 : msg === 'BINARY_FILE_NOT_SUPPORTED' ? 415 : 400;
           sendJson(req, res, status, { error: msg }, allowedOrigins);
         }
+        return;
+      }
+      if (method === 'GET' && path === '/api/workspace/raw') {
+        const filePath = urlObj.searchParams.get('path') ?? '';
+        const resolveBasename = urlObj.searchParams.get('resolve') === '1' || urlObj.searchParams.get('resolve') === 'true';
+        const forceDownload = urlObj.searchParams.get('download') === '1' || urlObj.searchParams.get('download') === 'true';
+        try {
+          const rawFile = await controller.readWorkspaceFileRaw(filePath, { resolveBasename });
+          const safeFilename = rawFile.name.replace(/["\\\r\n]/g, '_');
+          const allowInline = !forceDownload && (rawFile.isSafeInlineImage || rawFile.mimeType.startsWith('audio/'));
+          setCors(req, res, allowedOrigins);
+          res.writeHead(200, {
+            'content-type': rawFile.mimeType,
+            'content-length': String(rawFile.data.length),
+            'content-disposition': `${allowInline ? 'inline' : 'attachment'}; filename="${safeFilename}"`,
+            'x-content-type-options': 'nosniff',
+            'content-security-policy': "default-src 'none'; sandbox",
+            'cache-control': 'no-store',
+          });
+          res.end(rawFile.data);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Unable to read file';
+          const status = msg === 'WORKSPACE_INTERNAL_PATH_DENIED' ? 403 : msg === 'FILE_TOO_LARGE' ? 413 : 404;
+          sendJson(req, res, status, { error: msg }, allowedOrigins);
+        }
+        return;
+      }
+
+      // Chat message file attachments (upload + safe auth-gated download/preview)
+      if (method === 'POST' && path === '/api/attachments') {
+        try {
+          const body = await readJsonBody(req, MAX_ATTACHMENT_BODY_BYTES);
+          const name = typeof body.name === 'string' ? body.name : 'attachment.bin';
+          const mimeType = typeof body.mimeType === 'string' ? body.mimeType : undefined;
+          const dataBase64 = typeof body.dataBase64 === 'string' ? body.dataBase64 : '';
+          const attachment = await controller.uploadAttachment({ name, mimeType, dataBase64 });
+          sendJson(req, res, 201, { attachment }, allowedOrigins);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Failed to upload attachment';
+          const status = msg.includes('PAYLOAD_TOO_LARGE') || msg.includes('ATTACHMENT_TOO_LARGE') ? 413 : 400;
+          sendJson(req, res, status, { error: msg }, allowedOrigins);
+        }
+        return;
+      }
+      const attachmentMatch = path.match(/^\/api\/attachments\/([^/]+)$/);
+      if (method === 'GET' && attachmentMatch) {
+        const attId = safeDecodeParam(attachmentMatch[1]!);
+        const loaded = await controller.getAttachment(attId);
+        if (!loaded) {
+          sendJson(req, res, 404, { error: 'Attachment not found' }, allowedOrigins);
+          return;
+        }
+        const forceDownload = urlObj.searchParams.get('download') === '1' || urlObj.searchParams.get('download') === 'true';
+        const safeFilename = loaded.meta.name.replace(/["\\\r\n]/g, '_');
+        const allowInline = !forceDownload && (loaded.isSafeInlineImage || loaded.meta.mimeType.startsWith('audio/'));
+        setCors(req, res, allowedOrigins);
+        res.writeHead(200, {
+          'content-type': loaded.meta.mimeType,
+          'content-length': String(loaded.data.length),
+          'content-disposition': `${allowInline ? 'inline' : 'attachment'}; filename="${safeFilename}"`,
+          'x-content-type-options': 'nosniff',
+          'content-security-policy': "default-src 'none'; sandbox",
+          'cache-control': 'private, max-age=3600',
+        });
+        res.end(loaded.data);
         return;
       }
 
@@ -949,8 +1017,11 @@ export async function startHarnessServer(
       if (method === 'POST' && path === '/api/sessions') {
         const body = await readJsonBody(req);
         const prompt = String(body.prompt ?? '').trim();
-        if (!prompt) {
-          sendJson(req, res, 400, { error: 'prompt is required' }, allowedOrigins);
+        const attachmentIds = Array.isArray(body.attachmentIds)
+          ? body.attachmentIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+          : [];
+        if (!prompt && attachmentIds.length === 0) {
+          sendJson(req, res, 400, { error: 'prompt or attachmentIds is required' }, allowedOrigins);
           return;
         }
         const approvalMode = typeof body.approvalMode === 'string' ? (body.approvalMode as ApprovalMode) : undefined;
@@ -974,13 +1045,42 @@ export async function startHarnessServer(
         const modelId = typeof body.modelId === 'string' && body.modelId.trim() ? body.modelId.trim() : undefined;
         const modelName = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
         const targetSid = typeof body.sessionId === 'string' ? body.sessionId : undefined;
+        const allowQueue = body.queue === true;
         if (targetSid && controller.isSessionRunning(targetSid)) {
+          if (allowQueue) {
+            try {
+              const queuedRes = await controller.enqueueMessage({
+                sessionId: targetSid,
+                prompt,
+                attachmentIds: attachmentIds.length > 0 ? attachmentIds : undefined,
+                maxTurns: typeof body.maxTurns === 'number' ? body.maxTurns : undefined,
+                approvalMode,
+                modelId,
+                model: modelName,
+                thinkingLevel,
+              });
+              if (!queuedRes.queued) queuedRes.promise.catch(() => {});
+              sendJson(
+                req,
+                res,
+                202,
+                queuedRes.queued
+                  ? { sessionId: queuedRes.sessionId, queued: true, queueItem: queuedRes.queueItem, queue: queuedRes.queue }
+                  : { sessionId: queuedRes.sessionId, queued: false },
+                allowedOrigins,
+              );
+            } catch (err) {
+              sendJson(req, res, 400, { error: err instanceof Error ? err.message : 'Unable to queue message' }, allowedOrigins);
+            }
+            return;
+          }
           sendJson(req, res, 409, { error: 'This chat is already running. Stop the current response before sending another message.' }, allowedOrigins);
           return;
         }
         const { sessionId, promise } = controller.startMessage({
           sessionId: targetSid,
           prompt,
+          attachmentIds: attachmentIds.length > 0 ? attachmentIds : undefined,
           maxTurns: typeof body.maxTurns === 'number' ? body.maxTurns : undefined,
           approvalMode,
           modelId,
@@ -996,7 +1096,13 @@ export async function startHarnessServer(
       if (method === 'POST' && msgMatch) {
         const body = await readJsonBody(req);
         const prompt = String(body.prompt ?? '').trim();
-        if (!prompt) { sendJson(req, res, 400, { error: 'prompt is required' }, allowedOrigins); return; }
+        const attachmentIds = Array.isArray(body.attachmentIds)
+          ? body.attachmentIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+          : [];
+        if (!prompt && attachmentIds.length === 0) {
+          sendJson(req, res, 400, { error: 'prompt or attachmentIds is required' }, allowedOrigins);
+          return;
+        }
         const approvalMode = typeof body.approvalMode === 'string' ? (body.approvalMode as ApprovalMode) : undefined;
         if (approvalMode && !['autonomous', 'ask', 'allowlist', 'turbo'].includes(approvalMode)) {
           sendJson(req, res, 400, { error: 'invalid approvalMode' }, allowedOrigins);
@@ -1018,13 +1124,42 @@ export async function startHarnessServer(
         const modelId = typeof body.modelId === 'string' && body.modelId.trim() ? body.modelId.trim() : undefined;
         const modelName = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
         const targetSid = safeDecodeParam(msgMatch[1]!);
+        const allowQueue = body.queue === true;
         if (controller.isSessionRunning(targetSid)) {
+          if (allowQueue) {
+            try {
+              const queuedRes = await controller.enqueueMessage({
+                sessionId: targetSid,
+                prompt,
+                attachmentIds: attachmentIds.length > 0 ? attachmentIds : undefined,
+                maxTurns: typeof body.maxTurns === 'number' ? body.maxTurns : undefined,
+                approvalMode,
+                modelId,
+                model: modelName,
+                thinkingLevel,
+              });
+              if (!queuedRes.queued) queuedRes.promise.catch(() => {});
+              sendJson(
+                req,
+                res,
+                202,
+                queuedRes.queued
+                  ? { sessionId: queuedRes.sessionId, queued: true, queueItem: queuedRes.queueItem, queue: queuedRes.queue }
+                  : { sessionId: queuedRes.sessionId, queued: false },
+                allowedOrigins,
+              );
+            } catch (err) {
+              sendJson(req, res, 400, { error: err instanceof Error ? err.message : 'Unable to queue message' }, allowedOrigins);
+            }
+            return;
+          }
           sendJson(req, res, 409, { error: 'This chat is already running. Stop the current response before sending another message.' }, allowedOrigins);
           return;
         }
         const { sessionId, promise } = controller.startMessage({
           sessionId: targetSid,
           prompt,
+          attachmentIds: attachmentIds.length > 0 ? attachmentIds : undefined,
           maxTurns: typeof body.maxTurns === 'number' ? body.maxTurns : undefined,
           approvalMode,
           modelId,
@@ -1034,6 +1169,94 @@ export async function startHarnessServer(
         promise.catch(() => {});
         sendJson(req, res, 202, { sessionId }, allowedOrigins);
         return;
+      }
+      const queueSendNowMatch = path.match(/^\/api\/sessions\/([^/]+)\/queue\/([^/]+)\/send-now$/);
+      if (method === 'POST' && queueSendNowMatch) {
+        const sid = safeDecodeParam(queueSendNowMatch[1]!);
+        const qid = safeDecodeParam(queueSendNowMatch[2]!);
+        const ok = controller.sendQueuedMessageNow(sid, qid);
+        if (!ok) {
+          sendJson(req, res, 404, { error: 'Queued message not found' }, allowedOrigins);
+          return;
+        }
+        sendJson(req, res, 202, { sessionId: sid, dispatched: true, queue: controller.listQueuedMessages(sid) }, allowedOrigins);
+        return;
+      }
+      const queueItemMatch = path.match(/^\/api\/sessions\/([^/]+)\/queue\/([^/]+)$/);
+      if (method === 'DELETE' && queueItemMatch) {
+        const sid = safeDecodeParam(queueItemMatch[1]!);
+        const qid = safeDecodeParam(queueItemMatch[2]!);
+        const removed = controller.removeQueuedMessage(sid, qid);
+        if (!removed) {
+          sendJson(req, res, 404, { error: 'Queued message not found' }, allowedOrigins);
+          return;
+        }
+        sendJson(req, res, 200, { removed: true, queue: controller.listQueuedMessages(sid) }, allowedOrigins);
+        return;
+      }
+      const queueListMatch = path.match(/^\/api\/sessions\/([^/]+)\/queue$/);
+      if (queueListMatch) {
+        const sid = safeDecodeParam(queueListMatch[1]!);
+        if (method === 'GET') {
+          sendJson(req, res, 200, { queue: controller.listQueuedMessages(sid) }, allowedOrigins);
+          return;
+        }
+        if (method === 'POST') {
+          const body = await readJsonBody(req);
+          const prompt = String(body.prompt ?? '').trim();
+          const attachmentIds = Array.isArray(body.attachmentIds)
+            ? body.attachmentIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+            : [];
+          if (!prompt && attachmentIds.length === 0) {
+            sendJson(req, res, 400, { error: 'prompt or attachmentIds is required' }, allowedOrigins);
+            return;
+          }
+          const approvalMode = typeof body.approvalMode === 'string' ? (body.approvalMode as ApprovalMode) : undefined;
+          if (approvalMode && !['autonomous', 'ask', 'allowlist', 'turbo'].includes(approvalMode)) {
+            sendJson(req, res, 400, { error: 'invalid approvalMode' }, allowedOrigins);
+            return;
+          }
+          const rawThinking = typeof body.thinkingLevel === 'string'
+            ? body.thinkingLevel
+            : typeof body.reasoningEffort === 'string'
+              ? body.reasoningEffort
+              : undefined;
+          let thinkingLevel: ThinkingLevel | undefined;
+          if (rawThinking !== undefined && rawThinking.trim() !== '') {
+            thinkingLevel = normalizeThinkingLevel(rawThinking);
+            if (!thinkingLevel) {
+              sendJson(req, res, 400, { error: 'invalid thinkingLevel (expected default, off, low, medium, high, or max)' }, allowedOrigins);
+              return;
+            }
+          }
+          const modelId = typeof body.modelId === 'string' && body.modelId.trim() ? body.modelId.trim() : undefined;
+          const modelName = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
+          try {
+            const queuedRes = await controller.enqueueMessage({
+              sessionId: sid,
+              prompt,
+              attachmentIds: attachmentIds.length > 0 ? attachmentIds : undefined,
+              maxTurns: typeof body.maxTurns === 'number' ? body.maxTurns : undefined,
+              approvalMode,
+              modelId,
+              model: modelName,
+              thinkingLevel,
+            });
+            if (!queuedRes.queued) queuedRes.promise.catch(() => {});
+            sendJson(
+              req,
+              res,
+              202,
+              queuedRes.queued
+                ? { sessionId: queuedRes.sessionId, queued: true, queueItem: queuedRes.queueItem, queue: queuedRes.queue }
+                : { sessionId: queuedRes.sessionId, queued: false },
+              allowedOrigins,
+            );
+          } catch (err) {
+            sendJson(req, res, 400, { error: err instanceof Error ? err.message : 'Unable to queue message' }, allowedOrigins);
+          }
+          return;
+        }
       }
       const cancelMatch = path.match(/^\/api\/sessions\/([^/]+)\/cancel$/);
       if (method === 'POST' && cancelMatch) {

@@ -145,7 +145,10 @@ export function buildCliPrompt(messages: ChatMessage[], tools: ToolSpec[]): { sy
     if (msg.role === 'system') {
       if (msg.content.trim()) systemParts.push(msg.content.trim());
     } else if (msg.role === 'user') {
-      transcript.push(`User:\n${msg.content}`);
+      const imageNote = msg.images?.length
+        ? `\n[Attached image(s): ${msg.images.map(img => img.name ?? img.mimeType).join(', ')}]`
+        : '';
+      transcript.push(`User:\n${msg.content}${imageNote}`);
     } else if (msg.role === 'assistant') {
       let body = msg.content || '';
       if (msg.toolCalls && msg.toolCalls.length > 0) {

@@ -143,14 +143,60 @@ export function formatTokenCount(count: number): string {
   return String(Math.round(count));
 }
 
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function attachmentRawUrl(attachmentId: string, download = false): string {
+  return `/api/attachments/${encodeURIComponent(attachmentId)}${download ? '?download=1' : ''}`;
+}
+
+export function workspaceRawUrl(relPath: string, options?: { download?: boolean; resolve?: boolean }): string {
+  const params = new URLSearchParams({ path: relPath });
+  if (options?.download) params.set('download', '1');
+  if (options?.resolve) params.set('resolve', '1');
+  return `/api/workspace/raw?${params.toString()}`;
+}
+
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const commaIdx = result.indexOf(',');
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => reject(reader.error ?? new Error('Failed to read file'));
+    reader.readAsDataURL(file);
+  });
+}
+
+export async function uploadAttachmentFile(file: File): Promise<import('./types').MessageAttachmentDto> {
+  const dataBase64 = await readFileAsBase64(file);
+  const res = await apiJson<{ attachment: import('./types').MessageAttachmentDto }>('/api/attachments', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      name: file.name || 'attachment.bin',
+      mimeType: file.type || undefined,
+      dataBase64,
+    }),
+  });
+  return res.attachment;
+}
+
 export function eventsToFeed(events: SessionEventDto[], reversibleReceiptIds: Set<string>): FeedItem[] {
   const out: FeedItem[] = [];
   events.forEach((ev, idx) => {
-    if (ev.kind === 'user' && ev.text) {
+    if (ev.kind === 'user' && (ev.text || (ev.attachments && ev.attachments.length > 0))) {
       out.push({
         id: `ev-u-${idx}`,
         kind: 'user',
-        text: ev.text,
+        text: ev.text ?? '',
+        ...(ev.attachments && ev.attachments.length > 0 ? { attachments: ev.attachments } : {}),
         at: ev.at,
         ...(ev.modelId ? { modelId: ev.modelId } : {}),
         ...(ev.modelLabel ? { modelLabel: ev.modelLabel } : {}),

@@ -105,7 +105,24 @@ export class AnthropicModel implements LanguageModel {
         // Guard against Anthropic's 400 error on empty text blocks
         pushBlocks('assistant', blocks.length ? blocks : [{ type: 'text', text: ' ' }]);
       } else {
-        pushBlocks('user', [{ type: 'text', text: msg.content || ' ' }]);
+        const blocks: Array<Record<string, unknown>> = [];
+        const allowedAnthropicImageTypes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+        for (const img of msg.images ?? []) {
+          if (allowedAnthropicImageTypes.has(img.mimeType) && img.base64) {
+            blocks.push({
+              type: 'image',
+              source: {
+                type: 'base64',
+                media_type: img.mimeType,
+                data: img.base64,
+              },
+            });
+          }
+        }
+        if (msg.content || blocks.length === 0) {
+          blocks.push({ type: 'text', text: msg.content || ' ' });
+        }
+        pushBlocks('user', blocks);
       }
     }
 

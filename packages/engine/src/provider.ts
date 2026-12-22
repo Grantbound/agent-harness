@@ -175,6 +175,48 @@ function normalizeReasoningEffort(raw?: string): string | undefined {
   return openAiReasoningEffort(raw);
 }
 
+function serializeOpenAiMessage(message: ChatMessage, codec: ToolNameCodec): Record<string, unknown> {
+  if (message.role === 'tool') {
+    return { role: 'tool', content: message.content, tool_call_id: message.toolCallId };
+  }
+  if (message.role === 'assistant' && message.toolCalls?.length) {
+    return {
+      role: 'assistant',
+      content: message.content || null,
+      ...(message.reasoningContent ? { reasoning_content: message.reasoningContent } : {}),
+      tool_calls: message.toolCalls.map(call => ({
+        id: call.id,
+        type: 'function',
+        function: { name: codec.toWire(call.name), arguments: call.arguments },
+        ...(call.extraContent ? { extra_content: call.extraContent } : {}),
+      })),
+    };
+  }
+  if (message.role === 'user' && message.images && message.images.length > 0) {
+    const parts: Array<Record<string, unknown>> = [];
+    if (message.content) {
+      parts.push({ type: 'text', text: message.content });
+    }
+    for (const img of message.images) {
+      if (img.base64 && img.mimeType) {
+        parts.push({
+          type: 'image_url',
+          image_url: { url: `data:${img.mimeType};base64,${img.base64}` },
+        });
+      }
+    }
+    return {
+      role: 'user',
+      content: parts.length > 0 ? parts : message.content,
+    };
+  }
+  return {
+    role: message.role,
+    content: message.content,
+    ...(message.role === 'assistant' && message.reasoningContent ? { reasoning_content: message.reasoningContent } : {}),
+  };
+}
+
 export class OpenAiCompatibleModel implements LanguageModel {
   constructor(
     private readonly options: {
@@ -207,29 +249,7 @@ export class OpenAiCompatibleModel implements LanguageModel {
       model: this.options.model,
       ...(wireEffort ? { reasoning_effort: wireEffort } : {}),
       ...(this.options.maxTokens && this.options.maxTokens > 0 ? { max_tokens: this.options.maxTokens } : {}),
-      messages: messages.map(message => {
-        if (message.role === 'tool') {
-          return { role: 'tool', content: message.content, tool_call_id: message.toolCallId };
-        }
-        if (message.role === 'assistant' && message.toolCalls?.length) {
-          return {
-            role: 'assistant',
-            content: message.content || null,
-            ...(message.reasoningContent ? { reasoning_content: message.reasoningContent } : {}),
-            tool_calls: message.toolCalls.map(call => ({
-              id: call.id,
-              type: 'function',
-              function: { name: codec.toWire(call.name), arguments: call.arguments },
-              ...(call.extraContent ? { extra_content: call.extraContent } : {}),
-            })),
-          };
-        }
-        return {
-          role: message.role,
-          content: message.content,
-          ...(message.role === 'assistant' && message.reasoningContent ? { reasoning_content: message.reasoningContent } : {}),
-        };
-      }),
+      messages: messages.map(message => serializeOpenAiMessage(message, codec)),
       ...(tools.length > 0
         ? {
             tools: tools.map(tool => ({
@@ -327,29 +347,7 @@ export class OpenAiCompatibleModel implements LanguageModel {
       stream_options: { include_usage: true },
       ...(wireEffort ? { reasoning_effort: wireEffort } : {}),
       ...(this.options.maxTokens && this.options.maxTokens > 0 ? { max_tokens: this.options.maxTokens } : {}),
-      messages: messages.map(message => {
-        if (message.role === 'tool') {
-          return { role: 'tool', content: message.content, tool_call_id: message.toolCallId };
-        }
-        if (message.role === 'assistant' && message.toolCalls?.length) {
-          return {
-            role: 'assistant',
-            content: message.content || null,
-            ...(message.reasoningContent ? { reasoning_content: message.reasoningContent } : {}),
-            tool_calls: message.toolCalls.map(call => ({
-              id: call.id,
-              type: 'function',
-              function: { name: codec.toWire(call.name), arguments: call.arguments },
-              ...(call.extraContent ? { extra_content: call.extraContent } : {}),
-            })),
-          };
-        }
-        return {
-          role: message.role,
-          content: message.content,
-          ...(message.role === 'assistant' && message.reasoningContent ? { reasoning_content: message.reasoningContent } : {}),
-        };
-      }),
+      messages: messages.map(message => serializeOpenAiMessage(message, codec)),
       ...(tools.length > 0
         ? {
             tools: tools.map(tool => ({
