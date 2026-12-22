@@ -1,6 +1,6 @@
 {
   "name": "@grantbound/harness-engine",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Grantbound-governed coding agent engine: resources, capabilities, streaming loop, compaction, sandbox, checkpoints, hooks, and MCP.",
   "type": "module",
   "main": "dist/src/index.js",
