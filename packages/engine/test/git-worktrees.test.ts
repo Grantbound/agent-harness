@@ -43,6 +43,7 @@ async function createTempGitRepo(prefix = 'gb-git-wt-'): Promise<string> {
   git(canon, ['init', '-b', 'main']);
   git(canon, ['config', 'user.name', 'Test User']);
   git(canon, ['config', 'user.email', 'test@example.com']);
+  git(canon, ['config', 'core.autocrlf', 'false']);
   await writeFile(join(canon, 'README.md'), '# Test Repo\nline 2\nline 3\n', 'utf8');
   git(canon, ['add', 'README.md']);
   git(canon, ['commit', '-m', 'initial commit']);

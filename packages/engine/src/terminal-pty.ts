@@ -243,6 +243,11 @@ export function detectPtyBackend(): PtyBackendKind {
 
 function resolveDefaultShell(preferred?: string): string {
   if (preferred?.trim()) return preferred.trim();
+  if (process.platform === 'win32') {
+    const bashProbe = spawnSync('bash', ['--version'], { stdio: 'ignore', timeout: 2000 });
+    if (bashProbe.status === 0) return 'bash';
+    return process.env.COMSPEC?.trim() || 'cmd.exe';
+  }
   const envShell = process.env.SHELL?.trim();
   if (envShell && existsSync(envShell)) return envShell;
   if (existsSync('/bin/bash')) return '/bin/bash';
@@ -410,13 +415,19 @@ export class TerminalSessionManager extends EventEmitter {
         stdio: ['pipe', 'pipe', 'pipe'],
       });
     } else {
-      child = spawn(shell, ['-i'], {
+      const pipeArgs = process.platform === 'win32'
+        ? (/cmd(\.exe)?$/i.test(shell) ? [] : ['--noprofile', '--norc'])
+        : ['-i'];
+      child = spawn(shell, pipeArgs, {
         cwd,
         env,
         detached: process.platform !== 'win32',
         stdio: ['pipe', 'pipe', 'pipe'],
       });
     }
+    child.stdin?.on('error', () => {
+      /* ignore async EPIPE when terminal exits mid-write */
+    });
 
     const redactor = this.secrets ? this.secrets.createRedactor() : undefined;
     let resolveExit!: () => void;
