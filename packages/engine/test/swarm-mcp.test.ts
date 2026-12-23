@@ -175,7 +175,8 @@ test('SwarmBoard post/read, @mention extraction, task CRUD, persistence, and Gra
     const caps = registerSwarmBoardCapabilities(grantbound, reopened, 'agent:coder');
     assert.deepEqual(caps.map(c => c.id), [...SWARM_CAPABILITIES]);
     for (const cap of caps) {
-      assert.equal(cap.risk, 'low');
+      const expectedRisk = (cap.id === 'harness.swarm.post' || cap.id === 'harness.swarm.task_upsert') ? 'medium' : 'low';
+      assert.equal(cap.risk, expectedRisk);
     }
     allowCapabilitiesFor(grantbound, coder.id, [...SWARM_CAPABILITIES]);
 

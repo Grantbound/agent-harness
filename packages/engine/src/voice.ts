@@ -155,7 +155,16 @@ export function validateVoiceEndpoint(endpoint: string, allowRemoteEndpoint = fa
   return { url: parsed, isLoopback: loopback };
 }
 
-/** Validate a voice CLI binary path (blocks shell metacharacters, control chars, traversal, and non-voice binaries for local-cli). */
+const FORBIDDEN_CUSTOM_CMD_BASENAMES = new Set([
+  'sh', 'bash', 'zsh', 'dash', 'fish', 'ksh', 'csh', 'tcsh',
+  'cmd', 'cmd.exe', 'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe',
+  'node', 'node.exe', 'deno', 'bun', 'python', 'python3', 'python.exe', 'python3.exe',
+  'perl', 'ruby', 'php', 'lua', 'awk', 'gawk', 'osascript',
+  'curl', 'wget', 'nc', 'ncat', 'netcat', 'ssh', 'scp', 'sftp', 'rsync',
+  'env', 'exec', 'xargs', 'find', 'sudo', 'su', 'doas', 'open', 'xdg-open',
+]);
+
+/** Validate a voice CLI binary path (blocks shell metacharacters, control chars, traversal, shells/interpreters for custom-cmd, and non-voice binaries for local-cli). */
 export function validateVoiceBinaryPath(binaryPath: string, mode: 'local-cli' | 'custom-cmd'): string {
   const trimmed = binaryPath.trim();
   if (!trimmed || CONTROL_OR_META_RE.test(trimmed)) {
@@ -165,11 +174,13 @@ export function validateVoiceBinaryPath(binaryPath: string, mode: 'local-cli' | 
   if (segments.includes('..')) {
     throw new Error('VOICE_INVALID_BINARY: path traversal segments are not allowed');
   }
+  const base = basename(trimmed).toLowerCase();
   if (mode === 'local-cli') {
-    const base = basename(trimmed).toLowerCase();
     if (!ALLOWED_LOCAL_CLI_BASENAMES.has(base)) {
       throw new Error(`VOICE_BINARY_NOT_ALLOWLISTED: "${base}" is not an allowed local-cli speech binary`);
     }
+  } else if (FORBIDDEN_CUSTOM_CMD_BASENAMES.has(base)) {
+    throw new Error(`VOICE_BINARY_FORBIDDEN: "${base}" cannot be used as a custom-cmd voice transcription binary`);
   }
   return trimmed;
 }
@@ -398,7 +409,18 @@ export async function transcribeAudio(
       const host = parsedEndpoint.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '');
       if (host && !/^[\d.]+$/.test(host) && !host.includes(':')) {
         const { lookup } = await import('node:dns/promises');
-        const records = await lookup(host, { all: true }).catch(() => [] as Array<{ address: string }>);
+        let records: Array<{ address: string }>;
+        try {
+          records = await lookup(host, { all: true });
+        } catch (err) {
+          if (!options.fetchFn) {
+            throw new Error(`VOICE_DNS_FAILED: could not resolve "${host}": ${err instanceof Error ? err.message : String(err)}`);
+          }
+          records = [];
+        }
+        if (!options.fetchFn && records.length === 0) {
+          throw new Error(`VOICE_DNS_FAILED: no DNS records found for "${host}"`);
+        }
         for (const rec of records) {
           if (isPrivateOrMetadataHost(rec.address)) {
             throw new Error('VOICE_PRIVATE_ENDPOINT_BLOCKED: remote voice endpoint resolved to a private or metadata IP');
@@ -465,6 +487,11 @@ export async function transcribeAudio(
       }
       binary = validateVoiceBinaryPath(tokens[0]!, 'custom-cmd');
       args = tokens.slice(1);
+      for (const arg of args) {
+        if (CONTROL_OR_META_RE.test(arg)) {
+          throw new Error('VOICE_INVALID_ARG: custom-cmd arguments cannot contain control or shell metacharacters');
+        }
+      }
       if (!template.includes('{file}')) {
         args.push(wavPath);
       }

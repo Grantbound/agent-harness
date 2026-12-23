@@ -28,6 +28,7 @@ export interface SwarmMessage {
   sender: string;
   text: string;
   mentions: string[];
+  provenance?: string[];
   createdAt: string;
 }
 
@@ -36,6 +37,7 @@ export interface PostSwarmMessageOptions {
   sender: string;
   text: string;
   mentions?: string[];
+  provenance?: string[];
 }
 
 export interface ReadSwarmMessagesOptions {
@@ -53,6 +55,7 @@ export interface SwarmTask {
   status: SwarmTaskStatus;
   owner: string | null;
   createdBy: string | null;
+  provenance?: string[];
   createdAt: string;
   updatedAt: string;
 }
@@ -65,6 +68,7 @@ export interface CreateSwarmTaskOptions {
   status?: SwarmTaskStatus;
   owner?: string | null;
   createdBy?: string | null;
+  provenance?: string[];
 }
 
 export interface UpdateSwarmTaskPatch {
@@ -73,6 +77,7 @@ export interface UpdateSwarmTaskPatch {
   status?: SwarmTaskStatus;
   owner?: string | null;
   channel?: string;
+  provenance?: string[];
 }
 
 export interface SwarmBoardOptions {
@@ -88,6 +93,7 @@ CREATE TABLE IF NOT EXISTS swarm_messages (
   sender TEXT NOT NULL,
   text TEXT NOT NULL,
   mentions TEXT NOT NULL DEFAULT '[]',
+  provenance_json TEXT NOT NULL DEFAULT '[]',
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS swarm_messages_channel_seq ON swarm_messages(channel, seq);
@@ -100,6 +106,7 @@ CREATE TABLE IF NOT EXISTS swarm_tasks (
   status TEXT NOT NULL DEFAULT 'pending',
   owner TEXT,
   created_by TEXT,
+  provenance_json TEXT NOT NULL DEFAULT '[]',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -138,6 +145,26 @@ export function extractMentions(text: string, explicit?: string[]): string[] {
   return result;
 }
 
+function normalizeProvenance(raw?: readonly string[]): string[] {
+  if (!raw || raw.length === 0) return [];
+  const seen = new Set<string>();
+  for (const tag of raw) {
+    if (typeof tag === 'string' && tag.trim()) seen.add(tag.trim());
+  }
+  return [...seen];
+}
+
+function parseProvenanceJson(raw?: string | null): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      return normalizeProvenance(parsed.filter((v): v is string => typeof v === 'string'));
+    }
+  } catch { /* ignore */ }
+  return [];
+}
+
 function assertTaskStatus(status: string): SwarmTaskStatus {
   if (!VALID_TASK_STATUSES.has(status as SwarmTaskStatus)) {
     throw new Error(`SWARM_INVALID_TASK_STATUS: "${status}" (expected pending, in_progress, done, or blocked)`);
@@ -151,6 +178,7 @@ interface MessageRow {
   sender: string;
   text: string;
   mentions: string;
+  provenance_json?: string | null;
   created_at: string;
 }
 
@@ -162,6 +190,7 @@ interface TaskRow {
   status: string;
   owner: string | null;
   created_by: string | null;
+  provenance_json?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -176,17 +205,20 @@ function rowToMessage(row: MessageRow): SwarmMessage {
   } catch {
     mentions = [];
   }
+  const provenance = parseProvenanceJson(row.provenance_json);
   return {
     seq: Number(row.seq),
     channel: row.channel,
     sender: row.sender,
     text: row.text,
     mentions,
+    ...(provenance.length > 0 ? { provenance } : {}),
     createdAt: row.created_at,
   };
 }
 
 function rowToTask(row: TaskRow): SwarmTask {
+  const provenance = parseProvenanceJson(row.provenance_json);
   return {
     id: row.id,
     channel: row.channel,
@@ -195,6 +227,7 @@ function rowToTask(row: TaskRow): SwarmTask {
     status: VALID_TASK_STATUSES.has(row.status as SwarmTaskStatus) ? (row.status as SwarmTaskStatus) : 'pending',
     owner: row.owner ?? null,
     createdBy: row.created_by ?? null,
+    ...(provenance.length > 0 ? { provenance } : {}),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -236,6 +269,17 @@ export class SwarmBoard {
       /* ignore */
     }
     this.db.exec(SWARM_BOARD_SCHEMA);
+    // Safe additive schema migrations for pre-existing swarm.db files
+    for (const stmt of [
+      "ALTER TABLE swarm_messages ADD COLUMN provenance_json TEXT NOT NULL DEFAULT '[]'",
+      "ALTER TABLE swarm_tasks ADD COLUMN provenance_json TEXT NOT NULL DEFAULT '[]'",
+    ]) {
+      try {
+        this.db.exec(stmt);
+      } catch {
+        /* column already exists */
+      }
+    }
   }
 
   private assertOpen(): void {
@@ -252,18 +296,20 @@ export class SwarmBoard {
     if (!text.trim()) throw new Error('SWARM_TEXT_REQUIRED');
     const channel = opts.channel?.trim() || this.defaultChannel;
     const mentions = extractMentions(text, opts.mentions);
+    const provenance = normalizeProvenance(opts.provenance);
     const createdAt = new Date().toISOString();
 
     const stmt = this.db.prepare(
-      'INSERT INTO swarm_messages (channel, sender, text, mentions, created_at) VALUES (?, ?, ?, ?, ?)',
+      'INSERT INTO swarm_messages (channel, sender, text, mentions, provenance_json, created_at) VALUES (?, ?, ?, ?, ?, ?)',
     );
-    const info = stmt.run(channel, sender, text, JSON.stringify(mentions), createdAt);
+    const info = stmt.run(channel, sender, text, JSON.stringify(mentions), JSON.stringify(provenance), createdAt);
     return {
       seq: Number(info.lastInsertRowid),
       channel,
       sender,
       text,
       mentions,
+      ...(provenance.length > 0 ? { provenance } : {}),
       createdAt,
     };
   }
@@ -286,13 +332,13 @@ export class SwarmBoard {
     }
 
     if (!mentionFor) {
-      const sql = `SELECT seq, channel, sender, text, mentions, created_at FROM swarm_messages WHERE ${clauses.join(' AND ')} ORDER BY seq ASC LIMIT ?`;
+      const sql = `SELECT seq, channel, sender, text, mentions, provenance_json, created_at FROM swarm_messages WHERE ${clauses.join(' AND ')} ORDER BY seq ASC LIMIT ?`;
       const rows = this.db.prepare(sql).all(...params, limit) as unknown as MessageRow[];
       return rows.map(rowToMessage);
     }
 
     // Filter mentionFor in JS to preserve exact token matching against the JSON array (and match `@all`)
-    const sql = `SELECT seq, channel, sender, text, mentions, created_at FROM swarm_messages WHERE ${clauses.join(' AND ')} ORDER BY seq ASC`;
+    const sql = `SELECT seq, channel, sender, text, mentions, provenance_json, created_at FROM swarm_messages WHERE ${clauses.join(' AND ')} ORDER BY seq ASC`;
     const rows = this.db.prepare(sql).all(...params) as unknown as MessageRow[];
     const matched: SwarmMessage[] = [];
     const targetLower = mentionFor.toLowerCase();
@@ -320,13 +366,14 @@ export class SwarmBoard {
     const description = typeof opts.description === 'string' ? opts.description : '';
     const owner = opts.owner ? opts.owner.trim() || null : null;
     const createdBy = opts.createdBy ? opts.createdBy.trim() || null : null;
+    const provenance = normalizeProvenance(opts.provenance);
     const now = new Date().toISOString();
 
     this.db
       .prepare(
-        'INSERT INTO swarm_tasks (id, channel, title, description, status, owner, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'INSERT INTO swarm_tasks (id, channel, title, description, status, owner, created_by, provenance_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       )
-      .run(id, channel, title, description, status, owner, createdBy, now, now);
+      .run(id, channel, title, description, status, owner, createdBy, JSON.stringify(provenance), now, now);
 
     return {
       id,
@@ -336,6 +383,7 @@ export class SwarmBoard {
       status,
       owner,
       createdBy,
+      ...(provenance.length > 0 ? { provenance } : {}),
       createdAt: now,
       updatedAt: now,
     };
@@ -345,7 +393,7 @@ export class SwarmBoard {
     this.assertOpen();
     const row = this.db
       .prepare(
-        'SELECT id, channel, title, description, status, owner, created_by, created_at, updated_at FROM swarm_tasks WHERE id = ?',
+        'SELECT id, channel, title, description, status, owner, created_by, provenance_json, created_at, updated_at FROM swarm_tasks WHERE id = ?',
       )
       .get(id) as unknown as TaskRow | undefined;
     return row ? rowToTask(row) : undefined;
@@ -363,13 +411,14 @@ export class SwarmBoard {
     const nextOwner =
       patch.owner !== undefined ? (patch.owner === null ? null : patch.owner.trim() || null) : existing.owner;
     const nextChannel = patch.channel !== undefined ? patch.channel.trim() || existing.channel : existing.channel;
+    const mergedProvenance = normalizeProvenance([...(existing.provenance ?? []), ...(patch.provenance ?? [])]);
     const updatedAt = new Date().toISOString();
 
     this.db
       .prepare(
-        'UPDATE swarm_tasks SET channel = ?, title = ?, description = ?, status = ?, owner = ?, updated_at = ? WHERE id = ?',
+        'UPDATE swarm_tasks SET channel = ?, title = ?, description = ?, status = ?, owner = ?, provenance_json = ?, updated_at = ? WHERE id = ?',
       )
-      .run(nextChannel, nextTitle, nextDescription, nextStatus, nextOwner, updatedAt, id);
+      .run(nextChannel, nextTitle, nextDescription, nextStatus, nextOwner, JSON.stringify(mergedProvenance), updatedAt, id);
 
     return {
       ...existing,
@@ -378,6 +427,7 @@ export class SwarmBoard {
       description: nextDescription,
       status: nextStatus,
       owner: nextOwner,
+      ...(mergedProvenance.length > 0 ? { provenance: mergedProvenance } : {}),
       updatedAt,
     };
   }
@@ -393,6 +443,7 @@ export class SwarmBoard {
           status: opts.status,
           owner: opts.owner,
           channel: opts.channel,
+          provenance: opts.provenance,
         })!;
       }
     }
@@ -412,7 +463,7 @@ export class SwarmBoard {
       params.push(assertTaskStatus(status));
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    const sql = `SELECT id, channel, title, description, status, owner, created_by, created_at, updated_at FROM swarm_tasks ${where} ORDER BY created_at ASC, id ASC`;
+    const sql = `SELECT id, channel, title, description, status, owner, created_by, provenance_json, created_at, updated_at FROM swarm_tasks ${where} ORDER BY created_at ASC, id ASC`;
     const rows = this.db.prepare(sql).all(...params) as unknown as TaskRow[];
     return rows.map(rowToTask);
   }
@@ -449,7 +500,7 @@ export function registerSwarmBoardCapabilities(
       operation: 'execute',
       version: '1.0',
       sensitivity: 'confidential',
-      risk: 'low',
+      risk: 'medium',
       sideEffects: ['swarm_board_write'],
       confirmation: 'none',
       idempotency: 'none',
@@ -464,7 +515,6 @@ export function registerSwarmBoardCapabilities(
         properties: {
           text: { type: 'string', description: 'Message content to post on the board.' },
           channel: { type: 'string', description: 'Optional swarm channel name (defaults to "default").' },
-          sender: { type: 'string', description: 'Optional sender identity override.' },
           mentions: {
             type: 'array',
             items: { type: 'string' },
@@ -475,12 +525,14 @@ export function registerSwarmBoardCapabilities(
       handler: async (input: unknown, context: ExecutionContext) => {
         const rec = asRecord(input);
         const text = typeof rec.text === 'string' ? rec.text : '';
-        const sender = optionalStr(rec, 'sender') ?? context.actorId ?? defaultSender;
+        // Derive sender strictly from authenticated Grantbound actorId — never trust caller input.sender spoofing
+        const sender = context.actorId?.trim() || defaultSender;
         const channel = optionalStr(rec, 'channel');
         const mentions = Array.isArray(rec.mentions)
           ? rec.mentions.filter((v): v is string => typeof v === 'string')
           : undefined;
-        return board.postMessage({ channel, sender, text, mentions });
+        const provenance = normalizeProvenance(context.provenance);
+        return board.postMessage({ channel, sender, text, mentions, provenance });
       },
     }),
 
@@ -515,7 +567,8 @@ export function registerSwarmBoardCapabilities(
         const mentionFor = optionalStr(rec, 'mentionFor');
         const messages = board.readMessages({ since, channel, limit, mentionFor });
         const latestSeq = messages.length > 0 ? messages[messages.length - 1]!.seq : (since ?? 0);
-        return { messages, latestSeq };
+        const provenance = normalizeProvenance(messages.flatMap(m => m.provenance ?? []));
+        return { messages, latestSeq, ...(provenance.length > 0 ? { provenance } : {}) };
       },
     }),
 
@@ -524,7 +577,7 @@ export function registerSwarmBoardCapabilities(
       operation: 'execute',
       version: '1.0',
       sensitivity: 'confidential',
-      risk: 'low',
+      risk: 'medium',
       sideEffects: ['swarm_board_write'],
       confirmation: 'none',
       idempotency: 'none',
@@ -561,11 +614,12 @@ export function registerSwarmBoardCapabilities(
             : typeof rec.owner === 'string'
               ? rec.owner.trim() || null
               : undefined;
+        const provenance = normalizeProvenance(context.provenance);
 
         if (id) {
           const existing = board.getTask(id);
           if (existing) {
-            const updated = board.updateTask(id, { title, description, status, owner, channel })!;
+            const updated = board.updateTask(id, { title, description, status, owner, channel, provenance })!;
             return { task: updated, created: false };
           }
         }
@@ -576,7 +630,8 @@ export function registerSwarmBoardCapabilities(
           description,
           status,
           owner: owner ?? null,
-          createdBy: context.actorId ?? defaultSender,
+          createdBy: context.actorId?.trim() || defaultSender,
+          provenance,
         });
         return { task: created, created: true };
       },
@@ -612,7 +667,8 @@ export function registerSwarmBoardCapabilities(
         const channel = optionalStr(rec, 'channel');
         const status = typeof rec.status === 'string' ? assertTaskStatus(rec.status) : undefined;
         const tasks = board.listTasks(channel, status);
-        return { tasks };
+        const provenance = normalizeProvenance(tasks.flatMap(t => t.provenance ?? []));
+        return { tasks, ...(provenance.length > 0 ? { provenance } : {}) };
       },
     }),
   ];

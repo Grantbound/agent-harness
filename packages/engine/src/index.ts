@@ -4,12 +4,14 @@ export {
   GUARDED_CAPABILITIES,
   EXTENDED_READONLY_CAPABILITIES,
   EXTENDED_MUTATING_CAPABILITIES,
+  ALL_MUTATING_CAPABILITIES,
   READONLY_MODE_CAPABILITIES,
   EXTERNAL_INPUT_GUARDED_CAPABILITIES,
   SAFE_SHELL_COMMAND_NO_METACHARS_REGEX,
   SAFE_SHELL_COMMAND_NO_SUBSHELL_REGEX,
   SAFE_RELATIVE_PATH_REGEX,
   isReadOnlyMode,
+  isUnsafeAllowlistCommandPrefix,
   installExternalInputGuardrailForCapability,
   safeCommandPrefixConditions,
   safePathPrefixConditions,
@@ -31,7 +33,7 @@ export {
   type CreateHarnessCupOptions,
   type HarnessRuntime,
 } from './host.js';
-export { runNamedSubagent, type RunNamedSubagentResult } from './run-subagent.js';
+export { runNamedSubagent, FORBIDDEN_SUBAGENT_CAPABILITIES, type RunNamedSubagentResult } from './run-subagent.js';
 export { researchEvalOutcome, apiKeyPresent } from './eval-score.js';
 export {
   createSubagent,
@@ -71,6 +73,7 @@ export {
 } from './web-tools.js';
 export {
   runAgentLoop,
+  wrapUntrustedToolOutput,
   type RunAgentLoopOptions,
   type LoopUsage,
   type LoopUsageEvent,
@@ -119,6 +122,7 @@ export { ensureHarnessLayout, loadHarnessState, skillCatalogText, type HarnessSt
 export {
   createModel,
   resolveModelConfig,
+  validateProviderBaseUrl,
   stripReasoning,
   createToolNameCodec,
   serializeOpenAiMessage,
@@ -171,6 +175,7 @@ export {
   runSandboxedCommand,
   escapeSbplString,
   buildSeatbeltProfile,
+  createStreamingRedactor,
   type OsSandboxKind,
   type SandboxedCommandResult,
 } from './sandbox.js';
@@ -235,6 +240,7 @@ export { createDefaultHooks, type DefaultHooksOptions } from './hooks.js';
 export { runEvaluatorSubagent, EVALUATOR_NAME } from './evaluator.js';
 export {
   createHttpMcpClient,
+  assertSafeMcpDns,
   loadAndMountWorkspaceMcp,
   readMcpConfigFile,
   writeMcpConfigFile,
@@ -289,6 +295,7 @@ export {
   varStorePath,
   assertValidVarName,
   assertSafeVarName,
+  redactSecretPatterns,
   BLOCKED_VAR_NAMES,
   type SecretScope,
   type SecretMetadata,

@@ -54,9 +54,7 @@ export const EXTENDED_READONLY_CAPABILITIES = [
   'harness.ask_user',
   'harness.schedule.list',
   'harness.skill.resource',
-  'harness.swarm.post',
   'harness.swarm.read',
-  'harness.swarm.task_upsert',
   'harness.swarm.task_list',
 ] as const;
 
@@ -77,6 +75,8 @@ export const EXTENDED_MUTATING_CAPABILITIES = [
   'harness.schedule.delete',
   'harness.evaluator.run',
   'harness.subagent.message',
+  'harness.swarm.post',
+  'harness.swarm.task_upsert',
 ] as const;
 
 export const READONLY_MODE_CAPABILITIES = [
@@ -99,7 +99,7 @@ export const READONLY_MODE_CAPABILITIES = [
   ...EXTENDED_READONLY_CAPABILITIES,
 ] as const;
 
-const ALL_MUTATING_CAPABILITIES: readonly string[] = [
+export const ALL_MUTATING_CAPABILITIES: readonly string[] = [
   ...GUARDED_CAPABILITIES,
   ...EXTENDED_MUTATING_CAPABILITIES,
 ];
@@ -120,6 +120,8 @@ export const EXTERNAL_INPUT_GUARDED_CAPABILITIES = [
   'harness.memory.write_json',
   'harness.view.emit',
   'harness.audit.query',
+  'web.fetch',
+  'web.search',
   ...EXTENDED_MUTATING_CAPABILITIES,
 ] as const;
 
@@ -224,15 +226,40 @@ function effectiveGuardedCapabilitiesFor(grantbound: Grantbound, subjectId: stri
 /** Regex denying shell chaining/substitution/redirection/newline metacharacters in allowlisted commands. */
 export const SAFE_SHELL_COMMAND_NO_METACHARS_REGEX = '^[^;&|`><\\r\\n]+$';
 export const SAFE_SHELL_COMMAND_NO_SUBSHELL_REGEX = '^(?!.*\\$\\()';
+/** Regex denying dangerous single-command exec/write/config-override flags in allowlisted shell prefixes. */
+export const SAFE_SHELL_COMMAND_NO_DANGEROUS_FLAGS_REGEX =
+  '^(?!.*(?:\\s|^)(?:-exec|--exec|--output(?:=|\\s)|--upload-pack(?:=|\\s)|--receive-pack(?:=|\\s)|--checkpoint-action(?:=|\\s)|-c\\s+core\\.|--config(?:=|\\s)|\\$\\{))';
 /** Regex denying absolute paths and parent-directory (`..`) traversal segments in allowlisted paths. */
 export const SAFE_RELATIVE_PATH_REGEX = '^(?!/)(?!.*(?:^|[\\\\/])\\.\\.(?:[\\\\/]|$))';
 
-/** Build declarative conditions for a safe `workspace.bash` command prefix rule without shell chaining metacharacters. */
+const UNSAFE_SINGLE_TOKEN_ALLOWLIST_PREFIXES = new Set([
+  'bash', 'sh', 'zsh', 'dash', 'ksh', 'fish', 'cmd', 'powershell', 'pwsh',
+  'python', 'python3', 'node', 'deno', 'bun', 'ruby', 'perl', 'php', 'lua',
+  'npx', 'uvx', 'pipx', 'find', 'xargs', 'env', 'sudo', 'su', 'doas',
+  'curl', 'wget', 'nc', 'ncat', 'socat', 'ssh', 'scp', 'rsync', 'tar', 'awk', 'sed',
+  'git', 'npm', 'pnpm', 'yarn', 'docker', 'kubectl', 'cargo',
+]);
+
+/** Returns true if a proposed `workspace.bash` Always-Allow prefix is empty or an unsafe generic interpreter/wrapper. */
+export function isUnsafeAllowlistCommandPrefix(prefix: string): boolean {
+  const clean = prefix.trim();
+  if (!clean) return true;
+  const tokens = clean.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return true;
+  const firstBase = tokens[0]!.replace(/^.*[/\\]/, '').replace(/\.exe$/i, '').toLowerCase();
+  if (tokens.length === 1 && UNSAFE_SINGLE_TOKEN_ALLOWLIST_PREFIXES.has(firstBase)) {
+    return true;
+  }
+  return false;
+}
+
+/** Build declarative conditions for a safe `workspace.bash` command prefix rule without shell chaining metacharacters or exec flags. */
 export function safeCommandPrefixConditions(prefix: string): DeclarativeCondition[] {
   return [
     conditions.inputPrefix('command', prefix),
     { field: 'input.command', op: 'regex', value: SAFE_SHELL_COMMAND_NO_METACHARS_REGEX },
     { field: 'input.command', op: 'regex', value: SAFE_SHELL_COMMAND_NO_SUBSHELL_REGEX },
+    { field: 'input.command', op: 'regex', value: SAFE_SHELL_COMMAND_NO_DANGEROUS_FLAGS_REGEX },
   ];
 }
 

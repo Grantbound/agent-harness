@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { safeHttpUrl } from '../api';
 import type { ConnectorDto, SecretMetaDto } from '../types';
 import {
   CheckIcon,
@@ -1233,34 +1234,39 @@ export function ConnectorsPage({
 
                         {conn.error && <div className="alert-error compact">{conn.error}</div>}
 
-                        {oauthInfo && (
-                          <div className="callout-info" style={{ padding: '10px 12px' }}>
-                            <KeyIcon size={14} />
-                            <div style={{ minWidth: 0, flex: 1 }}>
-                              <strong>OAuth 2.0 PKCE Ready ({oauthInfo.codeChallengeMethod ?? 'S256'})</strong>
-                              <p className="mono" style={{ wordBreak: 'break-all', fontSize: '11px' }}>
-                                {oauthInfo.url}
-                              </p>
-                              <div className="row-actions" style={{ marginTop: '6px' }}>
-                                <a
-                                  href={oauthInfo.url}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  className="btn primary tiny"
-                                >
-                                  Open Authorization Page
-                                </a>
-                                <button
-                                  type="button"
-                                  className="btn subtle tiny"
-                                  onClick={() => void handleCopySnippet(`oauth-${conn.name}`, oauthInfo.url)}
-                                >
-                                  <CopyIcon size={11} /> {copiedId === `oauth-${conn.name}` ? 'Copied' : 'Copy URL'}
-                                </button>
+                        {oauthInfo && (() => {
+                          const safeOAuthUrl = safeHttpUrl(oauthInfo.url);
+                          return (
+                            <div className="callout-info" style={{ padding: '10px 12px' }}>
+                              <KeyIcon size={14} />
+                              <div style={{ minWidth: 0, flex: 1 }}>
+                                <strong>OAuth 2.0 PKCE Ready ({oauthInfo.codeChallengeMethod ?? 'S256'})</strong>
+                                <p className="mono" style={{ wordBreak: 'break-all', fontSize: '11px' }}>
+                                  {oauthInfo.url}
+                                </p>
+                                <div className="row-actions" style={{ marginTop: '6px' }}>
+                                  {safeOAuthUrl && (
+                                    <a
+                                      href={safeOAuthUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="btn primary tiny"
+                                    >
+                                      Open Authorization Page
+                                    </a>
+                                  )}
+                                  <button
+                                    type="button"
+                                    className="btn subtle tiny"
+                                    onClick={() => void handleCopySnippet(`oauth-${conn.name}`, oauthInfo.url)}
+                                  >
+                                    <CopyIcon size={11} /> {copiedId === `oauth-${conn.name}` ? 'Copied' : 'Copy URL'}
+                                  </button>
+                                </div>
                               </div>
                             </div>
-                          </div>
-                        )}
+                          );
+                        })()}
 
                         <div className="connector-meta-row">
                           <span className="badge">confirmation: {conn.defaultConfirmation}</span>
@@ -1343,6 +1349,7 @@ export function ConnectorsPage({
               <div className="catalog-grid">
                 {filteredCatalog.map(entry => {
                   const isInstalled = configuredNames.has(entry.id);
+                  const safeDocsUrl = safeHttpUrl(entry.docsUrl);
                   return (
                     <div key={entry.id} className="panel-card catalog-card">
                       <div className="panel-card-header">
@@ -1375,9 +1382,9 @@ export function ConnectorsPage({
                           </span>
                         ))}
                       </div>
-                      {entry.docsUrl && (
+                      {safeDocsUrl && (
                         <div className="muted-tiny">
-                          <a href={entry.docsUrl} target="_blank" rel="noreferrer" className="md-link">
+                          <a href={safeDocsUrl} target="_blank" rel="noopener noreferrer" className="md-link">
                             Documentation ↗
                           </a>
                         </div>

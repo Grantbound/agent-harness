@@ -19,7 +19,7 @@ import {
   type MenuItemConstructorOptions,
   type WebContents,
 } from 'electron';
-import { listWorktrees, loadUserConfig, userConfigDir, type ApprovalMode } from '@grantbound/harness-engine';
+import { isSensitiveHostPath, listWorktrees, loadUserConfig, userConfigDir, type ApprovalMode } from '@grantbound/harness-engine';
 import {
   HarnessSessionController,
   startHarnessServer,
@@ -113,7 +113,8 @@ function hydrateShellPath(): void {
   const startMarker = '__GB_PATH_START__';
   const endMarker = '__GB_PATH_END__';
   try {
-    const rawOut = execFileSync(shellPath, ['-ilc', `printf "${startMarker}%s${endMarker}" "$PATH"`], {
+    // Use non-interactive login shell (-lc, never -ilc) to avoid interactive rc side effects
+    const rawOut = execFileSync(shellPath, ['-lc', `printf "${startMarker}%s${endMarker}" "$PATH"`], {
       encoding: 'utf8',
       timeout: 1500,
       stdio: ['ignore', 'pipe', 'ignore'],
@@ -216,6 +217,7 @@ let activeAuthToken: string | undefined;
 let currentWorkspace: string | undefined;
 let mainWindow: BrowserWindow | undefined;
 const openWindows = new Set<BrowserWindow>();
+const dialogApprovedWorkspaces = new Set<string>();
 let unsubNotifications: (() => void) | undefined;
 
 function activeTargetWindow(sender?: WebContents): BrowserWindow | undefined {
@@ -241,7 +243,14 @@ function isLoopbackPreviewUrl(candidateUrl: string | undefined): boolean {
     const parsed = new URL(candidateUrl);
     if (parsed.protocol !== 'http:') return false;
     const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-    return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+    if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1') {
+      return false;
+    }
+    const candidatePort = Number(parsed.port || '80');
+    if (activeServer && candidatePort === activeServer.port) {
+      return false;
+    }
+    return true;
   } catch {
     return false;
   }
@@ -776,6 +785,8 @@ ipcMain.handle('grantbound:pick-directory', async (event, title?: unknown) => {
     properties: ['openDirectory', 'createDirectory'],
   });
   if (result.canceled || !result.filePaths[0]) return null;
+  const chosen = await realpath(result.filePaths[0]).catch(() => resolve(result.filePaths[0]!));
+  dialogApprovedWorkspaces.add(chosen);
   return result.filePaths[0];
 });
 
@@ -788,14 +799,19 @@ ipcMain.handle('grantbound:open-workspace', async event => {
   });
   if (result.canceled || !result.filePaths[0]) return { canceled: true };
   const target = result.filePaths[0];
+  const canonicalTarget = await realpath(target).catch(() => resolve(target));
+  if (isSensitiveHostPath(canonicalTarget) || canonicalTarget === '/' || canonicalTarget === resolve(homedir())) {
+    throw new Error('Refusing to open sensitive or root host directory as workspace');
+  }
+  dialogApprovedWorkspaces.add(canonicalTarget);
   if (activeServer) {
-    const ctrl = await activeServer.switchWorkspace(target);
+    const ctrl = await activeServer.switchWorkspace(canonicalTarget);
     currentWorkspace = ctrl.workspace.root;
     return { canceled: false, workspace: ctrl.workspace.root };
   }
-  const launchUrl = await ensureWorkspaceBackend(target);
+  const launchUrl = await ensureWorkspaceBackend(canonicalTarget);
   await targetWin.loadURL(launchUrl);
-  return { canceled: false, workspace: target };
+  return { canceled: false, workspace: canonicalTarget };
 });
 
 ipcMain.handle('grantbound:switch-workspace', async (event, workspaceDir: unknown) => {
@@ -810,14 +826,37 @@ ipcMain.handle('grantbound:switch-workspace', async (event, workspaceDir: unknow
   if (!existsSync(target)) {
     throw new Error(`Directory does not exist: ${target}`);
   }
+  const canonicalTarget = await realpath(target).catch(() => target);
+  const homeReal = await realpath(homedir()).catch(() => resolve(homedir()));
+  if (
+    isSensitiveHostPath(target)
+    || isSensitiveHostPath(canonicalTarget)
+    || canonicalTarget === '/'
+    || canonicalTarget === homeReal
+  ) {
+    throw new Error('Refusing to open sensitive or root host directory as workspace');
+  }
+  const cfg = await loadUserConfig().catch(() => ({ recentWorkspaces: [] as string[] }));
+  const allowedWorkspaces = new Set<string>(dialogApprovedWorkspaces);
+  if (currentWorkspace) {
+    allowedWorkspaces.add(await realpath(currentWorkspace).catch(() => resolve(currentWorkspace!)));
+  }
+  for (const recent of cfg.recentWorkspaces ?? []) {
+    if (typeof recent === 'string' && recent.trim()) {
+      allowedWorkspaces.add(await realpath(recent).catch(() => resolve(recent)));
+    }
+  }
+  if (!allowedWorkspaces.has(canonicalTarget)) {
+    throw new Error('Workspace must be selected via the native folder picker or recent workspaces list');
+  }
   if (activeServer) {
-    const ctrl = await activeServer.switchWorkspace(target);
+    const ctrl = await activeServer.switchWorkspace(canonicalTarget);
     currentWorkspace = ctrl.workspace.root;
     return { workspace: ctrl.workspace.root };
   }
-  const launchUrl = await ensureWorkspaceBackend(target);
+  const launchUrl = await ensureWorkspaceBackend(canonicalTarget);
   await targetWin.loadURL(launchUrl);
-  return { workspace: target };
+  return { workspace: canonicalTarget };
 });
 
 ipcMain.handle('studio:get-system-theme', event => {
@@ -872,11 +911,12 @@ ipcMain.handle('studio:open-in-editor', async (event, pathArg: unknown, optionsA
     }
   }
 
-  const fallbackErr = await shell.openPath(canonicalPath);
-  if (fallbackErr) {
-    return { ok: false, error: fallbackErr, path: canonicalPath };
-  }
-  return { ok: true, editor: 'system', path: canonicalPath };
+  // Never fall back to shell.openPath() which can execute arbitrary scripts/apps via OS file associations
+  return {
+    ok: false,
+    error: 'No supported code editor (cursor, code, zed) found on PATH. Use Reveal in Folder instead.',
+    path: canonicalPath,
+  };
 });
 
 ipcMain.handle('studio:reveal-path', async (event, pathArg: unknown) => {
@@ -929,11 +969,16 @@ function setupApplicationMenu(initialWorkspace: string): void {
       });
       if (result.canceled || !result.filePaths[0]) return;
       const target = result.filePaths[0];
+      const canonicalTarget = await realpath(target).catch(() => resolve(target));
+      if (isSensitiveHostPath(canonicalTarget) || canonicalTarget === '/' || canonicalTarget === resolve(homedir())) {
+        throw new Error('Refusing to open sensitive or root host directory as workspace');
+      }
+      dialogApprovedWorkspaces.add(canonicalTarget);
       if (activeServer) {
-        const ctrl = await activeServer.switchWorkspace(target);
+        const ctrl = await activeServer.switchWorkspace(canonicalTarget);
         currentWorkspace = ctrl.workspace.root;
       } else {
-        const launchUrl = await ensureWorkspaceBackend(target);
+        const launchUrl = await ensureWorkspaceBackend(canonicalTarget);
         await targetWin.loadURL(launchUrl);
       }
     } catch (err) {
@@ -1125,15 +1170,27 @@ function setupSessionSecurityHandlers(): void {
     callback({ responseHeaders: headers });
   });
 
-  // Scope media permission strictly to the trusted Studio origin (never embedded preview/artifact iframes)
+  // Scope audio-only media permission strictly to the trusted Studio origin; never fall back to webContents.getURL() for opaque/sandboxed frames
   session.defaultSession.setPermissionCheckHandler((webContents, permission, requestingOrigin) => {
-    if (!webContents) return false;
-    const originToCheck = requestingOrigin || webContents.getURL();
-    return isTrustedStudioUrl(originToCheck) && permission === 'media';
+    if (!webContents || permission !== 'media') return false;
+    if (!requestingOrigin || requestingOrigin === 'null' || !isTrustedStudioUrl(requestingOrigin)) {
+      return false;
+    }
+    return true;
   });
   session.defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
-    const originToCheck = details?.requestingUrl || webContents.getURL();
-    callback(isTrustedStudioUrl(originToCheck) && permission === 'media');
+    if (!webContents || permission !== 'media') {
+      callback(false);
+      return;
+    }
+    const reqUrl = details?.requestingUrl;
+    if (!reqUrl || reqUrl === 'null' || !isTrustedStudioUrl(reqUrl)) {
+      callback(false);
+      return;
+    }
+    const mediaTypes = (details as { mediaTypes?: string[] } | undefined)?.mediaTypes;
+    const audioOnly = !mediaTypes || (mediaTypes.length > 0 && mediaTypes.every(t => t === 'audio'));
+    callback(audioOnly);
   });
 }
 
@@ -1150,6 +1207,7 @@ app.whenReady()
   .then(async () => {
     hydrateShellPath();
     const initialWorkspace = await resolveInitialWorkspace();
+    dialogApprovedWorkspaces.add(await realpath(initialWorkspace).catch(() => resolve(initialWorkspace)));
     setupApplicationMenu(initialWorkspace);
     setupSessionSecurityHandlers();
     nativeTheme.on('updated', handleNativeThemeUpdated);

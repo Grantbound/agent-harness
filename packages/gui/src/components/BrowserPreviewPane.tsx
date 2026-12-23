@@ -246,14 +246,29 @@ export function BrowserPreviewPane({
     [consoleLogs],
   );
 
+  const studioPort = useMemo(() => {
+    if (typeof window === 'undefined') return null;
+    const raw = window.location.port;
+    if (raw) {
+      const n = Number(raw);
+      return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : null;
+    }
+    return window.location.protocol === 'https:' ? 443 : 80;
+  }, []);
+
   const validPreviewPort = useMemo(() => {
     const n = Number(previewPort.trim());
-    return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : null;
-  }, [previewPort]);
+    if (!Number.isInteger(n) || n < 1 || n > 65535) return null;
+    if (studioPort !== null && n === studioPort) return null;
+    return n;
+  }, [previewPort, studioPort]);
 
   const activeIframeUrl = useMemo(() => {
     if (!validPreviewPort) return null;
-    return `http://127.0.0.1:${validPreviewPort}${normalizePath(previewPath)}`;
+    // Use the alternate loopback hostname so the browser never attaches Studio's host-only gb_session cookie
+    const studioHost = typeof window !== 'undefined' ? window.location.hostname.toLowerCase() : '127.0.0.1';
+    const isolatedHost = studioHost === '127.0.0.1' ? 'localhost' : '127.0.0.1';
+    return `http://${isolatedHost}:${validPreviewPort}${normalizePath(previewPath)}`;
   }, [validPreviewPort, previewPath]);
 
   const runAgentAction = async (tag: string, fn: () => Promise<void> | void) => {

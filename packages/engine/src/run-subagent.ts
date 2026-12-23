@@ -7,13 +7,26 @@ import type { GrantboundStore } from './grantbound-store.js';
 import { installSubagentResourcePolicies } from './grants.js';
 import { ensureHarnessLayout, loadHarnessState } from './harness-state.js';
 import { coderSubject } from './host.js';
-import { runAgentLoop, type LoopCallbacks, type LoopResult } from './loop.js';
+import { runAgentLoop, type LifecycleHooks, type LoopCallbacks, type LoopResult } from './loop.js';
 import { createModel, type LanguageModel } from './provider.js';
 import { registerMemoryResource } from './resources.js';
+import type { HarnessRuntime } from './runtime.js';
 import { SecretManager } from './secrets.js';
 import { SessionLog, type SessionEvent } from './session.js';
 import { loadSubagent, subagentSubject, type SubagentSpec } from './subagent.js';
 import { Workspace } from './workspace.js';
+
+export const FORBIDDEN_SUBAGENT_CAPABILITIES = new Set<string>([
+  'harness.subagent.create',
+  'harness.subagent.run',
+  'harness.subagent.status',
+  'harness.subagent.cancel',
+  'harness.subagent.message',
+  'harness.view.emit',
+  'harness.schedule.create',
+  'harness.schedule.update',
+  'harness.schedule.delete',
+]);
 
 export interface RunNamedSubagentResult extends LoopResult {
   name: string;
@@ -82,6 +95,8 @@ export async function runNamedSubagent(options: {
   store?: GrantboundStore;
   checkpoints?: CheckpointManager;
   secrets?: SecretManager;
+  runtime?: HarnessRuntime;
+  hooks?: LifecycleHooks;
   parentSubject?: Subject;
   maxTurns?: number;
   ttlMs?: number;
@@ -107,11 +122,27 @@ export async function runNamedSubagent(options: {
     await ensureHarnessLayout(options.workspace);
   }
   const { spec, prompt } = options.inlineSpec ?? await loadSubagent(options.workspace, options.name);
+  for (const capId of spec.allow) {
+    if (FORBIDDEN_SUBAGENT_CAPABILITIES.has(capId)) {
+      throw new Error(`SUBAGENT_CAPABILITY_FORBIDDEN:${capId}`);
+    }
+  }
   const sub = subagentSubject(spec.name, options.workspace.root);
   const parent = options.parentSubject ?? coderSubject(options.workspace.root);
   const ttlMs = options.ttlMs ?? 15 * 60_000;
   const childSessionId = options.resumeSessionId?.trim() || randomUUID();
   const execWorkspace = options.worktreePath ? new Workspace(options.worktreePath) : options.workspace;
+
+  let addedWorktree = false;
+  if (options.worktreePath && options.runtime) {
+    if (!options.runtime.allowedWorktrees) {
+      options.runtime.allowedWorktrees = new Set<string>();
+    }
+    if (!options.runtime.allowedWorktrees.has(execWorkspace.root)) {
+      options.runtime.allowedWorktrees.add(execWorkspace.root);
+      addedWorktree = true;
+    }
+  }
 
   // Isolate subagent's own memory/session resources via Grantbound policies (read own only)
   const hadOwnMemoryPolicy = Boolean(options.grantbound.policy.list().some(p => p.id === `${sub.id}-own-memory`));
@@ -147,7 +178,7 @@ export async function runNamedSubagent(options: {
       });
       grants.push(grant);
 
-      // Propagate active parent approval obligations (e.g. ask/allowlist mode) onto this specific child session
+      // Propagate active parent approval obligations (or auto-allow in turbo/autonomous) onto this specific child session
       const parentDecision = await options.grantbound.authorize({
         subject: parent,
         operation: 'execute',
@@ -168,6 +199,25 @@ export async function runNamedSubagent(options: {
           priority: 20,
         });
         tempPolicyIds.push(polId);
+      } else if (
+        parentDecision.effect === 'allow'
+        && options.parentSessionId
+        && options.parentSessionId !== childSessionId
+      ) {
+        // Core re-evaluates parent under the child's sessionId during delegated calls; mirror parent's
+        // session-level auto-allow (e.g., turbo/autonomous) onto childSessionId strictly below Priority-50 guardrails.
+        const parentChildPolId = `session-mode-${parent.id}-${childSessionId}-${capId}`;
+        options.grantbound.policy.replace({
+          id: parentChildPolId,
+          effect: 'allow',
+          principal: { id: parent.id },
+          operation: 'execute',
+          resource: { id: capId },
+          conditions: [{ field: 'context.sessionId', op: 'eq', value: childSessionId }],
+          obligations: [],
+          priority: 35,
+        });
+        tempPolicyIds.push(parentChildPolId);
       }
     }
 
@@ -215,6 +265,7 @@ export async function runNamedSubagent(options: {
       ? baseModel.withReasoningEffort(options.reasoningEffort)
       : baseModel;
 
+    const effectiveHooks = options.hooks ?? options.runtime?.hooks;
     const loopOptions: RunAgentLoopOptionsWithSteer = {
       grantbound: options.grantbound,
       coder: sub,
@@ -226,6 +277,7 @@ export async function runNamedSubagent(options: {
       session,
       checkpoints: options.checkpoints,
       secrets: options.secrets ?? new SecretManager(options.workspace.root),
+      ...(effectiveHooks ? { hooks: effectiveHooks } : {}),
       onBehalfOf: { id: parent.id, type: parent.type },
       initialProvenance: options.initialProvenance,
       ...(initialMessages ? { initialMessages } : {}),
@@ -244,6 +296,9 @@ export async function runNamedSubagent(options: {
       ...(requestedModelName ? { model: requestedModelName } : {}),
     };
   } finally {
+    if (addedWorktree && options.runtime?.allowedWorktrees) {
+      options.runtime.allowedWorktrees.delete(execWorkspace.root);
+    }
     // Always revoke temporary delegation grants and obligation policies when subagent finishes
     for (const polId of tempPolicyIds) {
       options.grantbound.policy.remove(polId);

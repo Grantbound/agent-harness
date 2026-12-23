@@ -225,7 +225,7 @@ export class AcpServer extends EventEmitter {
     this.input = options.input ?? process.stdin;
     this.output = options.output ?? process.stdout;
     this.agentName = options.agentName ?? 'grantbound';
-    this.agentVersion = options.agentVersion ?? '1.5.0';
+    this.agentVersion = options.agentVersion ?? '1.5.1';
 
     this.onDataBound = (chunk: Buffer | string) => this.handleChunk(chunk);
     this.onEndBound = () => this.stop();
@@ -284,9 +284,21 @@ export class AcpServer extends EventEmitter {
     this.writeMessage({ jsonrpc: '2.0', id, error });
   }
 
+  private static readonly MAX_LINE_BUFFER_BYTES = 10 * 1024 * 1024; // 10 MiB
+
   private handleChunk(chunk: Buffer | string): void {
     const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
     this.lineBuffer += text;
+
+    if (Buffer.byteLength(this.lineBuffer, 'utf8') > AcpServer.MAX_LINE_BUFFER_BYTES) {
+      this.lineBuffer = '';
+      this.sendError(
+        null,
+        JSONRPC_INVALID_REQUEST,
+        `ACP frame exceeded maximum size (${AcpServer.MAX_LINE_BUFFER_BYTES} bytes)`,
+      );
+      return;
+    }
 
     let newlineIdx: number;
     while ((newlineIdx = this.lineBuffer.indexOf('\n')) !== -1) {

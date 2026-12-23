@@ -424,6 +424,36 @@ function sanitizeWorktreeSlug(raw: string): string {
   return slug;
 }
 
+const SAFE_GIT_AUTH_ENV_KEYS = [
+  'SSH_AUTH_SOCK',
+  'SSH_AGENT_PID',
+  'GH_TOKEN',
+  'GITHUB_TOKEN',
+  'GH_HOST',
+  'GH_CONFIG_DIR',
+  'GIT_ASKPASS',
+  'XDG_CONFIG_HOME',
+] as const;
+
+const DEFENSIVE_GIT_CONFIG_FLAGS = [
+  '-c', 'core.fsmonitor=false',
+  '-c', 'core.hooksPath=/dev/null',
+  '-c', 'diff.external=',
+  '-c', 'core.pager=cat',
+  '-c', 'protocol.ext.allow=never',
+] as const;
+
+function buildGitAuthEnv(source: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const env = scrubEnv(source);
+  for (const key of SAFE_GIT_AUTH_ENV_KEYS) {
+    const val = source[key];
+    if (typeof val === 'string' && val.length > 0) {
+      env[key] = val;
+    }
+  }
+  return env;
+}
+
 interface GitExecOptions {
   signal?: AbortSignal;
   preserveEnv?: boolean;
@@ -435,16 +465,12 @@ async function runGit(
   args: string[],
   opts: GitExecOptions = {},
 ): Promise<{ stdout: string; stderr: string }> {
-  const baseEnv = opts.preserveEnv ? { ...process.env } : scrubEnv(process.env);
-  const env: Record<string, string> = {};
-  for (const [k, v] of Object.entries(baseEnv)) {
-    if (v !== undefined) env[k] = v;
-  }
+  const env = opts.preserveEnv ? buildGitAuthEnv(process.env) : scrubEnv(process.env);
   env.GIT_TERMINAL_PROMPT = '0';
   env.LC_ALL = 'C';
 
   try {
-    const { stdout, stderr } = await execFileAsync('git', ['--no-pager', ...args], {
+    const { stdout, stderr } = await execFileAsync('git', ['--no-pager', ...DEFENSIVE_GIT_CONFIG_FLAGS, ...args], {
       cwd,
       env,
       maxBuffer: GIT_MAX_BUFFER,
@@ -2066,7 +2092,7 @@ export async function gitCreatePr(
   try {
     const { stdout, stderr } = await execFileAsync(ghBin, args, {
       cwd: repoRoot,
-      env: { ...process.env, GH_PROMPT_DISABLED: '1', GIT_TERMINAL_PROMPT: '0' },
+      env: { ...buildGitAuthEnv(process.env), GH_PROMPT_DISABLED: '1', GIT_TERMINAL_PROMPT: '0' },
       maxBuffer: 2 * 1024 * 1024,
       timeout: 30_000,
       signal: opts.signal,
@@ -2074,7 +2100,7 @@ export async function gitCreatePr(
     const combined = `${String(stdout ?? '')}\n${String(stderr ?? '')}`.trim();
     const urlMatch = combined.match(/https?:\/\/\S+\/pull\/(\d+)/);
     const anyUrlMatch = combined.match(/https?:\/\/\S+/);
-    const url = urlMatch?.[0] ?? anyUrlMatch?.[0] ?? combined;
+    const url = urlMatch?.[0] ?? anyUrlMatch?.[0] ?? '';
     const number = urlMatch?.[1] ? Number.parseInt(urlMatch[1], 10) : null;
 
     return {

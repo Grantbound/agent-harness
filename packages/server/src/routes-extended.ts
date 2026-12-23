@@ -1,12 +1,15 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import { realpath } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { networkInterfaces } from 'node:os';
-import { resolve } from 'node:path';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import {
+  APPROVAL_MODES,
   generateDaemonSpec,
   isSensitiveHostPath,
+  type ApprovalMode,
   type AskUserAnswers,
   type AutomationScheduleType,
   type AutomationSessionMode,
@@ -23,6 +26,9 @@ import {
 import type { HarnessSessionController } from './controller.js';
 
 const execFileAsync = promisify(execFile);
+
+const VALID_APPROVAL_MODES: ReadonlySet<string> = new Set<ApprovalMode>(APPROVAL_MODES);
+const MAX_PREVIEW_PORTS = 20;
 
 const VALID_GIT_DIFF_SCOPES: ReadonlySet<string> = new Set<GitDiffScope>([
   'uncommitted',
@@ -133,18 +139,52 @@ function parseOptionalStringRecord(val: unknown): Record<string, string> | undef
   return out;
 }
 
-function resolveOptionalCwd(raw: unknown, workspaceRoot: string): { cwd?: string; error?: { status: number; message: string } } {
+function isWithinRoot(candidateReal: string, rootReal: string): boolean {
+  const rel = relative(rootReal, candidateReal);
+  if (!rel) return true;
+  if (isAbsolute(rel) || rel.split(sep)[0] === '..') return false;
+  const segments = rel.split(sep).filter(Boolean).map(s => s.toLowerCase());
+  if (segments.includes('.git') || segments.includes('.harness')) return false;
+  return true;
+}
+
+async function resolveOptionalCwd(
+  raw: unknown,
+  controller: HarnessSessionController,
+): Promise<{ cwd?: string; error?: { status: number; message: string } }> {
   if (raw === undefined || raw === null) return {};
   if (typeof raw !== 'string') {
     return { error: { status: 400, message: 'cwd must be a string' } };
   }
   const trimmed = raw.trim();
   if (!trimmed) return {};
+  const workspaceRoot = controller.workspace.root;
   const resolved = resolve(workspaceRoot, trimmed);
   if (isSensitiveHostPath(resolved)) {
     return { error: { status: 403, message: 'Refusing to access sensitive host directory' } };
   }
-  return { cwd: resolved };
+  const candidateReal = await realpath(resolved).catch(() => resolved);
+  if (isSensitiveHostPath(candidateReal)) {
+    return { error: { status: 403, message: 'Refusing to access sensitive host directory' } };
+  }
+  // Allow verified git worktrees attached to this workspace (including .harness/worktrees/*)
+  const worktrees = await controller.listWorktrees().catch(() => []);
+  for (const wt of worktrees) {
+    const wtReal = await realpath(wt.path).catch(() => resolve(wt.path));
+    if (isWithinRoot(candidateReal, wtReal)) {
+      return { cwd: candidateReal };
+    }
+  }
+  const rootReal = await realpath(workspaceRoot).catch(() => resolve(workspaceRoot));
+  if (isWithinRoot(candidateReal, rootReal)) {
+    return { cwd: candidateReal };
+  }
+  return {
+    error: {
+      status: 403,
+      message: 'OUTSIDE_WORKSPACE: cwd must reside within the active workspace or one of its verified git worktrees',
+    },
+  };
 }
 
 function classifyErrorStatus(err: unknown, defaultStatus = 400): number {
@@ -259,11 +299,8 @@ function buildRemotePairingInfo(host: string, port: number, authToken?: string):
   const lanAddresses = [...lanSet].sort();
   const lanUrls = lanAddresses.map(ip => `http://${ip}:${port}`);
   const configured = Boolean(authToken);
-  const hint = authToken
-    ? authToken.length >= 8
-      ? `${authToken.slice(0, 4)}...${authToken.slice(-4)}`
-      : '****'
-    : null;
+  // Never expose raw prefix/suffix characters of authToken over the API
+  const hint = configured ? '••••...••••' : null;
 
   return {
     url,
@@ -547,15 +584,17 @@ export async function handleExtendedRoutes(ctx: ExtendedRouteContext): Promise<b
         reply(400, { error: 'worktreePath must be a string or null' });
         return true;
       }
+      let validatedPath: string | null = null;
       if (typeof rawPath === 'string' && rawPath.trim()) {
-        const resolved = resolve(controller.workspace.root, rawPath.trim());
-        if (isSensitiveHostPath(resolved)) {
-          reply(403, { error: 'Refusing to bind session to sensitive host directory' });
+        const cwdCheck = await resolveOptionalCwd(rawPath, controller);
+        if (cwdCheck.error) {
+          reply(cwdCheck.error.status, { error: cwdCheck.error.message });
           return true;
         }
+        validatedPath = cwdCheck.cwd ?? null;
       }
       try {
-        reply(200, controller.setSessionWorktree(sid, typeof rawPath === 'string' ? rawPath : null));
+        reply(200, controller.setSessionWorktree(sid, validatedPath));
       } catch (err) {
         replyErr(err, 'Unable to update session worktree');
       }
@@ -694,7 +733,7 @@ export async function handleExtendedRoutes(ctx: ExtendedRouteContext): Promise<b
   // =========================================================================
 
   if (method === 'GET' && path === '/api/git/status') {
-    const cwdCheck = resolveOptionalCwd(urlObj.searchParams.get('cwd') ?? undefined, controller.workspace.root);
+    const cwdCheck = await resolveOptionalCwd(urlObj.searchParams.get('cwd') ?? undefined, controller);
     if (cwdCheck.error) {
       reply(cwdCheck.error.status, { error: cwdCheck.error.message });
       return true;
@@ -708,7 +747,7 @@ export async function handleExtendedRoutes(ctx: ExtendedRouteContext): Promise<b
   }
 
   if (method === 'GET' && path === '/api/git/diff') {
-    const cwdCheck = resolveOptionalCwd(urlObj.searchParams.get('cwd') ?? undefined, controller.workspace.root);
+    const cwdCheck = await resolveOptionalCwd(urlObj.searchParams.get('cwd') ?? undefined, controller);
     if (cwdCheck.error) {
       reply(cwdCheck.error.status, { error: cwdCheck.error.message });
       return true;
@@ -748,7 +787,7 @@ export async function handleExtendedRoutes(ctx: ExtendedRouteContext): Promise<b
       reply(400, { error: 'paths array is required' });
       return true;
     }
-    const cwdCheck = resolveOptionalCwd(body.cwd, controller.workspace.root);
+    const cwdCheck = await resolveOptionalCwd(body.cwd, controller);
     if (cwdCheck.error) {
       reply(cwdCheck.error.status, { error: cwdCheck.error.message });
       return true;
@@ -768,7 +807,7 @@ export async function handleExtendedRoutes(ctx: ExtendedRouteContext): Promise<b
       reply(400, { error: 'paths array is required' });
       return true;
     }
-    const cwdCheck = resolveOptionalCwd(body.cwd, controller.workspace.root);
+    const cwdCheck = await resolveOptionalCwd(body.cwd, controller);
     if (cwdCheck.error) {
       reply(cwdCheck.error.status, { error: cwdCheck.error.message });
       return true;
@@ -788,7 +827,7 @@ export async function handleExtendedRoutes(ctx: ExtendedRouteContext): Promise<b
       reply(400, { error: 'paths array is required' });
       return true;
     }
-    const cwdCheck = resolveOptionalCwd(body.cwd, controller.workspace.root);
+    const cwdCheck = await resolveOptionalCwd(body.cwd, controller);
     if (cwdCheck.error) {
       reply(cwdCheck.error.status, { error: cwdCheck.error.message });
       return true;
@@ -808,7 +847,7 @@ export async function handleExtendedRoutes(ctx: ExtendedRouteContext): Promise<b
       reply(400, { error: 'patch string is required' });
       return true;
     }
-    const cwdCheck = resolveOptionalCwd(body.cwd, controller.workspace.root);
+    const cwdCheck = await resolveOptionalCwd(body.cwd, controller);
     if (cwdCheck.error) {
       reply(cwdCheck.error.status, { error: cwdCheck.error.message });
       return true;
@@ -828,7 +867,7 @@ export async function handleExtendedRoutes(ctx: ExtendedRouteContext): Promise<b
       reply(400, { error: 'commit message is required' });
       return true;
     }
-    const cwdCheck = resolveOptionalCwd(body.cwd, controller.workspace.root);
+    const cwdCheck = await resolveOptionalCwd(body.cwd, controller);
     if (cwdCheck.error) {
       reply(cwdCheck.error.status, { error: cwdCheck.error.message });
       return true;
@@ -849,7 +888,7 @@ export async function handleExtendedRoutes(ctx: ExtendedRouteContext): Promise<b
   }
 
   if (method === 'GET' && path === '/api/git/branches') {
-    const cwdCheck = resolveOptionalCwd(urlObj.searchParams.get('cwd') ?? undefined, controller.workspace.root);
+    const cwdCheck = await resolveOptionalCwd(urlObj.searchParams.get('cwd') ?? undefined, controller);
     if (cwdCheck.error) {
       reply(cwdCheck.error.status, { error: cwdCheck.error.message });
       return true;
@@ -869,7 +908,7 @@ export async function handleExtendedRoutes(ctx: ExtendedRouteContext): Promise<b
       reply(400, { error: 'branch name is required' });
       return true;
     }
-    const cwdCheck = resolveOptionalCwd(body.cwd, controller.workspace.root);
+    const cwdCheck = await resolveOptionalCwd(body.cwd, controller);
     if (cwdCheck.error) {
       reply(cwdCheck.error.status, { error: cwdCheck.error.message });
       return true;
@@ -885,7 +924,7 @@ export async function handleExtendedRoutes(ctx: ExtendedRouteContext): Promise<b
 
   if (method === 'POST' && path === '/api/git/push') {
     const body = await readJsonBody(req);
-    const cwdCheck = resolveOptionalCwd(body.cwd, controller.workspace.root);
+    const cwdCheck = await resolveOptionalCwd(body.cwd, controller);
     if (cwdCheck.error) {
       reply(cwdCheck.error.status, { error: cwdCheck.error.message });
       return true;
@@ -914,7 +953,7 @@ export async function handleExtendedRoutes(ctx: ExtendedRouteContext): Promise<b
       reply(400, { error: 'PR title is required' });
       return true;
     }
-    const cwdCheck = resolveOptionalCwd(body.cwd, controller.workspace.root);
+    const cwdCheck = await resolveOptionalCwd(body.cwd, controller);
     if (cwdCheck.error) {
       reply(cwdCheck.error.status, { error: cwdCheck.error.message });
       return true;
@@ -1192,14 +1231,23 @@ export async function handleExtendedRoutes(ctx: ExtendedRouteContext): Promise<b
     const rawPorts = urlObj.searchParams.get('ports')?.trim();
     let ports: number[] | undefined;
     if (rawPorts) {
-      ports = rawPorts
-        .split(',')
-        .map(s => Number(s.trim()))
-        .filter(n => Number.isInteger(n) && n >= 1 && n <= 65535);
-      if (ports.length === 0) {
+      const uniquePorts = [
+        ...new Set(
+          rawPorts
+            .split(',')
+            .map(s => Number(s.trim()))
+            .filter(n => Number.isInteger(n) && n >= 1 && n <= 65535),
+        ),
+      ];
+      if (uniquePorts.length === 0) {
         reply(400, { error: 'ports must be a comma-separated list of valid port numbers' });
         return true;
       }
+      if (uniquePorts.length > MAX_PREVIEW_PORTS) {
+        reply(400, { error: `At most ${MAX_PREVIEW_PORTS} ports may be probed per request` });
+        return true;
+      }
+      ports = uniquePorts;
     }
     try {
       reply(200, { ports: await controller.probePreviewPorts(ports) });
@@ -1220,7 +1268,7 @@ export async function handleExtendedRoutes(ctx: ExtendedRouteContext): Promise<b
     }
     if (method === 'POST') {
       const body = await readJsonBody(req);
-      const cwdCheck = resolveOptionalCwd(body.cwd, controller.workspace.root);
+      const cwdCheck = await resolveOptionalCwd(body.cwd, controller);
       if (cwdCheck.error) {
         reply(cwdCheck.error.status, { error: cwdCheck.error.message });
         return true;
@@ -1317,7 +1365,7 @@ export async function handleExtendedRoutes(ctx: ExtendedRouteContext): Promise<b
         reply(400, { error: 'command is required' });
         return true;
       }
-      const cwdCheck = resolveOptionalCwd(body.cwd, controller.workspace.root);
+      const cwdCheck = await resolveOptionalCwd(body.cwd, controller);
       if (cwdCheck.error) {
         reply(cwdCheck.error.status, { error: cwdCheck.error.message });
         return true;
@@ -1397,6 +1445,13 @@ export async function handleExtendedRoutes(ctx: ExtendedRouteContext): Promise<b
         reply(400, { error: 'invalid sessionMode (expected new or same)' });
         return true;
       }
+      if (
+        body.approvalMode !== undefined
+        && (typeof body.approvalMode !== 'string' || !VALID_APPROVAL_MODES.has(body.approvalMode))
+      ) {
+        reply(400, { error: `invalid approvalMode (expected ${APPROVAL_MODES.join(', ')})` });
+        return true;
+      }
       const input: CreateAutomationInput = {
         id: typeof body.id === 'string' && body.id.trim() ? body.id.trim() : undefined,
         name,
@@ -1456,6 +1511,13 @@ export async function handleExtendedRoutes(ctx: ExtendedRouteContext): Promise<b
         && (typeof body.sessionMode !== 'string' || !VALID_AUTOMATION_SESSION_MODES.has(body.sessionMode))
       ) {
         reply(400, { error: 'invalid sessionMode (expected new or same)' });
+        return true;
+      }
+      if (
+        body.approvalMode !== undefined
+        && (typeof body.approvalMode !== 'string' || !VALID_APPROVAL_MODES.has(body.approvalMode))
+      ) {
+        reply(400, { error: `invalid approvalMode (expected ${APPROVAL_MODES.join(', ')})` });
         return true;
       }
       const patch: UpdateAutomationInput = {

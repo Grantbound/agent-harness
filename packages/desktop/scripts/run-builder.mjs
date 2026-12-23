@@ -65,7 +65,7 @@ if (process.platform === 'darwin') {
     macSigningArgs.push(
       '-c.mac.hardenedRuntime=true',
       '-c.mac.entitlements=build/entitlements.mac.plist',
-      '-c.mac.entitlementsInherit=build/entitlements.mac.plist',
+      '-c.mac.entitlementsInherit=build/entitlements.mac.inherit.plist',
     );
     if (hasNotarizeCreds) {
       macSigningArgs.push('-c.mac.notarize=true');

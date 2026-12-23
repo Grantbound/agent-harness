@@ -506,6 +506,8 @@ export interface ApprovalRequestDto {
   subagentName?: string;
   subagentRunId?: string;
   subagentDisplayName?: string;
+  provenance?: string[];
+  escalatedByUntrustedInput?: boolean;
 }
 
 export interface PendingApproval {

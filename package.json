@@ -1,6 +1,6 @@
 {
   "name": "@grantbound/agent-harness",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "description": "Coding agent harness with Grantbound as the operating model, headless server, Ink TUI, and React/Vite Web GUI.",
   "type": "module",
   "workspaces": [
@@ -46,7 +46,7 @@
     "registry": "https://registry.npmjs.org"
   },
   "dependencies": {
-    "@grantbound/core": "git+https://github.com/Grantbound/grantbound.git#648b2c26a7b1918022be31914a1ca2224b9b0598",
+    "@grantbound/core": "git+https://github.com/Grantbound/grantbound.git#5c3ed5dcd8ed88e3d21c27647259e069cd3e359d",
     "@grantbound/harness-engine": "*",
     "@grantbound/harness-server": "*",
     "@grantbound/harness-tui": "*"

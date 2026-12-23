@@ -1,13 +1,40 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { lstat, stat, unlink } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import type { GrantboundStore } from './grantbound-store.js';
-import type { Workspace } from './workspace.js';
+import { isSensitiveHostPath, type Workspace } from './workspace.js';
 
 export const DEFAULT_MAX_CHECKPOINT_TOTAL_BYTES = 100 * 1024 * 1024;
 export const DEFAULT_MAX_CHECKPOINT_FILE_BYTES = 5 * 1024 * 1024;
 export const EXPIRED_CHECKPOINT_CONTENT = 'expired';
+
+const RESTRICTED_CHECKPOINT_BASENAME_RE = /^(?:\.env(?:\..+)?|id_(?:rsa|ed25519|ecdsa|dsa)|.*\.(?:pem|key|p12|pfx|jks))$/i;
+const RESTRICTED_CHECKPOINT_CONTENT_RE = /-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY-----|\bsk-ant-[a-zA-Z0-9_-]{20,}|\bgh[pousr]_[a-zA-Z0-9]{20,}|\bgithub_pat_[a-zA-Z0-9_]{20,}|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/;
+
+function isRestrictedSecretFile(relPath: string, content: string): boolean {
+  const name = basename(relPath.replace(/\\/g, '/'));
+  if (RESTRICTED_CHECKPOINT_BASENAME_RE.test(name)) return true;
+  if (RESTRICTED_CHECKPOINT_CONTENT_RE.test(content)) return true;
+  return false;
+}
+
+function isSafePathInside(base: string, candidate: string): boolean {
+  const rel = relative(resolve(base), resolve(candidate));
+  return rel === '' || (!isAbsolute(rel) && rel.split(sep)[0] !== '..');
+}
+
+function isSafeGitMetadataDir(candidate: string): boolean {
+  const abs = resolve(candidate);
+  if (isSensitiveHostPath(abs)) return false;
+  try {
+    const canon = realpathSync(abs);
+    if (isSensitiveHostPath(canon)) return false;
+  } catch {
+    return false;
+  }
+  return true;
+}
 
 export type CheckpointSnapshotStatus = 'stored' | 'none' | 'expired' | 'too_large' | 'reversed';
 
@@ -99,19 +126,29 @@ export function hashFileContent(content: string): string {
 }
 
 function readRefSha(gitDir: string, commonDir: string, refName: string): string | undefined {
+  if (!refName || refName.includes('..') || refName.startsWith('/') || refName.includes('\\')) {
+    return undefined;
+  }
   for (const base of [gitDir, commonDir]) {
+    if (!isSafeGitMetadataDir(base)) continue;
     const refPath = resolve(base, refName);
+    if (!isSafePathInside(base, refPath) || isSensitiveHostPath(refPath)) continue;
     if (existsSync(refPath)) {
       try {
-        const val = readFileSync(refPath, 'utf8').trim();
+        const realRef = realpathSync(refPath);
+        if (isSensitiveHostPath(realRef)) continue;
+        const val = readFileSync(realRef, 'utf8').trim();
         if (/^[0-9a-f]{40,64}$/i.test(val)) return val;
       } catch { /* ignore */ }
     }
   }
+  if (!isSafeGitMetadataDir(commonDir)) return undefined;
   const packedPath = resolve(commonDir, 'packed-refs');
-  if (existsSync(packedPath)) {
+  if (isSafePathInside(commonDir, packedPath) && existsSync(packedPath)) {
     try {
-      const lines = readFileSync(packedPath, 'utf8').split(/\r?\n/);
+      const realPacked = realpathSync(packedPath);
+      if (isSensitiveHostPath(realPacked)) return undefined;
+      const lines = readFileSync(realPacked, 'utf8').split(/\r?\n/);
       for (const line of lines) {
         if (!line || line.startsWith('#') || line.startsWith('^')) continue;
         const space = line.indexOf(' ');
@@ -148,7 +185,11 @@ export function readWorkspaceGitState(workspaceRoot: string): WorkspaceGitState 
       const raw = readFileSync(gitEntry, 'utf8').trim();
       const match = raw.match(/^gitdir:\s*(.+)$/i);
       if (!match?.[1]) return { isGitRepo: false };
-      gitDir = resolve(dirname(gitEntry), match[1].trim());
+      const candidateGitDir = resolve(dirname(gitEntry), match[1].trim());
+      if (!isSafeGitMetadataDir(candidateGitDir)) return { isGitRepo: false };
+      gitDir = candidateGitDir;
+    } else if (!isSafeGitMetadataDir(gitDir)) {
+      return { isGitRepo: false };
     }
   } catch {
     return { isGitRepo: false };
@@ -159,14 +200,21 @@ export function readWorkspaceGitState(workspaceRoot: string): WorkspaceGitState 
   if (existsSync(commonDirFile)) {
     try {
       const rel = readFileSync(commonDirFile, 'utf8').trim();
-      if (rel) commonDir = resolve(gitDir, rel);
+      if (rel) {
+        const candidateCommon = resolve(gitDir, rel);
+        if (isSafeGitMetadataDir(candidateCommon)) {
+          commonDir = candidateCommon;
+        }
+      }
     } catch { /* ignore */ }
   }
 
   const headPath = resolve(gitDir, 'HEAD');
-  if (!existsSync(headPath)) return { isGitRepo: true };
+  if (!isSafePathInside(gitDir, headPath) || !existsSync(headPath)) return { isGitRepo: true };
   try {
-    const headContent = readFileSync(headPath, 'utf8').trim();
+    const realHead = realpathSync(headPath);
+    if (isSensitiveHostPath(realHead)) return { isGitRepo: true };
+    const headContent = readFileSync(realHead, 'utf8').trim();
     if (headContent.startsWith('ref:')) {
       const refName = headContent.slice(4).trim();
       const branch = refName.startsWith('refs/heads/') ? refName.slice('refs/heads/'.length) : refName;
@@ -265,6 +313,12 @@ export class CheckpointManager {
         if (byteLen > this.maxFileBytes) {
           existed = true;
           snapshotStatus = 'too_large';
+          previousContent = EXPIRED_CHECKPOINT_CONTENT;
+          previousBytes = 0;
+        } else if (isRestrictedSecretFile(relPath, content)) {
+          // Never persist plaintext secrets (.env, private keys, API tokens) in SQLite checkpoints
+          existed = true;
+          snapshotStatus = 'expired';
           previousContent = EXPIRED_CHECKPOINT_CONTENT;
           previousBytes = 0;
         } else {

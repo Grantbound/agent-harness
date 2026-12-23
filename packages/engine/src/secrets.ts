@@ -48,14 +48,23 @@ export const BLOCKED_VAR_NAMES = new Set<string>([
   'DYLD_FRAMEWORK_PATH',
   'NODE_OPTIONS',
   'NODE_PATH',
+  'NODE_EXTRA_CA_CERTS',
   'BASH_ENV',
   'ENV',
   'IFS',
   'PATH',
+  'SHELLOPTS',
+  'PS4',
+  'ZDOTDIR',
   'PYTHONPATH',
   'PYTHONSTARTUP',
+  'PYTHONUSERBASE',
+  'PYTHONHOME',
   'PERL5OPT',
   'RUBYOPT',
+  'GIT_SSH_COMMAND',
+  'GIT_CONFIG_PARAMETERS',
+  'GIT_CONFIG_COUNT',
   'GRANTBOUND_MASTER_KEY',
   'GRANTBOUND_SERVER_TOKEN',
 ]);
@@ -70,7 +79,7 @@ export function assertValidVarName(name: string): string {
 
 export function assertSafeVarName(name: string): string {
   const valid = assertValidVarName(name);
-  if (BLOCKED_VAR_NAMES.has(valid)) {
+  if (BLOCKED_VAR_NAMES.has(valid) || valid.startsWith('BASH_FUNC_')) {
     throw new Error(`BLOCKED_VAR_NAME:${valid} (loader, interpreter, and internal security variables are forbidden)`);
   }
   return valid;
@@ -226,15 +235,51 @@ function secretAllowsTarget(allow: string[], target: string): boolean {
   return false;
 }
 
+const DEDICATED_PROVIDER_SECRET_NAMES = new Set([
+  'OPENAI_API_KEY',
+  'ANTHROPIC_API_KEY',
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'OPENROUTER_API_KEY',
+]);
+
+export function isDedicatedProviderSecretName(name: string): boolean {
+  return DEDICATED_PROVIDER_SECRET_NAMES.has(name) || name.startsWith('MODEL_API_KEY_') || name.startsWith('MODEL_KEY_');
+}
+
+const BUILTIN_SECRET_PATTERNS: ReadonlyArray<{ label: string; regex: RegExp }> = [
+  { label: 'PRIVATE_KEY', regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]+?-----END [A-Z0-9 ]*PRIVATE KEY-----/g },
+  { label: 'ANTHROPIC_KEY', regex: /\bsk-ant-[A-Za-z0-9_-]{20,}\b/g },
+  { label: 'OPENAI_KEY', regex: /\bsk-(?:proj-)?[A-Za-z0-9_-]{24,}\b/g },
+  { label: 'GITHUB_TOKEN', regex: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g },
+  { label: 'GITHUB_PAT', regex: /\bgithub_pat_[A-Za-z0-9_]{22,}\b/g },
+  { label: 'AWS_ACCESS_KEY', regex: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g },
+  { label: 'SLACK_TOKEN', regex: /\bxox[baprs]-[A-Za-z0-9-]{16,}\b/g },
+  { label: 'GOOGLE_KEY', regex: /\bAIza[0-9A-Za-z_-]{35}\b/g },
+];
+
+export function redactSecretPatterns(text: string): string {
+  if (!text) return text;
+  let output = text;
+  for (const { label, regex } of BUILTIN_SECRET_PATTERNS) {
+    regex.lastIndex = 0;
+    if (regex.test(output)) {
+      regex.lastIndex = 0;
+      output = output.replace(regex, `[REDACTED:PATTERN:${label}]`);
+    }
+  }
+  return output;
+}
+
 function applyRedactionEntries(text: string, entries: Array<{ name: string; value: string }>): string {
-  if (!text || entries.length === 0) return text;
+  if (!text) return text;
   let output = text;
   for (const { name, value } of entries) {
     if (output.includes(value)) {
       output = output.split(value).join(`[REDACTED:SECRET:${name}]`);
     }
   }
-  return output;
+  return redactSecretPatterns(output);
 }
 
 export class SecretManager {
@@ -393,8 +438,10 @@ export class SecretManager {
   }
 
   /**
-   * Resolve a secret value ONLY if its allow-list permits `target` (or `target === 'internal:provider'`).
-   * Workspace-scoped secrets take precedence over global secrets.
+   * Resolve a secret value ONLY if its allow-list permits `target`.
+   * For `internal:provider`, allows secrets explicitly targeting `internal:provider` / `provider:*`,
+   * OR dedicated LLM key secrets (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `MODEL_KEY_*`) whose `allow` list is empty.
+   * Non-provider secrets (e.g. `AWS_SECRET_ACCESS_KEY`, `DATABASE_URL`) or secrets scoped to other targets are NEVER returned.
    */
   getSecretForTarget(name: string, target: string): string | undefined {
     const key = loadMasterKeySync(this.env);
@@ -404,9 +451,52 @@ export class SecretManager {
       const vault = readVaultSync(secretVaultPath(scope, this.workspaceRoot, this.env));
       const rec = vault.secrets[name];
       if (!rec) continue;
-      if (target !== 'internal:provider' && !secretAllowsTarget(rec.allow ?? [], target)) {
+      const allow = rec.allow ?? [];
+      if (target === 'internal:provider') {
+        const permitted =
+          secretAllowsTarget(allow, 'internal:provider')
+          || secretAllowsTarget(allow, 'provider:*')
+          || (allow.length === 0 && isDedicatedProviderSecretName(rec.name));
+        if (!permitted) return undefined;
+      } else if (!secretAllowsTarget(allow, target)) {
         return undefined;
       }
+      try {
+        return decryptSecret(key, rec);
+      } catch {
+        return undefined;
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * Resolve a secret for a specific normalized provider origin (e.g. `https://api.openai.com`).
+   * Permits dedicated provider keys only for trusted/matching origins unless explicitly allowlisted for `provider:<origin>`.
+   */
+  getSecretForProviderOrigin(
+    name: string,
+    origin: string,
+    options: { allowDedicatedDefault?: boolean } = {},
+  ): string | undefined {
+    const key = loadMasterKeySync(this.env);
+    if (!key) return undefined;
+    const normalizedOrigin = origin.replace(/\/+$/, '');
+    const providerTarget = `provider:${normalizedOrigin}`;
+    const scopes: SecretScope[] = this.workspaceRoot ? ['workspace', 'global'] : ['global'];
+    for (const scope of scopes) {
+      const vault = readVaultSync(secretVaultPath(scope, this.workspaceRoot, this.env));
+      const rec = vault.secrets[name];
+      if (!rec) continue;
+      const allow = rec.allow ?? [];
+      const permitted =
+        secretAllowsTarget(allow, providerTarget)
+        || (options.allowDedicatedDefault && (
+          secretAllowsTarget(allow, 'internal:provider')
+          || secretAllowsTarget(allow, 'provider:*')
+          || (allow.length === 0 && isDedicatedProviderSecretName(rec.name))
+        ));
+      if (!permitted) return undefined;
       try {
         return decryptSecret(key, rec);
       } catch {
@@ -425,7 +515,7 @@ export class SecretManager {
     for (const scope of scopes) {
       const vault = readVaultSync(secretVaultPath(scope, this.workspaceRoot, this.env));
       for (const rec of Object.values(vault.secrets)) {
-        if (BLOCKED_VAR_NAMES.has(rec.name)) continue;
+        if (BLOCKED_VAR_NAMES.has(rec.name) || rec.name.startsWith('BASH_FUNC_')) continue;
         if (!secretAllowsTarget(rec.allow ?? [], target)) continue;
         try {
           out[rec.name] = decryptSecret(key, rec);
@@ -471,23 +561,20 @@ export class SecretManager {
   /** Maximum length of any stored secret (used for streaming redaction overlap buffering). */
   maxSecretLength(): number {
     this.allSecretValuesForRedaction();
-    return this.redactionCache?.maxLen ?? 0;
+    return Math.max(this.redactionCache?.maxLen ?? 0, 128);
   }
 
-  /** Snapshot decrypted secret values once for high-throughput streaming redaction (zero statSync per chunk). */
+  /** Dynamic streaming redactor (always reflects updated vault secrets and built-in credential patterns). */
   createRedactor(): { redact: (text: string) => string; maxLen: number } {
-    const entries = this.allSecretValuesForRedaction();
-    const maxLen = this.redactionCache?.maxLen ?? 0;
-    if (entries.length === 0) {
-      return { redact: (text: string) => text, maxLen: 0 };
-    }
+    this.allSecretValuesForRedaction();
+    const maxLen = Math.max(this.redactionCache?.maxLen ?? 0, 128);
     return {
-      redact: (text: string) => applyRedactionEntries(text, entries),
+      redact: (text: string) => this.redactText(text),
       maxLen,
     };
   }
 
-  /** Scrub any stored secret value out of tool observations, stdout, or stderr before returning to the model. */
+  /** Scrub any stored secret value and built-in high-confidence credential patterns out of observations/logs. */
   redactText(text: string): string {
     if (!text) return text;
     return applyRedactionEntries(text, this.allSecretValuesForRedaction());

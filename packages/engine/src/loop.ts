@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import type {
   ActorType,
   AuthorizedCapability,
@@ -22,9 +22,47 @@ import {
   type ModelPricingRate,
 } from './pricing.js';
 import type { ChatMessageDocument, LanguageModel, TokenUsage, ToolSpec } from './provider.js';
-import type { SecretManager } from './secrets.js';
+import { redactSecretPatterns, type SecretManager } from './secrets.js';
 import { nowIso, SessionLog, type SessionEvent } from './session.js';
 import type { Workspace } from './workspace.js';
+
+const BIDI_CONTROL_RE = /[\u202A-\u202E\u2066-\u2069\u200E\u200F]/g;
+
+/**
+ * Wrap untrusted external tool output inside randomized per-call boundary markers so embedded
+ * prompt-injection payloads cannot spoof system/user turns or close the data fence.
+ */
+export function wrapUntrustedToolOutput(content: string, source: string): string {
+  const nonce = randomBytes(8).toString('hex');
+  const safeSource = source.replace(/[^a-zA-Z0-9._:-]/g, '_');
+  const cleaned = content
+    .replace(BIDI_CONTROL_RE, '')
+    .replace(/<\/?untrusted_tool_output\b[^>]*>/gi, '[escaped_tag]');
+  return `<untrusted_tool_output source="${safeSource}" nonce="${nonce}">\n${cleaned}\n</untrusted_tool_output nonce="${nonce}">`;
+}
+
+function redactUnknownForLog(value: unknown, secrets?: SecretManager): unknown {
+  const scrub = (s: string) => (secrets ? secrets.redactText(s) : redactSecretPatterns(s));
+  if (typeof value === 'string') return scrub(value);
+  if (Array.isArray(value)) return value.map(item => redactUnknownForLog(item, secrets));
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = redactUnknownForLog(v, secrets);
+    }
+    return out;
+  }
+  return value;
+}
+
+const PROVENANCE_RETURNING_CAPABILITIES = new Set([
+  'harness.subagent.run',
+  'harness.subagent.status',
+  'harness.subagent.message',
+  'harness.evaluator.run',
+  'harness.swarm.read',
+  'harness.swarm.task_list',
+]);
 
 export interface DeferredApprovalCall {
   call: ToolCall;
@@ -67,6 +105,8 @@ export interface ApprovalRequest {
   inputHash: string;
   preview: { capability: string; input: unknown; sideEffects: string[]; risk: string; uiHints?: AuthorizedCapability['uiHints'] };
   obligations: AuthorizedCapability['obligations'];
+  provenance?: string[];
+  escalatedByUntrustedInput?: boolean;
 }
 
 export type ApprovalResponse =
@@ -344,10 +384,11 @@ export async function runAgentLoop(options: RunAgentLoopOptions): Promise<LoopRe
     };
 
     let projectedView = await projectView();
-    const ensureFreshView = async () => {
+    const ensureFreshView = async (force = false) => {
       const ctxGuard = Boolean(resolveContext().externalInputGuardrail);
       if (
-        projectedView.view.policyVersion !== grantbound.policy.version()
+        force
+        || projectedView.view.policyVersion !== grantbound.policy.version()
         || projectedView.provenanceKey !== provenanceKey()
         || projectedView.contextGuard !== ctxGuard
         || projectedView.unlockedCapsCount !== dynamicUnlockedCaps.size
@@ -391,14 +432,16 @@ export async function runAgentLoop(options: RunAgentLoopOptions): Promise<LoopRe
         }
       : {};
     if (goal || (userAttachments && userAttachments.length > 0)) {
+      const redactedGoal = secrets ? secrets.redactText(goal) : redactSecretPatterns(goal);
+      const redactedAtifGoal = secrets ? secrets.redactText(effectiveUserText || goal) : redactSecretPatterns(effectiveUserText || goal);
       await session.append({
         kind: 'user',
         at: nowIso(),
-        text: goal,
+        text: redactedGoal,
         ...(userAttachments && userAttachments.length > 0 ? { attachments: userAttachments } : {}),
         ...sessionModelFields,
       });
-      atifWriter?.recordUser(effectiveUserText || goal);
+      atifWriter?.recordUser(redactedAtifGoal);
       if (atifWriter) await atifWriter.flush().catch(() => {});
     }
 
@@ -552,17 +595,24 @@ export async function runAgentLoop(options: RunAgentLoopOptions): Promise<LoopRe
         contextFill: lastContextFill,
       });
 
+      const scrubText = (s: string) => (secrets ? secrets.redactText(s) : redactSecretPatterns(s));
+      const redactedAssistantText = scrubText(assistant.text);
+      const redactedReasoning = assistant.reasoning ? scrubText(assistant.reasoning) : undefined;
+      const redactedToolCalls = turnToolCalls.map(tc => ({
+        ...tc,
+        arguments: scrubText(tc.arguments),
+      }));
       atifWriter?.recordAgentTurn({
-        text: assistant.text,
-        reasoning: assistant.reasoning,
-        toolCalls: turnToolCalls,
+        text: redactedAssistantText,
+        reasoning: redactedReasoning,
+        toolCalls: redactedToolCalls,
         usage: assistant.usage,
       });
       await session.append({
         kind: 'assistant',
         at: nowIso(),
-        text: assistant.text,
-        ...(turnToolCalls.length ? { toolCalls: turnToolCalls } : {}),
+        text: redactedAssistantText,
+        ...(redactedToolCalls.length ? { toolCalls: redactedToolCalls } : {}),
         ...(reportedTurnUsage ? { usage: reportedTurnUsage } : {}),
         ...sessionModelFields,
       });
@@ -705,6 +755,9 @@ export async function runAgentLoop(options: RunAgentLoopOptions): Promise<LoopRe
           messages.push({ role: 'tool', content: obs, toolCallId: firstCall.id });
           continue;
         }
+
+        // Refresh projectedView before each batch so mid-turn mode switches or allowlist updates apply immediately
+        await ensureFreshView();
 
         // Group contiguous read-only calls + distinct harness.subagent.run calls to run concurrently.
         // Keep filesystem writes sequential so receipt order and checkpoint eviction/LIFO stay deterministic.
@@ -973,7 +1026,7 @@ async function dispatchTool(options: {
   sessionProvenance: Set<string>;
   authorizedCap?: AuthorizedCapability;
   actionToken?: string;
-  refreshView: () => Promise<{ byId: Map<string, AuthorizedCapability>; availableTokens: Map<string, string> }>;
+  refreshView: (force?: boolean) => Promise<{ byId: Map<string, AuthorizedCapability>; availableTokens: Map<string, string> }>;
   checkpoints?: CheckpointManager;
   signal?: AbortSignal;
   callbacks?: LoopCallbacks;
@@ -1053,7 +1106,7 @@ async function dispatchTool(options: {
   const willNeedConfirm = Boolean(
     !preCheckDeniedReason
     && authorizedCap
-    && (needsConfirmation(authorizedCap) || inputConditionNeedsConfirm || forcedConfirm),
+    && (authorizedCap.confirmation !== 'none' || inputConditionNeedsConfirm || forcedConfirm),
   );
   if (preCheckDeniedReason) {
     callbacks?.onPolicyChecked?.(call, { effect: 'deny', requiresApproval: false, reasonCode: preCheckDeniedReason });
@@ -1091,6 +1144,8 @@ async function dispatchTool(options: {
         if (preparedNeedsConfirmation) {
           preparedRequestId = prepared.request.requestId;
           const reqId = prepared.request.requestId ?? call.id;
+          const currentProvenance = [...sessionProvenance];
+          const escalatedByUntrustedInput = sessionProvenance.has('untrusted_external');
           inApprovalCallback = true;
           const approval = await callbacks.onApprovalRequired({
             requestId: reqId,
@@ -1100,6 +1155,8 @@ async function dispatchTool(options: {
             inputHash: prepared.inputHash,
             preview: prepared.preview,
             obligations: prepared.obligations,
+            ...(currentProvenance.length > 0 ? { provenance: currentProvenance } : {}),
+            ...(escalatedByUntrustedInput ? { escalatedByUntrustedInput: true } : {}),
           });
           inApprovalCallback = false;
           if (!approval.approved) {
@@ -1118,13 +1175,14 @@ async function dispatchTool(options: {
             return { failed: true };
           }
           confirmation = approval.confirmation;
-          // If policyVersion changed during approval (e.g. "Always Allow" added a new allowlist policy),
-          // refresh the AuthorizedView and re-bind preparedRequestId/confirmation to the current policyVersion.
+          // Always refresh the AuthorizedView after an approval wait (human review may span
+          // concurrent view polls or token TTL), and re-bind preparedRequestId/confirmation
+          // if policyVersion also changed (e.g. "Always Allow" added a new allowlist rule).
+          const refreshed = await refreshView(true);
+          authorizedCap = refreshed.byId.get(call.name);
+          actionToken = refreshed.availableTokens.get(call.name);
+          if (actionToken) refreshed.availableTokens.delete(call.name);
           if (grantbound.policy.version() !== policyVersionBefore) {
-            const refreshed = await refreshView();
-            authorizedCap = refreshed.byId.get(call.name);
-            actionToken = refreshed.availableTokens.get(call.name);
-            if (actionToken) refreshed.availableTokens.delete(call.name);
             const rePrepared = await grantbound.prepare({
               subject: coder,
               capability: call.name,
@@ -1154,62 +1212,86 @@ async function dispatchTool(options: {
   }
 
   const progressRedactor = secrets && callbacks?.onToolProgress ? secrets.createRedactor() : undefined;
-  const { receipt, result } = await grantbound.executeWithResult({
-    requestId: preparedRequestId,
-    subject: coder,
-    capability: call.name,
-    input,
-    purpose,
-    actionToken,
-    confirmation,
-    onBehalfOf,
-    signal,
-    onProgress: chunk => {
-      if (!callbacks?.onToolProgress) return;
-      if (progressRedactor && typeof chunk.text === 'string') {
-        callbacks.onToolProgress(call.id, { ...chunk, text: progressRedactor.redact(chunk.text) });
-      } else {
-        callbacks.onToolProgress(call.id, chunk);
-      }
-    },
-    context: { ...context, toolCallId: call.id },
-  });
+  const runExecute = (tok?: string) =>
+    grantbound.executeWithResult({
+      requestId: preparedRequestId,
+      subject: coder,
+      capability: call.name,
+      input,
+      purpose,
+      actionToken: tok,
+      confirmation,
+      onBehalfOf,
+      signal,
+      onProgress: chunk => {
+        if (!callbacks?.onToolProgress) return;
+        if (typeof chunk.text === 'string') {
+          const redactedChunk = progressRedactor ? progressRedactor.redact(chunk.text) : redactSecretPatterns(chunk.text);
+          callbacks.onToolProgress(call.id, { ...chunk, text: redactedChunk });
+        } else {
+          callbacks.onToolProgress(call.id, chunk);
+        }
+      },
+      context: { ...context, toolCallId: call.id },
+    });
+
+  let { receipt, result } = await runExecute(actionToken);
+  // If a cached actionToken was evicted/expired between turns before handler execution,
+  // re-project once to obtain a fresh token for the live policyVersion without bypassing any checks.
+  if (actionToken && receipt.status === 'denied' && receipt.decision.reasonCode === 'INVALID_ACTION_TOKEN') {
+    const refreshed = await refreshView(true);
+    const freshToken = refreshed.availableTokens.get(call.name);
+    if (freshToken) {
+      refreshed.availableTokens.delete(call.name);
+      actionToken = freshToken;
+      ({ receipt, result } = await runExecute(freshToken));
+    }
+  }
 
   // Bind checkpoint to receiptId so grantbound.reverse(receiptId) can restore the file
   if (receipt.status === 'succeeded' && checkpoints) {
     checkpoints.bindReceipt(receipt.decision.requestId, receipt.id);
   }
 
-  // Propagate any provenance tags from external MCP, restricted capabilities, or subagent return-path provenance
+  // Propagate any provenance tags from external MCP, restricted capabilities, subagents, evaluator, or swarm board
   const provenanceBefore = sessionProvenance.size;
   const capObj = grantbound.getResource(call.name);
+  let producedUntrustedOutput = false;
   if (capObj?.provenanceTags) {
-    for (const tag of capObj.provenanceTags) sessionProvenance.add(tag);
+    for (const tag of capObj.provenanceTags) {
+      sessionProvenance.add(tag);
+      if (tag === 'untrusted_external') producedUntrustedOutput = true;
+    }
   }
   if (
-    (call.name === 'harness.subagent.run' || call.name === 'harness.subagent.status')
+    PROVENANCE_RETURNING_CAPABILITIES.has(call.name)
     && result
     && typeof result === 'object'
     && Array.isArray((result as { provenance?: unknown }).provenance)
   ) {
     for (const tag of (result as { provenance: unknown[] }).provenance) {
-      if (typeof tag === 'string' && tag.trim()) sessionProvenance.add(tag);
+      if (typeof tag === 'string' && tag.trim()) {
+        sessionProvenance.add(tag);
+        if (tag.trim() === 'untrusted_external') producedUntrustedOutput = true;
+      }
     }
   }
   if (sessionProvenance.size > provenanceBefore && callbacks?.onProvenanceAdded) {
     await callbacks.onProvenanceAdded([...sessionProvenance]);
   }
 
-  let observation = formatObservation(receipt, result);
+  const scrubbedResult = redactUnknownForLog(result, secrets);
+  let observation = formatObservation(receipt, scrubbedResult);
   if (hooks?.postTool && receipt.status === 'succeeded') {
-    const extra = await hooks.postTool(call, receipt, result);
+    const extra = await hooks.postTool(call, receipt, scrubbedResult);
     if (extra) observation = `${observation}\n\n[post-hook]\n${extra}`;
   }
-  if (secrets) {
-    observation = secrets.redactText(observation);
-  }
+  observation = secrets ? secrets.redactText(observation) : redactSecretPatterns(observation);
 
-  messages.push({ role: 'tool', content: observation, toolCallId: call.id });
+  const llmObservation = producedUntrustedOutput
+    ? wrapUntrustedToolOutput(observation, call.name)
+    : observation;
+  messages.push({ role: 'tool', content: llmObservation, toolCallId: call.id });
   callbacks?.onToolEnd?.(call, receipt, observation);
 
   if (receipt.status === 'denied') {
@@ -1220,7 +1302,7 @@ async function dispatchTool(options: {
     kind: 'tool',
     at: nowIso(),
     name: call.name,
-    input,
+    input: redactUnknownForLog(input, secrets),
     observation,
     receiptId: receipt.id,
     status: receipt.status,

@@ -11,6 +11,7 @@ import {
   getGitStatusDetailed,
   getModelContextWindow,
   isReadOnlyMode,
+  isUnsafeAllowlistCommandPrefix,
   listWorktrees,
   normalizeThinkingLevel,
   nowIso,
@@ -36,6 +37,26 @@ import type { HarnessSessionController } from '@grantbound/harness-server';
 import { inkAuthorizedViewRenderer } from './renderer.js';
 
 const MAX_FEED_ITEMS = 200;
+
+/**
+ * Strip ANSI CSI/OSC/DCS/C1 terminal escape sequences and Unicode BiDi override/isolate
+ * control characters before rendering untrusted text in Ink `<Text>`.
+ */
+export function sanitizeTerminalText(raw: string): string {
+  return String(raw ?? '')
+    // OSC sequences (ESC ] ... BEL or ST)
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
+    // DCS / SOS / PM / APC sequences (ESC P/X/^/_ ... ST)
+    .replace(/\u001b[PX^_][\s\S]*?(?:\u001b\\|$)/g, '')
+    // CSI sequences (ESC [ ... final byte) and C1 CSI (0x9B)
+    .replace(/(?:\u001b\[|\u009b)[0-?]*[ -/]*[@-~]/g, '')
+    // Remaining 2-byte ESC sequences
+    .replace(/\u001b[@-Z\\-_]/g, '')
+    // C0 controls (except \n, \r, \t) and DEL/C1 controls
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, '')
+    // Unicode BiDi overrides, isolates, and direction marks
+    .replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '');
+}
 
 interface FeedItem {
   id: string;
@@ -244,37 +265,81 @@ function formatSubagentStatus(status: string): string {
   }
 }
 
-function deriveApprovalScope(approval: ApprovalRequest): {
+const UNTRUNCATED_APPROVAL_CAPS = new Set([
+  'workspace.bash',
+  'workspace.bg_start',
+  'workspace.exec',
+  'browser.navigate',
+]);
+
+const HIGH_RISK_NO_WILDCARD_ALLOWLIST_CAPS = new Set([
+  'workspace.bash',
+  'workspace.bg_start',
+  'workspace.exec',
+  'harness.subagent.run',
+]);
+
+export function deriveApprovalScope(approval: ApprovalRequest): {
   commandPrefix?: string;
   pathPrefix?: string;
   label: string;
+  canAlwaysAllow: boolean;
+  escalatedByUntrustedInput: boolean;
 } {
+  const escalatedByUntrustedInput = Boolean(
+    approval.escalatedByUntrustedInput || approval.provenance?.includes('untrusted_external'),
+  );
+  const capId = approval.capability.id;
   const inputObj = (approval.input && typeof approval.input === 'object' ? approval.input : {}) as Record<string, unknown>;
-  if (approval.capability.id === 'workspace.bash' && typeof inputObj.command === 'string') {
+  if ((capId === 'workspace.bash' || capId === 'workspace.bg_start') && typeof inputObj.command === 'string') {
     const tokens = inputObj.command.trim().split(/\s+/).filter(Boolean);
     const first = tokens[0] ?? '';
     const second = tokens[1] ?? '';
     const prefix = ['git', 'npm', 'npx', 'pnpm', 'yarn', 'cargo', 'docker', 'kubectl'].includes(first) && second && !second.startsWith('-')
       ? `${first} ${second}`
       : first;
-    if (prefix) {
-      return { commandPrefix: prefix, label: `"${prefix}*"` };
+    if (prefix && !isUnsafeAllowlistCommandPrefix(prefix)) {
+      return {
+        commandPrefix: prefix,
+        label: `"${sanitizeTerminalText(prefix)}*"`,
+        canAlwaysAllow: !escalatedByUntrustedInput,
+        escalatedByUntrustedInput,
+      };
     }
+    return {
+      label: sanitizeTerminalText(capId),
+      canAlwaysAllow: false,
+      escalatedByUntrustedInput,
+    };
   }
   if (typeof inputObj.path === 'string' && inputObj.path.trim()) {
     const cleanPath = inputObj.path.trim();
-    return { pathPrefix: cleanPath, label: `"${cleanPath}"` };
+    return {
+      pathPrefix: cleanPath,
+      label: `"${sanitizeTerminalText(cleanPath)}"`,
+      canAlwaysAllow: !escalatedByUntrustedInput,
+      escalatedByUntrustedInput,
+    };
   }
-  return { label: `ALL ${approval.capability.id}` };
+  const blocksWildcard = HIGH_RISK_NO_WILDCARD_ALLOWLIST_CAPS.has(capId) || capId.startsWith('mcp.');
+  return {
+    label: `ALL ${sanitizeTerminalText(capId)}`,
+    canAlwaysAllow: !escalatedByUntrustedInput && !blocksWildcard,
+    escalatedByUntrustedInput,
+  };
 }
 
-function formatApprovalPreview(approval: ApprovalRequest): string {
+export function formatApprovalPreview(approval: ApprovalRequest): string {
+  const capId = approval.capability.id;
   const inputObj = (approval.input && typeof approval.input === 'object' ? approval.input : {}) as Record<string, unknown>;
-  if (approval.capability.id === 'workspace.bash' && typeof inputObj.command === 'string') {
-    // Never silently truncate shell commands
-    return `$ ${inputObj.command}`;
+  if ((capId === 'workspace.bash' || capId === 'workspace.bg_start') && typeof inputObj.command === 'string') {
+    // Never silently truncate shell or background commands
+    return `$ ${sanitizeTerminalText(inputObj.command)}`;
   }
-  const full = JSON.stringify(approval.input, null, 2);
+  const full = sanitizeTerminalText(JSON.stringify(approval.input, null, 2));
+  if (UNTRUNCATED_APPROVAL_CAPS.has(capId) || capId.startsWith('harness.schedule.')) {
+    return full;
+  }
   if (full.length <= 400) return full;
   const totalBytes = Buffer.byteLength(full, 'utf8');
   return `${full.slice(0, 400)}\n... [truncated: showing 400 of ${full.length} chars (${totalBytes} bytes total)]`;
@@ -305,6 +370,7 @@ export function TuiApp({ controller, initialModelId, initialThinkingLevel }: Tui
   const [busy, setBusy] = useState(false);
   const [showInspector, setShowInspector] = useState(false);
   const [approvalQueue, setApprovalQueue] = useState<ApprovalRequest[]>([]);
+  const [confirmTurboForRequestId, setConfirmTurboForRequestId] = useState<string | null>(null);
   const pendingApproval = approvalQueue[0] ?? null;
   const [receipts, setReceipts] = useState<Receipt[]>(controller.listReceipts());
   const [sessionId, setSessionId] = useState<string | undefined>(undefined);
@@ -1168,31 +1234,38 @@ export function TuiApp({ controller, initialModelId, initialThinkingLevel }: Tui
     if (pendingApproval) {
       const scope = deriveApprovalScope(pendingApproval);
       const resolveSafe = (p: Promise<unknown>) => {
+        setConfirmTurboForRequestId(null);
         void p.catch(err => {
           setFeed(prev => appendFeed(prev, { id: `appr-err-${Date.now()}`, kind: 'system', text: `Approval error: ${err instanceof Error ? err.message : String(err)}` }));
         });
       };
       if (ch === 'y' || ch === 'Y') {
         resolveSafe(controller.resolveApproval(pendingApproval.requestId, { approved: true }));
-      } else if (ch === 'a' || ch === 'A') {
+      } else if ((ch === 'a' || ch === 'A') && scope.canAlwaysAllow) {
         resolveSafe(controller.resolveApproval(pendingApproval.requestId, {
           approved: true,
           alwaysAllow: 'session',
           ...(scope.commandPrefix ? { commandPrefix: scope.commandPrefix } : {}),
           ...(scope.pathPrefix ? { pathPrefix: scope.pathPrefix } : {}),
         }));
-      } else if (ch === 'w' || ch === 'W') {
+      } else if ((ch === 'w' || ch === 'W') && scope.canAlwaysAllow) {
         resolveSafe(controller.resolveApproval(pendingApproval.requestId, {
           approved: true,
           alwaysAllow: 'workspace',
           ...(scope.commandPrefix ? { commandPrefix: scope.commandPrefix } : {}),
           ...(scope.pathPrefix ? { pathPrefix: scope.pathPrefix } : {}),
         }));
-      } else if (ch === 't' || ch === 'T') {
-        switchMode('turbo');
-        resolveSafe(controller.resolveApproval(pendingApproval.requestId, { approved: true }));
+      } else if ((ch === 't' || ch === 'T') && !scope.escalatedByUntrustedInput) {
+        if (confirmTurboForRequestId === pendingApproval.requestId) {
+          switchMode('turbo');
+          resolveSafe(controller.resolveApproval(pendingApproval.requestId, { approved: true }));
+        } else {
+          setConfirmTurboForRequestId(pendingApproval.requestId);
+        }
       } else if (ch === 'n' || ch === 'N' || key.escape) {
         resolveSafe(controller.resolveApproval(pendingApproval.requestId, { approved: false, reason: 'Denied in TUI' }));
+      } else {
+        setConfirmTurboForRequestId(null);
       }
       return;
     }
@@ -1405,10 +1478,10 @@ export function TuiApp({ controller, initialModelId, initialThinkingLevel }: Tui
           {feed.slice(-14).map(item => (
             <Box key={item.id} flexDirection="column">
               {item.meta && (item.kind === 'user' || item.kind === 'assistant') && (
-                <Text dimColor>  [{item.meta}]</Text>
+                <Text dimColor>  [{sanitizeTerminalText(item.meta)}]</Text>
               )}
               <Text color={item.kind === 'user' ? 'green' : item.kind === 'tool' ? 'yellow' : item.kind === 'system' ? 'gray' : 'white'}>
-                {item.kind === 'user' ? '> ' : ''}{item.text}
+                {item.kind === 'user' ? '> ' : ''}{sanitizeTerminalText(item.text)}
               </Text>
             </Box>
           ))}
@@ -1419,7 +1492,7 @@ export function TuiApp({ controller, initialModelId, initialThinkingLevel }: Tui
           )}
           {streamingText && (
             <Box>
-              <Text color="white">{streamingText}▌</Text>
+              <Text color="white">{sanitizeTerminalText(streamingText)}▌</Text>
             </Box>
           )}
         </Box>
@@ -1474,30 +1547,48 @@ export function TuiApp({ controller, initialModelId, initialThinkingLevel }: Tui
 
       {/* Grantbound Approval Modal */}
       {pendingApproval && (
-        <Box flexDirection="column" borderStyle="double" borderColor={pendingSubagent?.subagentName ? 'magenta' : 'yellow'} padding={1} gap={1}>
+        <Box flexDirection="column" borderStyle="double" borderColor={pendingScope?.escalatedByUntrustedInput ? 'red' : pendingSubagent?.subagentName ? 'magenta' : 'yellow'} padding={1} gap={1}>
           <Box gap={1} flexWrap="wrap">
+            {pendingScope?.escalatedByUntrustedInput && (
+              <Text bold backgroundColor="red" color="white">
+                {' '}UNTRUSTED EXTERNAL INPUT ACTIVE{' '}
+              </Text>
+            )}
             {pendingSubagent?.subagentName && (
               <Text bold backgroundColor="magenta" color="white">
-                {' '}SUBAGENT: {pendingSubagent.subagentDisplayName ?? pendingSubagent.subagentName}
+                {' '}SUBAGENT: {sanitizeTerminalText(pendingSubagent.subagentDisplayName ?? pendingSubagent.subagentName)}
                 {pendingSubagent.subagentDisplayName && pendingSubagent.subagentDisplayName !== pendingSubagent.subagentName
-                  ? ` (${pendingSubagent.subagentName})`
+                  ? ` (${sanitizeTerminalText(pendingSubagent.subagentName)})`
                   : ''}{' '}
               </Text>
             )}
             <Text bold color="yellow">
-              Grantbound Approval Required: {pendingApproval.capability.id} ({pendingApproval.preview.risk} risk)
+              Grantbound Approval Required: {sanitizeTerminalText(pendingApproval.capability.id)} ({pendingApproval.preview.risk} risk)
             </Text>
             {approvalQueue.length > 1 && (
               <Text dimColor>(+{approvalQueue.length - 1} queued)</Text>
             )}
           </Box>
+          {pendingScope?.escalatedByUntrustedInput && (
+            <Text color="red">
+              Escalated for human review after reading untrusted external content. Persistent allowlists and Turbo mode are disabled.
+            </Text>
+          )}
           <Text dimColor>
             Format: {pendingApproval.preview.uiHints?.previewFormat ?? 'json'} · Side effects: {pendingApproval.preview.sideEffects.join(', ') || 'none'}
-            {pendingSubagent?.subagentRunId ? ` · Subagent run: ${pendingSubagent.subagentRunId}` : ''}
+            {pendingSubagent?.subagentRunId ? ` · Subagent run: ${sanitizeTerminalText(pendingSubagent.subagentRunId)}` : ''}
           </Text>
           <Text>{formatApprovalPreview(pendingApproval)}</Text>
+          {confirmTurboForRequestId === pendingApproval.requestId && !pendingScope?.escalatedByUntrustedInput && (
+            <Text bold color="red">
+              Press [t] again to CONFIRM switching to TURBO mode (auto-approves mutating tools), or press any other key to cancel.
+            </Text>
+          )}
           <Text color="cyan">
-            [y] Approve once  [a] Allow {pendingScope?.label} (session)  [w] Persist {pendingScope?.label}  [t] Turbo mode  [n] Deny
+            [y] Approve once
+            {pendingScope?.canAlwaysAllow ? `  [a] Allow ${pendingScope.label} (session)  [w] Persist ${pendingScope.label}` : ''}
+            {!pendingScope?.escalatedByUntrustedInput ? '  [t] Turbo mode (2x)' : ''}
+            {'  [n] Deny'}
           </Text>
         </Box>
       )}

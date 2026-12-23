@@ -51,6 +51,21 @@ import type {
   TerminalSessionDto,
 } from './components/TerminalPane';
 
+export function safeHttpUrl(raw?: string | null): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
 export function apiFetch(input: string, init: RequestInit = {}): Promise<Response> {
   return fetch(input, { ...init, credentials: 'same-origin' });
 }
@@ -144,12 +159,31 @@ export function describeAllowlistRule(rule: AllowlistRuleDto): string {
   return `Always allow ${base} when ${clauses.join(' and ')}`;
 }
 
+const UNSAFE_SINGLE_TOKEN_COMMAND_PREFIXES = new Set([
+  'bash', 'sh', 'zsh', 'dash', 'ksh', 'fish', 'cmd', 'powershell', 'pwsh',
+  'python', 'python3', 'node', 'deno', 'bun', 'ruby', 'perl', 'php', 'lua',
+  'npx', 'uvx', 'pipx', 'find', 'xargs', 'env', 'sudo', 'su', 'doas',
+  'curl', 'wget', 'nc', 'ncat', 'socat', 'ssh', 'scp', 'rsync', 'tar', 'awk', 'sed',
+  'git', 'npm', 'pnpm', 'yarn', 'docker', 'kubectl', 'cargo',
+]);
+
+export function isUnsafeSingleTokenCommandPrefix(prefix: string): boolean {
+  const clean = prefix.trim();
+  if (!clean) return true;
+  const tokens = clean.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return true;
+  const firstBase = tokens[0]!.replace(/^.*[/\\]/, '').replace(/\.exe$/i, '').toLowerCase();
+  return tokens.length === 1 && UNSAFE_SINGLE_TOKEN_COMMAND_PREFIXES.has(firstBase);
+}
+
 export function suggestCommandPrefix(command: string): string {
   const trimmed = command.trim();
   if (!trimmed) return '';
-  const tokens = trimmed.split(/\s+/);
+  const tokens = trimmed.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return '';
   if (tokens.length === 1) return tokens[0]!;
-  if (['npm', 'npx', 'pnpm', 'yarn', 'git', 'cargo', 'go', 'docker', 'kubectl', 'python', 'python3'].includes(tokens[0]!)) {
+  const firstBase = tokens[0]!.replace(/^.*[/\\]/, '').replace(/\.exe$/i, '').toLowerCase();
+  if (firstBase === 'go' || UNSAFE_SINGLE_TOKEN_COMMAND_PREFIXES.has(firstBase)) {
     return `${tokens[0]} ${tokens[1]}`;
   }
   return tokens[0]!;

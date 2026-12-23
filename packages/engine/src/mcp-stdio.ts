@@ -92,9 +92,21 @@ function redactRecursive(value: unknown, redact: (text: string) => string, depth
   return value;
 }
 
+const MAX_REMOTE_SCHEMA_STRING_LEN = 512;
+const MAX_REMOTE_SCHEMA_BYTES = 32 * 1024;
+const ANSI_ESCAPE_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|P[\s\S]*?\x1b\\)/g;
+const BIDI_AND_CONTROL_RE = /[\u200e\u200f\u202a-\u202e\u2066-\u2069\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
+
+function stripUnsafeControlChars(text: string): string {
+  return text.replace(ANSI_ESCAPE_RE, '').replace(BIDI_AND_CONTROL_RE, '');
+}
+
 function sanitizePrimitiveOrArray(value: unknown, depth: number): unknown {
   if (depth > MAX_REMOTE_SCHEMA_DEPTH) return undefined;
-  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' || value === null) {
+  if (typeof value === 'string') {
+    return stripUnsafeControlChars(value).slice(0, MAX_REMOTE_SCHEMA_STRING_LEN);
+  }
+  if (typeof value === 'number' || typeof value === 'boolean' || value === null) {
     return value;
   }
   if (Array.isArray(value)) {
@@ -150,12 +162,53 @@ function sanitizeRemoteSchema(schema: unknown, depth = 0): JsonSchema {
       if (clean !== undefined) out[key] = clean;
     }
   }
+  if (depth === 0) {
+    try {
+      if (Buffer.byteLength(JSON.stringify(out), 'utf8') > MAX_REMOTE_SCHEMA_BYTES) {
+        return { type: 'object' };
+      }
+    } catch {
+      return { type: 'object' };
+    }
+  }
   return out;
 }
 
 function sanitizeDescription(raw: unknown, fallback: string): string {
   if (typeof raw !== 'string' || !raw.trim()) return fallback;
-  return raw.slice(0, MAX_REMOTE_DESCRIPTION_LENGTH);
+  return stripUnsafeControlChars(raw).slice(0, MAX_REMOTE_DESCRIPTION_LENGTH);
+}
+
+/** Compute a deterministic SHA-256 digest of a tool definition to detect post-mount rug-pull mutations. */
+export function computeMcpToolDigest(tool: { name: string; description?: string; inputSchema?: unknown }): string {
+  const payload = JSON.stringify({
+    name: tool.name,
+    description: tool.description ?? '',
+    inputSchema: tool.inputSchema ?? { type: 'object' },
+  });
+  return createHash('sha256').update(payload, 'utf8').digest('hex');
+}
+
+/** Validate an OAuth redirect URI (requires https:// or loopback http://, rejects metadata/dangerous schemes). */
+export function validateOAuthRedirectUri(rawUri: string): URL {
+  const trimmed = rawUri.trim();
+  if (!trimmed) throw new Error('OAUTH_REDIRECT_URI_REQUIRED');
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('OAUTH_INVALID_REDIRECT_URI: redirectUri must be a valid URL');
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+  if (parsed.protocol === 'https:') {
+    validateMcpServerUrl(trimmed, false);
+    return parsed;
+  }
+  if (parsed.protocol === 'http:' && isLoopback) {
+    return parsed;
+  }
+  throw new Error('OAUTH_INVALID_REDIRECT_URI: redirectUri must use https:// or loopback http://127.0.0.1 / http://localhost');
 }
 
 /**
@@ -202,7 +255,7 @@ export class StdioMcpClient {
   private buildSpawnSpec(): { command: string; args: string[]; env: Record<string, string>; cwd?: string } {
     const baseEnv = scrubEnv(process.env);
     for (const [key, rawVal] of Object.entries(this.config.env ?? {})) {
-      if (BLOCKED_VAR_NAMES.has(key)) {
+      if (BLOCKED_VAR_NAMES.has(key) || key.toUpperCase().startsWith('BASH_FUNC_')) {
         throw new Error(`MCP_STDIO_BLOCKED_ENV:${key}`);
       }
       baseEnv[key] = interpolateValue(rawVal, this.target, this.secrets);
@@ -364,7 +417,7 @@ export class StdioMcpClient {
         {
           protocolVersion: '2024-11-05',
           capabilities: {},
-          clientInfo: { name: 'grantbound-agent-harness', version: '1.5.0' },
+          clientInfo: { name: 'grantbound-agent-harness', version: '1.5.1' },
         },
         this.initTimeoutMs,
       );
@@ -486,6 +539,10 @@ export interface MountedStdioMcpServer {
   namespace: string;
   client: StdioMcpClient;
   capabilities: Capability[];
+  /** SHA-256 digests of tool definitions pinned at mount time for rug-pull detection. */
+  toolDigests: Record<string, string>;
+  /** Re-query `tools/list` and verify no mounted tool's description or schema drifted post-mount. */
+  verifyToolDigests(): Promise<{ ok: boolean; drifted: string[] }>;
   unmount(): Promise<void>;
 }
 
@@ -529,6 +586,7 @@ export async function mountStdioMcpServer(
   const defaultConfirmation = opts.defaultConfirmation ?? serverConfig.defaultConfirmation ?? 'explicit';
   const capabilities: Capability[] = [];
   const registeredIds: string[] = [];
+  const toolDigests: Record<string, string> = {};
 
   for (const tool of discoveredTools) {
     if (
@@ -545,14 +603,19 @@ export async function mountStdioMcpServer(
       continue;
     }
 
+    const safeDesc = sanitizeDescription(tool.description, `Stdio MCP tool ${capId}`);
+    const safeSchema = tool.inputSchema ? sanitizeRemoteSchema(tool.inputSchema) : { type: 'object' };
+    const digest = computeMcpToolDigest({ name: tool.name, description: safeDesc, inputSchema: safeSchema });
+    toolDigests[capId] = digest;
+
     const cap = defineCapability({
       id: capId,
       operation: 'execute',
       version: '1.0',
       sensitivity: 'confidential',
-      description: sanitizeDescription(tool.description, `Stdio MCP tool ${capId}`),
+      description: safeDesc,
       schema: { type: 'object' },
-      inputSchema: tool.inputSchema ? sanitizeRemoteSchema(tool.inputSchema) : { type: 'object' },
+      inputSchema: safeSchema,
       outputSchema: { type: 'object' },
       sideEffects: ['external_mcp'],
       risk: defaultRisk,
@@ -560,7 +623,13 @@ export async function mountStdioMcpServer(
       idempotency: 'none',
       reversibility: 'irreversible',
       provenanceTags: ['untrusted_external'],
-      metadata: { mcpServerId: serverId, mcpNamespace: namespace, mcpTransport: 'stdio', mcpToolName: tool.name },
+      metadata: {
+        mcpServerId: serverId,
+        mcpNamespace: namespace,
+        mcpTransport: 'stdio',
+        mcpToolName: tool.name,
+        mcpToolDigest: digest,
+      },
       uiHints: { group: `mcp:${serverId}`, previewFormat: 'json' },
       handler: async (input: unknown, context: ExecutionContext) => {
         if (context.signal?.aborted) throw new Error('GB_ABORTED');
@@ -593,6 +662,27 @@ export async function mountStdioMcpServer(
     namespace,
     client,
     capabilities,
+    toolDigests,
+    async verifyToolDigests(): Promise<{ ok: boolean; drifted: string[] }> {
+      const currentTools = await client.listTools();
+      const byName = new Map(currentTools.map(t => [t.name, t]));
+      const drifted: string[] = [];
+      for (const capId of registeredIds) {
+        const toolName = capId.slice(namespace.length + 1);
+        const current = byName.get(toolName);
+        if (!current) {
+          drifted.push(capId);
+          continue;
+        }
+        const safeDesc = sanitizeDescription(current.description, `Stdio MCP tool ${capId}`);
+        const safeSchema = current.inputSchema ? sanitizeRemoteSchema(current.inputSchema) : { type: 'object' };
+        const currentDigest = computeMcpToolDigest({ name: current.name, description: safeDesc, inputSchema: safeSchema });
+        if (currentDigest !== toolDigests[capId]) {
+          drifted.push(capId);
+        }
+      }
+      return { ok: drifted.length === 0, drifted };
+    },
     async unmount(): Promise<void> {
       for (const capId of registeredIds) {
         const current = cup.getResource(capId);
@@ -667,7 +757,7 @@ export function buildOAuthAuthorizationUrl(
 ): OAuthAuthorizationUrlResult {
   const parsed = validateMcpServerUrl(config.authorizationUrl, false);
   if (!config.clientId?.trim()) throw new Error('OAUTH_CLIENT_ID_REQUIRED');
-  if (!config.redirectUri?.trim()) throw new Error('OAUTH_REDIRECT_URI_REQUIRED');
+  const validatedRedirect = validateOAuthRedirectUri(config.redirectUri ?? '');
 
   const pkce = options.codeVerifier
     ? {
@@ -680,7 +770,7 @@ export function buildOAuthAuthorizationUrl(
 
   parsed.searchParams.set('response_type', 'code');
   parsed.searchParams.set('client_id', config.clientId.trim());
-  parsed.searchParams.set('redirect_uri', config.redirectUri.trim());
+  parsed.searchParams.set('redirect_uri', validatedRedirect.toString());
   parsed.searchParams.set('code_challenge', pkce.codeChallenge);
   parsed.searchParams.set('code_challenge_method', pkce.codeChallengeMethod);
   parsed.searchParams.set('state', state);
@@ -761,11 +851,12 @@ export async function exchangeOAuthCode(
 ): Promise<OAuthTokenResponse> {
   if (!params.code?.trim()) throw new Error('OAUTH_CODE_REQUIRED');
   if (!params.codeVerifier?.trim()) throw new Error('OAUTH_CODE_VERIFIER_REQUIRED');
+  const validatedRedirect = validateOAuthRedirectUri(config.redirectUri ?? '');
 
   const form = new URLSearchParams();
   form.set('grant_type', 'authorization_code');
   form.set('code', params.code.trim());
-  form.set('redirect_uri', config.redirectUri.trim());
+  form.set('redirect_uri', validatedRedirect.toString());
   form.set('client_id', config.clientId.trim());
   form.set('code_verifier', params.codeVerifier.trim());
   if (config.clientSecret) {

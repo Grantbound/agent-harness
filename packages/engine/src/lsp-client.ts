@@ -1,16 +1,14 @@
-import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { existsSync } from 'node:fs';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { extname, isAbsolute, join, relative, resolve } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { promisify } from 'node:util';
 import { defineCapability, type Capability, type Grantbound } from '@grantbound/core';
-import { scrubEnv } from './sandbox.js';
-import type { Workspace } from './workspace.js';
-
-const execFileAsync = promisify(execFile);
+import type { HarnessRuntime } from './runtime.js';
+import { runSandboxedCommand, scrubEnv } from './sandbox.js';
+import { Workspace } from './workspace.js';
 
 const SKIP_DIRS = new Set([
   '.git',
@@ -795,6 +793,9 @@ function scoreSymbolMatch(name: string, query: string): number {
 export interface WorkspaceCodeIntelligenceOptions {
   lspClient?: LspClient;
   tscTimeoutMs?: number;
+  /** Whether the workspace is trusted to execute repo-local binaries / tsconfig plugins (default: true for direct API use; Studio sets this from workspace trust). */
+  trusted?: boolean;
+  osSandbox?: 'auto' | 'strict' | 'off';
 }
 
 /**
@@ -805,10 +806,22 @@ export interface WorkspaceCodeIntelligenceOptions {
 export class WorkspaceCodeIntelligence {
   private lspClient?: LspClient;
   private readonly tscTimeoutMs: number;
+  private trusted: boolean;
+  private readonly osSandbox: 'auto' | 'strict' | 'off';
 
   constructor(options: WorkspaceCodeIntelligenceOptions = {}) {
     this.lspClient = options.lspClient;
     this.tscTimeoutMs = options.tscTimeoutMs ?? 30_000;
+    this.trusted = options.trusted ?? true;
+    this.osSandbox = options.osSandbox ?? 'auto';
+  }
+
+  setTrusted(trusted: boolean): void {
+    this.trusted = trusted;
+  }
+
+  isTrusted(): boolean {
+    return this.trusted;
   }
 
   setLspClient(client: LspClient | undefined): void {
@@ -819,16 +832,22 @@ export class WorkspaceCodeIntelligence {
     return this.lspClient;
   }
 
-  async getDiagnostics(root: string, filePath?: string): Promise<CodeDiagnostic[]> {
+  async getDiagnostics(
+    root: string,
+    filePath?: string,
+    opts?: { trusted?: boolean; osSandbox?: 'auto' | 'strict' | 'off' },
+  ): Promise<CodeDiagnostic[]> {
     const absRoot = resolve(root);
     const diagnostics: CodeDiagnostic[] = [];
+    const effectiveTrusted = opts?.trusted ?? this.trusted;
 
     if (this.lspClient?.isConnected) {
       diagnostics.push(...this.lspClient.getCollectedDiagnostics(absRoot, filePath));
     }
 
     const tsconfigPath = join(absRoot, 'tsconfig.json');
-    if (existsSync(tsconfigPath)) {
+    // Refuse to execute repo-local node_modules/.bin/tsc or load workspace tsconfig plugins in untrusted workspaces
+    if (effectiveTrusted && existsSync(tsconfigPath)) {
       const tscName = process.platform === 'win32' ? 'tsc.cmd' : 'tsc';
       let tscBin = 'tsc';
       let probe = absRoot;
@@ -843,17 +862,14 @@ export class WorkspaceCodeIntelligence {
         probe = parent;
       }
       try {
-        const { stdout, stderr } = await execFileAsync(
-          tscBin,
-          ['--noEmit', '--pretty', 'false'],
-          {
-            cwd: absRoot,
-            env: scrubEnv(process.env),
-            timeout: this.tscTimeoutMs,
-            maxBuffer: 4 * 1024 * 1024,
-          },
-        );
-        diagnostics.push(...parseTscDiagnostics(`${stdout}\n${stderr}`, absRoot));
+        const res = await runSandboxedCommand({
+          workspace: new Workspace(absRoot),
+          argv: [tscBin, ['--noEmit', '--pretty', 'false']],
+          timeoutMs: this.tscTimeoutMs,
+          allowNetwork: false,
+          osSandbox: opts?.osSandbox ?? this.osSandbox,
+        });
+        diagnostics.push(...parseTscDiagnostics(`${res.stdout}\n${res.stderr}`, absRoot));
       } catch (err) {
         const e = err as { code?: string | number; stdout?: string; stderr?: string };
         // tsc exits with non-zero status when there are type errors — parse its stdout/stderr
@@ -930,13 +946,14 @@ export class WorkspaceCodeIntelligence {
 
   async findDefinition(root: string, symbolName: string, filePath?: string): Promise<SymbolLocation[]> {
     const absRoot = resolve(root);
+    const ws = new Workspace(absRoot);
     const targetName = symbolName.trim();
     if (!targetName) return [];
 
-    // Try connected LSP first if we can locate a reference position in filePath
+    // Try connected LSP first if we can locate a reference position in filePath (strict realpath containment)
     if (this.lspClient?.isInitialized && filePath) {
       try {
-        const absFile = resolve(absRoot, filePath);
+        const absFile = await ws.resolveExisting(filePath);
         const content = await readFile(absFile, 'utf8');
         const pos = findFirstWordPosition(content, targetName);
         if (pos) {
@@ -1077,6 +1094,7 @@ export function registerCodeIntelCapabilities(
   cup: Grantbound,
   workspace: Workspace,
   codeIntel: WorkspaceCodeIntelligence = new WorkspaceCodeIntelligence(),
+  runtime?: HarnessRuntime,
 ): Capability[] {
   const capabilities: Capability[] = [
     defineCapability({
@@ -1105,10 +1123,13 @@ export function registerCodeIntelCapabilities(
         const rawPath = str(rec, 'path') || str(rec, 'filePath');
         let resolvedRel: string | undefined;
         if (rawPath) {
-          const abs = workspace.resolvePath(rawPath);
+          const abs = await workspace.resolveExisting(rawPath);
           resolvedRel = workspace.rel(abs);
         }
-        const diagnostics = await codeIntel.getDiagnostics(workspace.root, resolvedRel);
+        const diagnostics = await codeIntel.getDiagnostics(workspace.root, resolvedRel, {
+          ...(runtime?.trusted !== undefined ? { trusted: runtime.trusted } : {}),
+          ...(runtime?.osSandbox !== undefined ? { osSandbox: runtime.osSandbox } : {}),
+        });
         return {
           count: diagnostics.length,
           errors: diagnostics.filter(d => d.severity === 'error').length,
@@ -1176,7 +1197,7 @@ export function registerCodeIntelCapabilities(
         const rawPath = str(rec, 'path') || str(rec, 'filePath');
         let resolvedRel: string | undefined;
         if (rawPath) {
-          const abs = workspace.resolvePath(rawPath);
+          const abs = await workspace.resolveExisting(rawPath);
           resolvedRel = workspace.rel(abs);
         }
         const definitions = await codeIntel.findDefinition(workspace.root, symbol, resolvedRel);

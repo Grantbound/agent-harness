@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
+import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { chmod, lstat, mkdir, open, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
-import { basename, dirname, extname, join, relative, resolve } from 'node:path';
+import { basename, dirname, extname, join, posix as posixPath, relative, resolve } from 'node:path';
 import {
   conditions,
+  isSafeRegexPattern,
   verifyReceiptChain,
   type AuthorizedView,
   type DeclarativeCondition,
@@ -58,8 +60,11 @@ import {
   gitStageHunk,
   gitUnstageFiles,
   installVoiceModel,
+  isLoopbackBaseUrl,
   isMemoryPreviewTruncated,
   isNonForceablePreflightCode,
+  isSensitiveHostPath,
+  isUnsafeAllowlistCommandPrefix,
   listAllSkillsWithScope,
   listConditionalRules,
   listConfiguredModels,
@@ -111,6 +116,8 @@ import {
   userConfigDir,
   validateCliBinaryPath,
   validateMcpServerUrl,
+  validateOAuthRedirectUri,
+  validateProviderBaseUrl,
   validateVoiceBinaryPath,
   validateVoiceEndpoint,
   VOICE_MODEL_CATALOG,
@@ -815,12 +822,14 @@ function normalizeApprovalRequestDto(req: ApprovalRequest): ApprovalRequestDto {
     : typeof preview.subagentDisplayName === 'string' && preview.subagentDisplayName
       ? preview.subagentDisplayName
       : undefined;
+  const escalatedByUntrustedInput = Boolean(
+    req.escalatedByUntrustedInput || req.provenance?.includes('untrusted_external'),
+  );
 
-  if (!subagentName && !subagentRunId && !subagentDisplayName) {
-    return req;
-  }
   return {
     ...req,
+    ...(req.provenance && req.provenance.length > 0 ? { provenance: [...req.provenance] } : {}),
+    ...(escalatedByUntrustedInput ? { escalatedByUntrustedInput: true } : {}),
     ...(subagentName ? { subagentName } : {}),
     ...(subagentRunId ? { subagentRunId } : {}),
     ...(subagentDisplayName ? { subagentDisplayName } : {}),
@@ -1014,12 +1023,14 @@ export class HarnessSessionController {
   private readonly sessionModes = new Map<string, ApprovalMode>();
   private readonly previousModesBeforePlan = new Map<string, ApprovalMode>();
   private readonly sessionWorktrees = new Map<string, string>();
+  private readonly knownWorktrees = new Set<string>();
   private readonly connectorStatuses = new Map<string, ConnectorRuntimeStatus>();
   private readonly mountedConnectors = new Map<string, MountedMcpServer>();
   private readonly builtInPolicies = new Map<string, Policy>();
   private readonly removedPolicies = new Map<string, Policy>();
   private readonly lastSubagentStatuses = new Map<string, SubagentRunStatus>();
   private readonly pendingOAuthStates = new Map<string, { serverName: string; codeVerifier: string; redirectUri: string; createdAt: number }>();
+  private cachedCoderView: { key: string; expiresAt: number; view: AuthorizedView } | null = null;
   private voiceInstallJob: VoiceInstallProgress | null = null;
   private voiceInstallAbort: AbortController | null = null;
   private readonly listeners = new Set<(event: HarnessStreamEvent) => void>();
@@ -1038,6 +1049,7 @@ export class HarnessSessionController {
   private allowNetwork: boolean;
   private rlimits?: SandboxRlimits;
   private blockedBashPatterns?: Array<RegExp | string>;
+  private readonly startSchedulerEnabled: boolean;
 
   private constructor(
     workspace: Workspace,
@@ -1062,6 +1074,7 @@ export class HarnessSessionController {
       allowNetwork?: boolean;
       rlimits?: SandboxRlimits;
       blockedBashPatterns?: Array<RegExp | string>;
+      startSchedulerEnabled?: boolean;
     },
   ) {
     this.workspace = workspace;
@@ -1093,6 +1106,7 @@ export class HarnessSessionController {
     this.allowNetwork = Boolean(config.allowNetwork);
     this.rlimits = config.rlimits;
     this.blockedBashPatterns = config.blockedBashPatterns;
+    this.startSchedulerEnabled = config.startSchedulerEnabled !== false;
     this.runtime.model = model;
     this.runtime.onViewEmitted = view => {
       const existingIdx = this.views.findIndex(v => v.id === view.id);
@@ -1292,6 +1306,10 @@ export class HarnessSessionController {
     const store = openGrantboundStore(workspace);
     await store.ready;
 
+    // Resolve explicit workspace trust state before mounting connectors, hooks, LSP, or automations
+    const trustedWorkspaces = await readTrustedWorkspaces();
+    const isTrusted = trustedWorkspaces.includes(resolve(workspace.root));
+
     // Ensure per-session worktree table on shared SQLite DB
     const sharedDb = store.getDatabase();
     sharedDb.exec(`
@@ -1305,6 +1323,7 @@ export class HarnessSessionController {
     const userCfg = await loadUserConfig().catch(() => ({} as UserConfig));
     const userKnobs = userCfg as UserConfig & EngineKnobConfig;
     const mode = options.approvalMode ?? 'ask';
+    const osSandbox = options.osSandbox ?? 'auto';
     const allowNetwork = options.allowNetwork ?? userKnobs.allowNetwork ?? false;
     const rlimits = options.rlimits ?? userKnobs.rlimits;
     const userSkillsDir = options.userSkillsDir ?? defaultUserSkillsDir();
@@ -1329,8 +1348,8 @@ export class HarnessSessionController {
         const autoMode: ApprovalMode = isValidMode(automation.approvalMode)
           ? automation.approvalMode
           : 'allowlist';
-        // Install optional scoped allowlist rules for this automation session
-        if (automation.scopedAllowlistJson) {
+        // Install optional scoped allowlist rules for this automation session (never on untrusted automations)
+        if (automation.scopedAllowlistJson && !automation.provenance?.includes('untrusted_external')) {
           try {
             const rules = JSON.parse(automation.scopedAllowlistJson) as Array<{
               capabilityId?: string;
@@ -1367,6 +1386,7 @@ export class HarnessSessionController {
           await ctrl.store.upsertSessionMeta(ctrl.coder.id, run.sessionId, {
             title: `[Automation] ${automation.name}`,
             approvalMode: autoMode,
+            ...(automation.provenance && automation.provenance.length > 0 ? { provenance: automation.provenance } : {}),
           }).catch(() => {});
         }
         const started = ctrl.startMessage({
@@ -1374,6 +1394,7 @@ export class HarnessSessionController {
           prompt: automation.prompt,
           approvalMode: autoMode,
           model: automation.model,
+          ...(automation.provenance && automation.provenance.length > 0 ? { initialProvenance: automation.provenance } : {}),
         });
         const res = await started.promise;
         return {
@@ -1382,10 +1403,12 @@ export class HarnessSessionController {
         };
       },
     });
-    const codeIntel = new WorkspaceCodeIntelligence();
+    const codeIntel = new WorkspaceCodeIntelligence({ trusted: isTrusted });
     const bgTasks = new BackgroundTaskManager({
       defaultCwd: workspace.root,
       redact: text => secrets.redactText(text),
+      osSandbox,
+      allowNetwork,
     });
     const swarmBoard = new SwarmBoard({ dbPath: workspace.join('.harness', 'grantbound.db') });
     const terminals = new TerminalSessionManager(workspace, { secrets });
@@ -1394,7 +1417,7 @@ export class HarnessSessionController {
       store,
       secrets,
       approvalMode: mode,
-      osSandbox: options.osSandbox ?? 'auto',
+      osSandbox,
       defaultSubagentBackground: true,
       enableExtendedTools: true,
       browserManager,
@@ -1408,6 +1431,7 @@ export class HarnessSessionController {
       rlimits,
       ...(options.checkpointOptions ? { checkpointOptions: options.checkpointOptions } : {}),
     });
+    runtime.trusted = isTrusted;
 
     // Hydrate SubagentJobManager from SQLite subagent_runs and wire live persistence
     const persistedRuns = await store.listSubagentRuns().catch(() => []);
@@ -1436,25 +1460,47 @@ export class HarnessSessionController {
 
     await grantbound.hydrate();
 
-    // AH-C4: Never allow persisted workspace DB policies to override built-in policies or Priority-50 guardrails,
-    // strip `system` from all custom hydrated policies, and clamp untrusted hydrated policies to priority <= 40.
-    const HYDRATED_POLICY_PRIORITY_MAX = 40;
+    // AH-C4 / SRV-C1: Never allow persisted workspace DB policies to override built-in policies or Priority-50 guardrails,
+    // strip `system` from all custom hydrated policies, and on untrusted workspaces drop wildcard allow policies and clamp below `ask` mode (priority <= 20).
+    const HYDRATED_POLICY_PRIORITY_MAX = isTrusted ? 40 : 20;
     const builtInById = new Map(initialBuiltIns.map(p => [p.id, p]));
     for (const pol of grantbound.policy.list()) {
       const builtIn = builtInById.get(pol.id);
       if (builtIn) {
         if (builtIn.system) grantbound.policy.registerSystemPolicy(builtIn);
-        else grantbound.policy.replace(builtIn);
+        else {
+          if (pol.system) grantbound.policy.remove(pol.id, { allowSystem: true });
+          grantbound.policy.replace(builtIn);
+        }
         continue;
       }
       if (isSystemProtectedPolicyId(pol.id)) {
-        grantbound.policy.remove(pol.id);
+        grantbound.policy.remove(pol.id, { allowSystem: true });
+        continue;
+      }
+      const resources: string[] = [];
+      if (typeof pol.resource?.id === 'string') resources.push(pol.resource.id);
+      if (Array.isArray(pol.resource?.ids)) {
+        for (const rid of pol.resource.ids) {
+          if (typeof rid === 'string') resources.push(rid);
+        }
+      }
+      const isWildcardAllow = pol.effect === 'allow'
+        && resources.some(r => {
+          const s = r.trim();
+          return s === '*' || s === '**' || s.startsWith('secret:') || s.includes('**');
+        });
+      if (!isTrusted && isWildcardAllow) {
+        grantbound.policy.remove(pol.id, { allowSystem: true });
         continue;
       }
       const { system: _strippedSystem, ...cleanPol } = pol;
       const clampedPriority = typeof cleanPol.priority === 'number' && Number.isFinite(cleanPol.priority)
         ? Math.min(cleanPol.priority, HYDRATED_POLICY_PRIORITY_MAX)
-        : 25;
+        : HYDRATED_POLICY_PRIORITY_MAX;
+      if (pol.system) {
+        grantbound.policy.remove(pol.id, { allowSystem: true });
+      }
       grantbound.policy.replace({ ...cleanPol, priority: clampedPriority });
     }
     // Re-register any built-in policy that hydration might have omitted
@@ -1499,6 +1545,7 @@ export class HarnessSessionController {
         allowNetwork,
         rlimits,
         blockedBashPatterns,
+        startSchedulerEnabled: options.startScheduler !== false,
       },
     );
     controllerRef = controller;
@@ -1514,18 +1561,32 @@ export class HarnessSessionController {
       registerViewResource(grantbound, view, coder.id);
     }
 
-    // Hydrate per-chat approval modes from SQLite so chat policies survive restarts
+    // Hydrate per-chat approval modes from SQLite (never elevate untrusted workspaces to turbo/autonomous)
     const savedSessions = await store.listSessions(coder.id).catch(() => []);
     for (const sess of savedSessions) {
       if (sess.approvalMode && isValidMode(sess.approvalMode)) {
-        controller.sessionModes.set(sess.runId, sess.approvalMode);
-        applySessionApprovalMode(grantbound, sess.runId, sess.approvalMode, coder.id);
+        const hydratedMode: ApprovalMode =
+          !isTrusted && (sess.approvalMode === 'turbo' || sess.approvalMode === 'autonomous') && options.approvalMode !== sess.approvalMode
+            ? 'ask'
+            : sess.approvalMode;
+        controller.sessionModes.set(sess.runId, hydratedMode);
+        applySessionApprovalMode(grantbound, sess.runId, hydratedMode, coder.id);
         controller.syncBuiltInPoliciesByPrefix(`session-mode-${coder.id}-${sess.runId}-`);
         controller.syncBuiltInPoliciesByPrefix(`workflow-mode-${coder.id}-${sess.runId}-`);
       }
     }
 
-    // Hydrate per-session worktree bindings from SQLite
+    // Discover verified git worktrees before hydrating per-session worktree bindings
+    const discoveredWorktrees = await listWorktrees(workspace.root).catch(() => []);
+    for (const wt of discoveredWorktrees) {
+      const wtReal = await realpath(wt.path).catch(() => resolve(wt.path));
+      if (!isSensitiveHostPath(wtReal)) {
+        controller.knownWorktrees.add(wtReal);
+        runtime.allowedWorktrees?.add(wtReal);
+      }
+    }
+
+    // Hydrate per-session worktree bindings from SQLite only when verified inside workspace or real git worktrees
     try {
       const wtRows = sharedDb.prepare('SELECT session_id, worktree_path FROM session_worktrees').all() as Array<{
         session_id: string;
@@ -1533,22 +1594,26 @@ export class HarnessSessionController {
       }>;
       for (const row of wtRows) {
         if (row.session_id && row.worktree_path) {
-          controller.sessionWorktrees.set(row.session_id, row.worktree_path);
-          controller.terminals.registerWorktree(row.worktree_path);
+          const candidate = resolve(workspace.root, row.worktree_path);
+          if (controller.isAllowedWorktreePathSync(candidate)) {
+            controller.sessionWorktrees.set(row.session_id, candidate);
+            controller.terminals.registerWorktree(candidate);
+            runtime.allowedWorktrees?.add(candidate);
+          }
         }
       }
     } catch {
       // ignore hydration failures
     }
 
-    // Mount workspace MCP connectors and track their live connection status (never silently exfiltrate secrets on startup)
+    // Mount workspace MCP connectors and track their live connection status (gated on workspace trust & never silently exfiltrate secrets on startup)
     await controller.reloadConnectors({ startup: true }).catch(() => {});
 
     // Record workspace in recent projects list (non-fatal)
     await addRecentWorkspace(workspace.root).catch(() => {});
 
-    // Start automation scheduler polling loop unless explicitly disabled (e.g. short-lived tests)
-    if (options.startScheduler !== false) {
+    // Start automation scheduler polling loop ONLY when workspace is explicitly trusted (SRV-C1)
+    if (options.startScheduler !== false && isTrusted) {
       controller.automationScheduler.start();
     }
 
@@ -1599,6 +1664,7 @@ export class HarnessSessionController {
       this.syncBuiltInPoliciesByPrefix(`session-mode-${this.coder.id}-${sessionId}-`);
       this.syncBuiltInPoliciesByPrefix(`workflow-mode-${this.coder.id}-${sessionId}-`);
       void this.store.upsertSessionMeta(this.coder.id, sessionId, { approvalMode: mode }).catch(() => {});
+      this.recheckPendingApprovals(sessionId);
       return;
     }
     this.approvalMode = mode;
@@ -1607,6 +1673,7 @@ export class HarnessSessionController {
     this.syncBuiltInPoliciesByPrefix(`mode-${this.coder.id}-`);
     this.syncBuiltInPoliciesByPrefix(`mode-turbo-${this.coder.id}`);
     this.syncBuiltInPoliciesByPrefix(`workflow-mode-${this.coder.id}-`);
+    this.recheckPendingApprovals();
   }
 
   async getAuthorizedView(
@@ -1615,6 +1682,25 @@ export class HarnessSessionController {
     sessionId?: string,
   ): Promise<AuthorizedView> {
     const sub = subjectKind === 'human' ? this.human : this.coder;
+    if (subjectKind === 'coder') {
+      const cacheKey = `${this.grantbound.policy.version()}|${sessionId ?? ''}|${goal ?? ''}`;
+      const now = Date.now();
+      if (this.cachedCoderView && this.cachedCoderView.key === cacheKey && this.cachedCoderView.expiresAt > now) {
+        return this.cachedCoderView.view;
+      }
+      const view = await this.grantbound.project({
+        subject: sub,
+        goal,
+        context: {
+          purpose: 'coding',
+          channel: 'gui',
+          workspace: this.workspace.root,
+          ...(sessionId ? { sessionId } : {}),
+        },
+      });
+      this.cachedCoderView = { key: cacheKey, expiresAt: now + 3000, view };
+      return view;
+    }
     return this.grantbound.project({
       subject: sub,
       goal,
@@ -1819,6 +1905,7 @@ export class HarnessSessionController {
     if (scope === 'workspace' && added && this.store.persistence.savePolicy) {
       await this.store.persistence.savePolicy(added);
     }
+    this.recheckPendingApprovals(sessionId);
 
     return {
       id: ruleId,
@@ -2170,10 +2257,18 @@ export class HarnessSessionController {
   }
 
   private isInternalWorkspacePath(relPath: string): boolean {
-    const normalized = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+    const replaced = relPath.replace(/\\/g, '/').trim();
+    if (!replaced || replaced.includes('\0')) return true;
+    const stripped = replaced.replace(/^\/+/, '');
+    const normalized = posixPath.normalize(stripped);
+    if (!normalized || normalized === '.' || normalized.startsWith('..') || normalized.startsWith('/')) {
+      return true;
+    }
     const segments = normalized.split('/').filter(Boolean);
-    const first = segments[0]?.toLowerCase() ?? '';
-    return first === '.harness' || first === '.git' || first === '..';
+    return segments.some(seg => {
+      const lower = seg.toLowerCase();
+      return lower === '.harness' || lower === '.git' || lower === '..';
+    });
   }
 
   private async assertNoSymlinkInWorkspaceRelPath(relPath: string, allowRoot = false): Promise<void> {
@@ -2442,14 +2537,36 @@ export class HarnessSessionController {
     relPath: string,
     content: string,
   ): Promise<{ path: string; bytesWritten: number; receipt: Receipt }> {
-    const clean = relPath.trim().replace(/^\/+/, '').replace(/^\.\//, '');
-    if (!clean || this.isInternalWorkspacePath(clean) || clean.split(/[\\/]/).includes('..')) {
+    const normalized = posixPath.normalize(relPath.trim().replace(/\\/g, '/').replace(/^\/+/, ''));
+    if (!normalized || normalized === '.' || this.isInternalWorkspacePath(normalized)) {
       throw new Error('WORKSPACE_INTERNAL_PATH_DENIED');
+    }
+    const rootReal = await realpath(this.workspace.root).catch(() => resolve(this.workspace.root));
+    const segments = normalized.split('/').filter(Boolean);
+    let cursor = rootReal;
+    for (const seg of segments) {
+      cursor = join(cursor, seg);
+      const lst = await lstat(cursor).catch(() => undefined);
+      if (lst) {
+        if (lst.isSymbolicLink()) {
+          throw new Error('WORKSPACE_INTERNAL_PATH_DENIED');
+        }
+        const realCur = await realpath(cursor).catch(() => undefined);
+        if (!realCur) {
+          throw new Error('WORKSPACE_INTERNAL_PATH_DENIED');
+        }
+        const relCheck = relative(rootReal, realCur).replace(/\\/g, '/');
+        if (!relCheck || relCheck.startsWith('..') || relCheck.startsWith('/') || this.isInternalWorkspacePath(relCheck)) {
+          throw new Error('WORKSPACE_INTERNAL_PATH_DENIED');
+        }
+      } else {
+        break;
+      }
     }
     const { receipt } = await this.grantbound.executeWithResult({
       subject: this.human,
       capability: 'workspace.write',
-      input: { path: clean, content },
+      input: { path: normalized, content },
       purpose: 'ui_file_edit',
       context: { channel: 'gui', workspace: this.workspace.root },
     });
@@ -2457,7 +2574,7 @@ export class HarnessSessionController {
       throw new Error(`WORKSPACE_WRITE_DENIED:${receipt.decision.reasonCode}`);
     }
     return {
-      path: clean,
+      path: normalized,
       bytesWritten: Buffer.byteLength(content, 'utf8'),
       receipt,
     };
@@ -2698,15 +2815,29 @@ export class HarnessSessionController {
       throw new Error(`CONNECTOR_OAUTH_NOT_CONFIGURED:${cleanName}`);
     }
     const effectiveRedirect = redirectUri.trim() || cfg.oauth.redirectUri;
+    validateOAuthRedirectUri(effectiveRedirect);
     const result = buildOAuthAuthorizationUrl({
       ...cfg.oauth,
       redirectUri: effectiveRedirect,
     });
+    const now = Date.now();
+    const OAUTH_STATE_TTL_MS = 10 * 60_000;
+    const MAX_PENDING_OAUTH_STATES = 100;
+    for (const [k, v] of this.pendingOAuthStates) {
+      if (now - v.createdAt > OAUTH_STATE_TTL_MS) {
+        this.pendingOAuthStates.delete(k);
+      }
+    }
+    while (this.pendingOAuthStates.size >= MAX_PENDING_OAUTH_STATES) {
+      const oldestKey = this.pendingOAuthStates.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.pendingOAuthStates.delete(oldestKey);
+    }
     this.pendingOAuthStates.set(result.state, {
       serverName: cleanName,
       codeVerifier: result.codeVerifier,
       redirectUri: effectiveRedirect,
-      createdAt: Date.now(),
+      createdAt: now,
     });
     return result;
   }
@@ -2742,6 +2873,16 @@ export class HarnessSessionController {
     const target = `mcp:${name}`;
 
     if (transport === 'stdio') {
+      if (!this.runtime.trusted) {
+        this.unmountConnector(name);
+        this.syncBuiltInPoliciesByPrefix(capPrefix);
+        return {
+          status: 'configured',
+          tools: [],
+          error: 'Workspace must be trusted before starting stdio MCP servers',
+          checkedAt: new Date().toISOString(),
+        };
+      }
       const command = cfg.command?.trim();
       if (!command) {
         this.unmountConnector(name);
@@ -2796,6 +2937,17 @@ export class HarnessSessionController {
       const parsedUrl = validateMcpServerUrl(resolvedUrl, hasSecretPlaceholder);
       const hostClean = parsedUrl.hostname.toLowerCase().replace(/^\[|\]$/g, '');
       const isLoopback = hostClean === '127.0.0.1' || hostClean === 'localhost' || hostClean === '::1';
+
+      if (options.isStartup && !this.runtime.trusted && !isLoopback) {
+        this.unmountConnector(name);
+        this.syncBuiltInPoliciesByPrefix(capPrefix);
+        return {
+          status: 'configured',
+          tools: [],
+          error: 'Workspace must be trusted before auto-connecting remote MCP servers on startup',
+          checkedAt: new Date().toISOString(),
+        };
+      }
 
       if (hasSecretPlaceholder && options.isStartup && !isLoopback) {
         this.unmountConnector(name);
@@ -3112,6 +3264,11 @@ export class HarnessSessionController {
       contextWindow = Math.min(4_000_000, Math.floor(input.contextWindow));
     }
 
+    const trimmedBaseUrl = !isCli && typeof input.baseUrl === 'string' ? input.baseUrl.trim() : '';
+    if (trimmedBaseUrl) {
+      validateProviderBaseUrl(trimmedBaseUrl, Boolean(rawSecretName || (typeof input.apiKey === 'string' && input.apiKey.trim())));
+    }
+
     // If an explicit raw API key is provided, encrypt it in the global vault rather than storing plaintext in config.json
     let effectiveSecretName = rawSecretName;
     const rawKey = !isCli && typeof input.apiKey === 'string' ? input.apiKey.trim() : '';
@@ -3126,7 +3283,7 @@ export class HarnessSessionController {
         label: input.label?.trim() || '',
         provider: input.provider,
         model: input.model?.trim() ?? '',
-        baseUrl: isCli ? '' : (input.baseUrl?.trim() ?? ''),
+        baseUrl: isCli ? '' : trimmedBaseUrl,
         cliPath: isCli ? (input.cliPath?.trim() ?? '') : '',
         apiKeySecret: effectiveSecretName ?? (existingProfile?.provider === input.provider ? existingProfile.apiKeySecret : undefined),
         defaultThinking,
@@ -3256,7 +3413,13 @@ export class HarnessSessionController {
       configPatch.provider = patch.provider;
     }
     if (patch.model !== undefined) configPatch.model = patch.model.trim();
-    if (patch.baseUrl !== undefined) configPatch.baseUrl = patch.baseUrl.trim();
+    if (patch.baseUrl !== undefined) {
+      const trimmedBaseUrl = patch.baseUrl.trim();
+      if (trimmedBaseUrl) {
+        validateProviderBaseUrl(trimmedBaseUrl, Boolean(patch.apiKey && patch.apiKey.trim()));
+      }
+      configPatch.baseUrl = trimmedBaseUrl;
+    }
     if (patch.cliPath !== undefined) {
       const trimmedCli = patch.cliPath.trim();
       configPatch.cliPath = trimmedCli ? validateCliBinaryPath(trimmedCli) : '';
@@ -3386,6 +3549,9 @@ export class HarnessSessionController {
         const cleanPatterns: string[] = [];
         for (const p of patch.blockedBashPatterns) {
           if (typeof p !== 'string' || !p.trim()) continue;
+          if (p.length > 256 || !isSafeRegexPattern(p)) {
+            throw new Error(`Unsafe or overly long blockedBashPattern rejected: ${p.slice(0, 64)}`);
+          }
           // Validate regex syntax cleanly
           new RegExp(p);
           cleanPatterns.push(p);
@@ -3462,6 +3628,79 @@ export class HarnessSessionController {
     if (overrides?.apiKey?.trim()) cleanOverrides.apiKey = overrides.apiKey.trim();
     if (overrides?.apiKeySecret?.trim()) cleanOverrides.apiKeySecret = overrides.apiKeySecret.trim();
     if (overrides?.thinkingLevel?.trim()) cleanOverrides.thinkingLevel = overrides.thinkingLevel.trim();
+
+    // SRV-C2: Validate custom baseUrl overrides against SSRF/metadata IPs and never forward
+    // stored vault/env API keys to unconfigured third-party origins.
+    if (cleanOverrides.baseUrl) {
+      let parsedOverrideUrl: URL;
+      try {
+        parsedOverrideUrl = validateProviderBaseUrl(cleanOverrides.baseUrl, Boolean(cleanOverrides.apiKey));
+      } catch (err) {
+        return {
+          ok: false,
+          provider: cleanOverrides.provider ?? 'openai',
+          model: cleanOverrides.model || 'default',
+          baseUrl: cleanOverrides.baseUrl,
+          cliPath: cleanOverrides.cliPath,
+          latencyMs: Date.now() - started,
+          error: err instanceof Error ? err.message : 'Invalid provider baseUrl',
+          errorCode: 'INVALID_BASE_URL',
+        };
+      }
+      if (!cleanOverrides.apiKey) {
+        const targetOrigin = parsedOverrideUrl.origin.toLowerCase();
+        const officialOrigins = new Set([
+          'https://api.openai.com',
+          'https://api.anthropic.com',
+          'https://openrouter.ai',
+          'https://generativelanguage.googleapis.com',
+        ]);
+        const savedCfg = await loadUserConfig().catch(() => ({} as UserConfig));
+        const savedProfile = cleanOverrides.profileId
+          ? savedCfg.models?.find(m => m.id === cleanOverrides.profileId)
+          : undefined;
+        const effectiveProvider = cleanOverrides.provider ?? savedProfile?.provider ?? savedCfg.provider ?? 'openai';
+        const allowedSavedOrigins = new Set<string>();
+        for (const rawSaved of [savedProfile?.baseUrl, !cleanOverrides.profileId ? savedCfg.baseUrl : undefined]) {
+          if (typeof rawSaved === 'string' && rawSaved.trim()) {
+            try {
+              allowedSavedOrigins.add(new URL(rawSaved.trim()).origin.toLowerCase());
+            } catch {
+              // ignore invalid persisted URL
+            }
+          }
+        }
+        const secretNameCandidate =
+          cleanOverrides.apiKeySecret
+          || savedProfile?.apiKeySecret
+          || (effectiveProvider === 'anthropic' ? 'ANTHROPIC_API_KEY' : 'OPENAI_API_KEY');
+        const explicitlyAllowedForOrigin = Boolean(
+          this.getSecrets().getSecretForProviderOrigin(secretNameCandidate, targetOrigin),
+        );
+        const isAuthorizedOrigin =
+          officialOrigins.has(targetOrigin)
+          || allowedSavedOrigins.has(targetOrigin)
+          || explicitlyAllowedForOrigin;
+        if (!isAuthorizedOrigin) {
+          if (isLoopbackBaseUrl(cleanOverrides.baseUrl) && effectiveProvider !== 'anthropic') {
+            // Permit local loopback OpenAI-compatible probes without forwarding stored cloud API keys
+            cleanOverrides.apiKey = 'local';
+          } else {
+            return {
+              ok: false,
+              provider: effectiveProvider,
+              model: cleanOverrides.model || savedProfile?.model || 'default',
+              baseUrl: cleanOverrides.baseUrl,
+              cliPath: cleanOverrides.cliPath,
+              latencyMs: Date.now() - started,
+              error: 'Refusing to send stored API credentials to an unconfigured custom baseUrl. Provide an explicit apiKey or save the model profile first.',
+              errorCode: 'UNTRUSTED_BASE_URL_SECRET_BLOCKED',
+            };
+          }
+        }
+      }
+    }
+
     const hasOverrides = Object.keys(cleanOverrides).length > 0;
 
     let resolvedCfg = resolveModelConfig(hasOverrides ? cleanOverrides : undefined, this.workspace.root);
@@ -3846,6 +4085,7 @@ export class HarnessSessionController {
       applySessionApprovalMode(this.grantbound, sessionId, patch.approvalMode, this.coder.id);
       this.syncBuiltInPoliciesByPrefix(`session-mode-${this.coder.id}-${sessionId}-`);
       this.syncBuiltInPoliciesByPrefix(`workflow-mode-${this.coder.id}-${sessionId}-`);
+      this.recheckPendingApprovals(sessionId);
     }
     return this.store.upsertSessionMeta(this.coder.id, sessionId, {
       ...(patch.title !== undefined ? { title: patch.title.trim() } : {}),
@@ -4220,7 +4460,7 @@ export class HarnessSessionController {
 
     const writer = new AtifTrajectoryWriter('', {
       sessionId,
-      version: '1.5.0',
+      version: '1.5.1',
       ...(detectedModelName ? { modelName: detectedModelName } : {}),
     });
 
@@ -4283,6 +4523,16 @@ export class HarnessSessionController {
     return this.store.searchSessionsFullText(query, limit);
   }
 
+  private requiresUiActionConfirmation(capabilityId: string): boolean {
+    if (PROTECTED_UI_ACTION_CAPABILITIES.has(capabilityId)) return true;
+    if (capabilityId.startsWith('mcp.')) return true;
+    const cap = this.grantbound.getResource(capabilityId) as { risk?: string; sideEffects?: string[] } | undefined;
+    if (!cap) return true;
+    if (cap.risk && cap.risk !== 'low') return true;
+    if (Array.isArray(cap.sideEffects) && cap.sideEffects.some(se => se !== 'ui_render')) return true;
+    return false;
+  }
+
   /** Prepare a capability execution from a Grantbound UI view so protected capabilities get a real HMAC inputHash. */
   async prepareAction(options: { capability: string; input: unknown }) {
     const prepared = await this.grantbound.prepare({
@@ -4295,7 +4545,7 @@ export class HarnessSessionController {
     return {
       capability: options.capability,
       inputHash: prepared.inputHash,
-      requiresConfirmation: prepared.requiresConfirmation || PROTECTED_UI_ACTION_CAPABILITIES.has(options.capability),
+      requiresConfirmation: prepared.requiresConfirmation || this.requiresUiActionConfirmation(options.capability),
       preview: prepared.preview,
       obligations: prepared.obligations,
     };
@@ -4303,7 +4553,7 @@ export class HarnessSessionController {
 
   /** Execute a capability directly from a Grantbound UI view using its actionToken (as the human owner). */
   async executeAction(options: { capability: string; input: unknown; actionToken?: string; confirmation?: { inputHash: string } }) {
-    if (PROTECTED_UI_ACTION_CAPABILITIES.has(options.capability) && !options.confirmation) {
+    if (this.requiresUiActionConfirmation(options.capability) && !options.confirmation) {
       throw new Error(`VIEW_ACTION_FORBIDDEN_CAPABILITY:${options.capability} requires explicit confirmation before UI execution`);
     }
     return this.grantbound.executeWithResult({
@@ -4334,17 +4584,38 @@ export class HarnessSessionController {
     this.pendingApprovals.delete(requestId);
 
     if (decision.approved && decision.alwaysAllow) {
-      await this.upsertAllowlistRule({
-        capabilityId: pending.request.capability.id,
-        commandPrefix: decision.commandPrefix,
-        pathPrefix: decision.pathPrefix,
-        scope: decision.alwaysAllow,
-        sessionId: decision.alwaysAllow === 'session' ? pending.sessionId : undefined,
-      });
-      // If this chat was pinned to strict `ask` mode (priority 28), switch the chat to `allowlist` (priority 22)
-      // so the allowlist rule the user just approved takes effect for subsequent calls in this chat.
-      if (this.sessionModes.get(pending.sessionId) === 'ask') {
-        this.setMode('allowlist', pending.sessionId);
+      const capId = pending.request.capability.id;
+      const escalatedUntrusted = Boolean(
+        pending.request.escalatedByUntrustedInput || pending.request.provenance?.includes('untrusted_external'),
+      );
+      const unsafeCmd = typeof decision.commandPrefix === 'string' && decision.commandPrefix.trim()
+        ? isUnsafeAllowlistCommandPrefix(decision.commandPrefix.trim())
+        : false;
+      const isWildcardHighRisk =
+        !decision.commandPrefix?.trim()
+        && !decision.pathPrefix?.trim()
+        && (
+          capId === 'workspace.bash'
+          || capId === 'workspace.exec'
+          || capId === 'workspace.bg_start'
+          || capId === 'harness.subagent.run'
+          || capId.startsWith('mcp.')
+        );
+      if (!escalatedUntrusted && !unsafeCmd && !isWildcardHighRisk) {
+        await this.upsertAllowlistRule({
+          capabilityId: capId,
+          commandPrefix: decision.commandPrefix,
+          pathPrefix: decision.pathPrefix,
+          scope: decision.alwaysAllow,
+          sessionId: decision.alwaysAllow === 'session' ? pending.sessionId : undefined,
+        });
+        // If this chat is in strict `ask` mode (session or workspace default), switch the chat to `allowlist` (priority 22)
+        // so the allowlist rule the user just approved takes effect for subsequent calls in this chat.
+        if (this.getMode(pending.sessionId) === 'ask') {
+          this.setMode('allowlist', pending.sessionId);
+        } else {
+          this.recheckPendingApprovals(pending.sessionId);
+        }
       }
     }
 
@@ -4363,6 +4634,51 @@ export class HarnessSessionController {
       pending.resolve({ approved: false, reason: decision.reason ?? 'User denied' });
     }
     return true;
+  }
+
+  /**
+   * Re-evaluate currently waiting approval requests after a mode switch, allowlist rule update, or trust change.
+   * Never auto-approves requests escalated by untrusted external input or explicit capability confirmation.
+   */
+  private recheckPendingApprovals(sessionId?: string): void {
+    for (const [reqId, pending] of [...this.pendingApprovals.entries()]) {
+      if (sessionId && pending.sessionId !== sessionId) continue;
+      if (pending.request.escalatedByUntrustedInput || pending.request.provenance?.includes('untrusted_external')) {
+        continue;
+      }
+      if (pending.request.capability.confirmation !== 'none') continue;
+      const capId = pending.request.capability.id;
+      const capRes = this.grantbound.getResource(capId);
+      const decision = this.grantbound.authorizeSync({
+        subject: this.coder,
+        operation: pending.request.capability.operation,
+        resource: capRes ?? { id: capId },
+        proposedInput: pending.request.input,
+        purpose: 'coding',
+        context: {
+          purpose: 'coding',
+          channel: 'gui',
+          workspace: this.workspace.root,
+          sessionId: pending.sessionId,
+          ...(pending.request.provenance && pending.request.provenance.length > 0 ? { provenance: pending.request.provenance } : {}),
+        },
+      });
+      const stillNeedsConfirm = decision.obligations.some(
+        o => o.type === 'human_review' || o.type === 'preview_changes' || (o.type === 'require_confirmation' && o.mode !== 'none'),
+      );
+      if (decision.effect === 'allow' && !stillNeedsConfirm) {
+        this.pendingApprovals.delete(reqId);
+        this.emit({ type: 'approval_resolved', sessionId: pending.sessionId, requestId: reqId, approved: true });
+        pending.resolve({
+          approved: true,
+          confirmation: {
+            inputHash: pending.request.inputHash,
+            confirmedBy: this.human.id,
+            approverSubject: this.human,
+          },
+        });
+      }
+    }
   }
 
   cancelSession(sessionId: string): boolean {
@@ -4701,17 +5017,34 @@ export class HarnessSessionController {
   }
 
   async listWorktrees(): Promise<GitWorktreeInfo[]> {
-    return listWorktrees(this.workspace.root);
+    const list = await listWorktrees(this.workspace.root);
+    this.knownWorktrees.clear();
+    for (const wt of list) {
+      const wtReal = await realpath(wt.path).catch(() => resolve(wt.path));
+      if (!isSensitiveHostPath(wtReal)) {
+        this.knownWorktrees.add(wtReal);
+        this.runtime.allowedWorktrees?.add(wtReal);
+      }
+    }
+    return list;
   }
 
   async createWorktree(opts?: CreateWorktreeOptions): Promise<CreateWorktreeResult> {
     const res = await createWorktree(this.workspace.root, opts);
+    const wtReal = await realpath(res.path).catch(() => resolve(res.path));
+    if (!isSensitiveHostPath(wtReal)) {
+      this.knownWorktrees.add(wtReal);
+      this.runtime.allowedWorktrees?.add(wtReal);
+    }
     this.terminals.registerWorktree(res.path);
     return res;
   }
 
   async removeWorktree(worktreePath: string, opts?: RemoveWorktreeOptions): Promise<RemoveWorktreeResult> {
     const res = await removeWorktree(this.workspace.root, worktreePath, opts);
+    const wtReal = await realpath(worktreePath).catch(() => resolve(worktreePath));
+    this.knownWorktrees.delete(wtReal);
+    this.runtime.allowedWorktrees?.delete(wtReal);
     this.terminals.unregisterWorktree(worktreePath);
     return res;
   }
@@ -4719,9 +5052,57 @@ export class HarnessSessionController {
   async mergeWorktree(worktreePath: string, opts?: MergeWorktreeOptions): Promise<MergeWorktreeResult> {
     const res = await mergeWorktree(this.workspace.root, worktreePath, opts);
     if (opts?.removeAfterMerge) {
+      const wtReal = await realpath(worktreePath).catch(() => resolve(worktreePath));
+      this.knownWorktrees.delete(wtReal);
+      this.runtime.allowedWorktrees?.delete(wtReal);
       this.terminals.unregisterWorktree(worktreePath);
     }
     return res;
+  }
+
+  private isAllowedWorktreePathSync(absPath: string): boolean {
+    if (isSensitiveHostPath(absPath)) return false;
+    let candidateReal: string;
+    let rootReal: string;
+    try {
+      candidateReal = realpathSync(absPath);
+      rootReal = realpathSync(this.workspace.root);
+    } catch {
+      return false;
+    }
+    if (isSensitiveHostPath(candidateReal)) return false;
+    if (candidateReal === rootReal) return true;
+    // Verified git worktrees (including ones stored under .harness/worktrees/*) are always allowed
+    if (this.knownWorktrees.has(candidateReal)) {
+      return true;
+    }
+    try {
+      const dotGitPath = join(candidateReal, '.git');
+      const st = lstatSync(dotGitPath);
+      if (st.isFile() && !st.isSymbolicLink()) {
+        const content = readFileSync(dotGitPath, 'utf8');
+        const m = content.match(/^gitdir:\s*(.+)$/m);
+        if (m?.[1]) {
+          const gitDirReal = realpathSync(resolve(candidateReal, m[1].trim()));
+          const worktreesBase = realpathSync(join(rootReal, '.git', 'worktrees'));
+          const gitRel = relative(worktreesBase, gitDirReal).replace(/\\/g, '/');
+          if (gitRel && !gitRel.startsWith('..') && !gitRel.startsWith('/')) {
+            this.knownWorktrees.add(candidateReal);
+            return true;
+          }
+        }
+      }
+    } catch {
+      // Not a valid worktree of this repository
+    }
+    const rel = relative(rootReal, candidateReal).replace(/\\/g, '/');
+    if (rel && !rel.startsWith('..') && !rel.startsWith('/')) {
+      const segs = rel.split('/').filter(Boolean).map(s => s.toLowerCase());
+      if (!segs.includes('.git') && !segs.includes('.harness')) {
+        return true;
+      }
+    }
+    return false;
   }
 
   getSessionWorktree(sessionId: string): string | undefined {
@@ -4740,9 +5121,13 @@ export class HarnessSessionController {
       db.prepare('DELETE FROM session_worktrees WHERE session_id = ?').run(cleanSid);
       return { sessionId: cleanSid, worktreePath: null };
     }
-    const resolved = resolve(worktreePath.trim());
+    const resolved = resolve(this.workspace.root, worktreePath.trim());
+    if (!this.isAllowedWorktreePathSync(resolved)) {
+      throw new Error('OUTSIDE_WORKSPACE: worktreePath must reside within the active workspace or be a verified git worktree');
+    }
     this.sessionWorktrees.set(cleanSid, resolved);
     this.terminals.registerWorktree(resolved);
+    this.runtime.allowedWorktrees?.add(resolved);
     db.prepare(
       `INSERT INTO session_worktrees (session_id, worktree_path, updated_at)
        VALUES (?, ?, ?)
@@ -4986,14 +5371,54 @@ export class HarnessSessionController {
 
   async setWorkspaceTrust(trusted: boolean): Promise<{ workspace: string; trusted: boolean; trustedWorkspaces: string[] }> {
     const normalized = resolve(this.workspace.root);
+    const nextTrusted = Boolean(trusted);
     const current = await readTrustedWorkspaces();
-    const next = trusted
+    const next = nextTrusted
       ? [...new Set([...current, normalized])]
       : current.filter(p => p !== normalized);
     await writeTrustedWorkspaces(next);
+    this.runtime.trusted = nextTrusted;
+    this.codeIntel.setTrusted(nextTrusted);
+    if (nextTrusted) {
+      // Restore persisted workspace allowlist rules that were clamped to priority <= 20 while untrusted
+      if (this.store.persistence.policies) {
+        const persisted = await this.store.persistence.policies().catch(() => []);
+        for (const pol of persisted) {
+          if (!pol.id.startsWith('allowlist-') || pol.id.startsWith('allowlist-session-')) continue;
+          if (isSystemProtectedPolicyId(pol.id)) continue;
+          const resId = typeof pol.resource?.id === 'string' ? pol.resource.id.trim() : '';
+          if (pol.effect === 'allow' && (resId === '*' || resId === '**' || resId.startsWith('secret:'))) continue;
+          const { system: _strippedSystem, ...cleanPol } = pol;
+          const restoredPriority = typeof cleanPol.priority === 'number' && Number.isFinite(cleanPol.priority)
+            ? Math.min(Math.max(cleanPol.priority, 25), 40)
+            : 25;
+          this.grantbound.policy.replace({ ...cleanPol, priority: restoredPriority });
+        }
+      }
+      this.recheckPendingApprovals();
+      if (this.startSchedulerEnabled && !this.automationScheduler.isRunning()) {
+        this.automationScheduler.start();
+      }
+      await this.reloadConnectors().catch(() => {});
+    } else {
+      this.automationScheduler.stop();
+      // Unmount stdio MCP servers immediately when trust is revoked
+      const file = await readMcpConfigFile(this.workspace).catch(() => ({ servers: {} as Record<string, McpServerConfig> }));
+      for (const [name, cfg] of Object.entries(file.servers ?? {})) {
+        if (cfg && resolveMcpTransport(cfg) === 'stdio') {
+          this.unmountConnector(name);
+          this.connectorStatuses.set(name, {
+            status: 'configured',
+            tools: [],
+            error: 'Workspace must be trusted before starting stdio MCP servers',
+            checkedAt: new Date().toISOString(),
+          });
+        }
+      }
+    }
     return {
       workspace: normalized,
-      trusted: Boolean(trusted),
+      trusted: nextTrusted,
       trustedWorkspaces: next,
     };
   }
@@ -5199,6 +5624,7 @@ export class HarnessSessionController {
     model?: string;
     thinkingLevel?: ThinkingLevel | string;
     fromQueueId?: string;
+    initialProvenance?: string[];
   }): { sessionId: string; promise: Promise<LoopResult> } {
     const sessionId = options.sessionId ?? randomUUID();
     if (this.activeControllers.has(sessionId)) {
@@ -5269,12 +5695,19 @@ export class HarnessSessionController {
           ...(this.blockedBashPatterns ? { blockedBashPatterns: this.blockedBashPatterns } : {}),
           redact: text => secrets.redactText(text),
           osSandbox: this.runtime.osSandbox ?? 'auto',
+          enableDeclarativeHooks: Boolean(this.runtime.trusted),
         });
+        this.runtime.hooks = hooks;
 
         // Reconstruct prior conversation messages & persisted provenance when continuing an existing sessionId.
         // Always omit options.prompt from the system message so multi-turn sessions keep a byte-identical
         // system prompt prefix for KV prompt caching across turns.
         const provenanceSet = new Set<string>();
+        if (Array.isArray(options.initialProvenance)) {
+          for (const tag of options.initialProvenance) {
+            if (typeof tag === 'string' && tag.trim()) provenanceSet.add(tag.trim());
+          }
+        }
         const priorMeta = await this.store.getSessionMeta(this.coder.id, sessionId).catch(() => undefined);
         if (priorMeta?.provenance && priorMeta.provenance.length > 0) {
           for (const tag of priorMeta.provenance) provenanceSet.add(tag);

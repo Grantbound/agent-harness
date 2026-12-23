@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { safeHttpUrl } from '../api';
 import {
   CheckIcon,
   ChevronDownIcon,
@@ -2061,19 +2062,26 @@ export function ReviewDiffPane({
           </form>
         )}
 
-        {createdPrUrl && (
-          <div style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}>
-            <span style={{ color: 'var(--success, var(--allow))' }}>PR created:</span>
-            <a
-              href={createdPrUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              style={{ color: 'var(--info)', textDecoration: 'underline' }}
-            >
-              {createdPrUrl}
-            </a>
-          </div>
-        )}
+        {createdPrUrl && (() => {
+          const safePrUrl = safeHttpUrl(createdPrUrl);
+          return (
+            <div style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}>
+              <span style={{ color: 'var(--success, var(--allow))' }}>PR created:</span>
+              {safePrUrl ? (
+                <a
+                  href={safePrUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  style={{ color: 'var(--info)', textDecoration: 'underline' }}
+                >
+                  {safePrUrl}
+                </a>
+              ) : (
+                <span className="mono">{createdPrUrl}</span>
+              )}
+            </div>
+          );
+        })()}
       </div>
     </div>
   );

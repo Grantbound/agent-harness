@@ -317,6 +317,7 @@ export interface AutomationRecord {
   sessionId?: string;
   approvalMode: string;
   scopedAllowlistJson?: string;
+  provenance?: string[];
   model?: string;
   worktree?: boolean;
   lastRunAt?: string;
@@ -349,6 +350,7 @@ export interface CreateAutomationInput {
   sessionId?: string;
   approvalMode?: string;
   scopedAllowlistJson?: string;
+  provenance?: string[];
   model?: string;
   worktree?: boolean;
   now?: Date;
@@ -366,6 +368,7 @@ export interface UpdateAutomationInput {
   sessionId?: string | null;
   approvalMode?: string;
   scopedAllowlistJson?: string | null;
+  provenance?: string[];
   model?: string | null;
   worktree?: boolean;
   lastRunAt?: string | null;
@@ -389,6 +392,7 @@ CREATE TABLE IF NOT EXISTS automations (
   session_id TEXT,
   approval_mode TEXT NOT NULL DEFAULT 'allowlist',
   scoped_allowlist_json TEXT,
+  provenance_json TEXT NOT NULL DEFAULT '[]',
   model TEXT,
   worktree INTEGER NOT NULL DEFAULT 0,
   last_run_at TEXT,
@@ -413,6 +417,28 @@ CREATE INDEX IF NOT EXISTS automation_runs_auto_started_idx ON automation_runs(a
 const VALID_STATES = new Set<AutomationState>(['active', 'paused', 'completed', 'error']);
 const VALID_SCHEDULE_TYPES = new Set<AutomationScheduleType>(['cron', 'one_off']);
 const VALID_SESSION_MODES = new Set<AutomationSessionMode>(['new', 'same']);
+const VALID_APPROVAL_MODES = new Set<string>(['ask', 'allowlist', 'autonomous', 'turbo', 'plan', 'explore', 'debug']);
+const AGENT_ALLOWED_AUTOMATION_MODES = new Set<string>(['ask', 'allowlist', 'plan', 'explore', 'debug']);
+
+function normalizeAutomationProvenance(raw?: readonly string[]): string[] {
+  if (!raw || raw.length === 0) return [];
+  const seen = new Set<string>();
+  for (const tag of raw) {
+    if (typeof tag === 'string' && tag.trim()) seen.add(tag.trim());
+  }
+  return [...seen];
+}
+
+function parseAutomationProvenanceJson(raw?: string | null): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      return normalizeAutomationProvenance(parsed.filter((v): v is string => typeof v === 'string'));
+    }
+  } catch { /* ignore */ }
+  return [];
+}
 
 interface AutomationRow {
   id: string;
@@ -427,6 +453,7 @@ interface AutomationRow {
   session_id: string | null;
   approval_mode: string;
   scoped_allowlist_json: string | null;
+  provenance_json?: string | null;
   model: string | null;
   worktree: number | bigint;
   last_run_at: string | null;
@@ -447,6 +474,7 @@ interface AutomationRunRow {
 }
 
 function rowToAutomation(row: AutomationRow): AutomationRecord {
+  const provenance = parseAutomationProvenanceJson(row.provenance_json);
   return {
     id: row.id,
     name: row.name,
@@ -460,6 +488,7 @@ function rowToAutomation(row: AutomationRow): AutomationRecord {
     ...(row.session_id !== null ? { sessionId: row.session_id } : {}),
     approvalMode: row.approval_mode,
     ...(row.scoped_allowlist_json !== null ? { scopedAllowlistJson: row.scoped_allowlist_json } : {}),
+    ...(provenance.length > 0 ? { provenance } : {}),
     ...(row.model !== null ? { model: row.model } : {}),
     worktree: Number(row.worktree) === 1,
     ...(row.last_run_at !== null ? { lastRunAt: row.last_run_at } : {}),
@@ -546,6 +575,11 @@ export class AutomationStore {
       this.ownsDb = false;
     }
     this.db.exec(AUTOMATIONS_SCHEMA);
+    try {
+      this.db.exec("ALTER TABLE automations ADD COLUMN provenance_json TEXT NOT NULL DEFAULT '[]'");
+    } catch {
+      /* column already exists */
+    }
   }
 
   create(input: CreateAutomationInput): AutomationRecord {
@@ -561,6 +595,10 @@ export class AutomationStore {
       throw new Error(`AUTOMATION_INVALID_SESSION_MODE:${sessionMode}`);
     }
     const approvalMode = input.approvalMode?.trim() || 'allowlist';
+    if (!VALID_APPROVAL_MODES.has(approvalMode)) {
+      throw new Error(`AUTOMATION_INVALID_APPROVAL_MODE:${approvalMode}`);
+    }
+    const provenance = normalizeAutomationProvenance(input.provenance);
     const now = input.now ?? new Date();
     const nowIso = now.toISOString();
 
@@ -578,8 +616,8 @@ export class AutomationStore {
       `INSERT INTO automations (
          id, name, prompt, schedule_type, cron_expression, fire_at, time_zone,
          state, session_mode, session_id, approval_mode, scoped_allowlist_json,
-         model, worktree, last_run_at, next_run_at, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         provenance_json, model, worktree, last_run_at, next_run_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       id,
       name,
@@ -593,6 +631,7 @@ export class AutomationStore {
       input.sessionId ?? null,
       approvalMode,
       input.scopedAllowlistJson ?? null,
+      JSON.stringify(provenance),
       input.model ?? null,
       input.worktree ? 1 : 0,
       null,
@@ -639,10 +678,17 @@ export class AutomationStore {
       throw new Error(`AUTOMATION_INVALID_SESSION_MODE:${sessionMode}`);
     }
     const approvalMode = patch.approvalMode !== undefined ? patch.approvalMode.trim() || 'allowlist' : existing.approvalMode;
+    if (!VALID_APPROVAL_MODES.has(approvalMode)) {
+      throw new Error(`AUTOMATION_INVALID_APPROVAL_MODE:${approvalMode}`);
+    }
     const sessionId = patch.sessionId === null ? undefined : (patch.sessionId ?? existing.sessionId);
     const scopedAllowlistJson = patch.scopedAllowlistJson === null
       ? undefined
       : (patch.scopedAllowlistJson ?? existing.scopedAllowlistJson);
+    const mergedProvenance = normalizeAutomationProvenance([
+      ...(existing.provenance ?? []),
+      ...(patch.provenance ?? []),
+    ]);
     const model = patch.model === null ? undefined : (patch.model ?? existing.model);
     const worktree = patch.worktree !== undefined ? patch.worktree : Boolean(existing.worktree);
     const lastRunAt = patch.lastRunAt === null ? undefined : (patch.lastRunAt ?? existing.lastRunAt);
@@ -693,6 +739,7 @@ export class AutomationStore {
          session_id = ?,
          approval_mode = ?,
          scoped_allowlist_json = ?,
+         provenance_json = ?,
          model = ?,
          worktree = ?,
          last_run_at = ?,
@@ -711,6 +758,7 @@ export class AutomationStore {
       sessionId ?? null,
       approvalMode,
       scopedAllowlistJson ?? null,
+      JSON.stringify(mergedProvenance),
       model ?? null,
       worktree ? 1 : 0,
       lastRunAt ?? null,
@@ -1033,8 +1081,24 @@ export function registerScheduleCapabilities(
         worktree: { type: 'boolean', description: 'Run inside an isolated git worktree.' },
       },
     },
-    handler: async (input: unknown, _context: ExecutionContext) => {
+    handler: async (input: unknown, context: ExecutionContext) => {
       const rec = asRecord(input);
+      const rawMode = str(rec, 'approvalMode').trim();
+      if (rawMode && !AGENT_ALLOWED_AUTOMATION_MODES.has(rawMode)) {
+        throw new Error(`AUTOMATION_APPROVAL_MODE_FORBIDDEN:${rawMode} (agents may only schedule ask, allowlist, plan, explore, or debug automations)`);
+      }
+      if (typeof rec.scopedAllowlistJson === 'string' && rec.scopedAllowlistJson.trim()) {
+        throw new Error('AUTOMATION_SCOPED_ALLOWLIST_FORBIDDEN (agents cannot self-grant allowlist rules on scheduled automations)');
+      }
+      const ctxSessionId = typeof (context as Record<string, unknown>).sessionId === 'string'
+        ? String((context as Record<string, unknown>).sessionId).trim()
+        : undefined;
+      const requestedSessionMode = (str(rec, 'sessionMode') as AutomationSessionMode) || undefined;
+      const requestedSessionId = str(rec, 'sessionId').trim() || undefined;
+      if (requestedSessionId && ctxSessionId && requestedSessionId !== ctxSessionId) {
+        throw new Error('AUTOMATION_CROSS_SESSION_FORBIDDEN');
+      }
+      const provenance = normalizeAutomationProvenance(context.provenance);
       const created = scheduler.store.create({
         name: str(rec, 'name'),
         prompt: str(rec, 'prompt'),
@@ -1042,10 +1106,10 @@ export function registerScheduleCapabilities(
         cronExpression: str(rec, 'cronExpression') || undefined,
         fireAt: str(rec, 'fireAt') || undefined,
         timeZone: str(rec, 'timeZone') || undefined,
-        sessionMode: (str(rec, 'sessionMode') as AutomationSessionMode) || undefined,
-        sessionId: str(rec, 'sessionId') || undefined,
-        approvalMode: str(rec, 'approvalMode') || undefined,
-        scopedAllowlistJson: str(rec, 'scopedAllowlistJson') || undefined,
+        sessionMode: requestedSessionMode,
+        sessionId: requestedSessionMode === 'same' ? (ctxSessionId ?? requestedSessionId) : undefined,
+        approvalMode: rawMode || 'allowlist',
+        provenance,
         model: str(rec, 'model') || undefined,
         worktree: typeof rec.worktree === 'boolean' ? rec.worktree : undefined,
       });
@@ -1102,7 +1166,7 @@ export function registerScheduleCapabilities(
     confirmation: 'none',
     idempotency: 'supported',
     description:
-      'Update an existing scheduled automation (pause/resume state, edit prompt, cron schedule, timezone, approval mode, or scoped allowlist).',
+      'Update an existing scheduled automation (pause/resume state, edit prompt, cron schedule, timezone, or approval mode).',
     risk: 'medium',
     sideEffects: ['scheduler_write'],
     reversibility: 'reversible',
@@ -1119,12 +1183,11 @@ export function registerScheduleCapabilities(
         timeZone: { type: 'string' },
         state: { type: 'string', enum: ['active', 'paused', 'completed', 'error'] },
         approvalMode: { type: 'string' },
-        scopedAllowlistJson: { type: 'string' },
         model: { type: 'string' },
         worktree: { type: 'boolean' },
       },
     },
-    handler: async (input: unknown, _context: ExecutionContext) => {
+    handler: async (input: unknown, context: ExecutionContext) => {
       const rec = asRecord(input);
       const id = str(rec, 'id').trim();
       if (!id) throw new Error('AUTOMATION_ID_REQUIRED');
@@ -1136,8 +1199,18 @@ export function registerScheduleCapabilities(
       if (typeof rec.fireAt === 'string') patch.fireAt = rec.fireAt;
       if (typeof rec.timeZone === 'string') patch.timeZone = rec.timeZone;
       if (typeof rec.state === 'string') patch.state = rec.state as AutomationState;
-      if (typeof rec.approvalMode === 'string') patch.approvalMode = rec.approvalMode;
-      if (typeof rec.scopedAllowlistJson === 'string') patch.scopedAllowlistJson = rec.scopedAllowlistJson;
+      if (typeof rec.approvalMode === 'string') {
+        const cleanMode = rec.approvalMode.trim();
+        if (cleanMode && !AGENT_ALLOWED_AUTOMATION_MODES.has(cleanMode)) {
+          throw new Error(`AUTOMATION_APPROVAL_MODE_FORBIDDEN:${cleanMode} (agents cannot escalate automation approval modes)`);
+        }
+        patch.approvalMode = cleanMode;
+      }
+      if (typeof rec.scopedAllowlistJson === 'string' && rec.scopedAllowlistJson.trim()) {
+        throw new Error('AUTOMATION_SCOPED_ALLOWLIST_FORBIDDEN (agents cannot self-grant allowlist rules on scheduled automations)');
+      }
+      const provenance = normalizeAutomationProvenance(context.provenance);
+      if (provenance.length > 0) patch.provenance = provenance;
       if (typeof rec.model === 'string') patch.model = rec.model;
       if (typeof rec.worktree === 'boolean') patch.worktree = rec.worktree;
 

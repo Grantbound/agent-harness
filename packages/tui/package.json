@@ -1,6 +1,6 @@
 {
   "name": "@grantbound/harness-tui",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "description": "Ink (React) Terminal UI for agent-harness powered by Grantbound AuthorizedViews.",
   "type": "module",
   "main": "dist/src/index.js",
@@ -21,10 +21,11 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "check": "tsc -p tsconfig.json --noEmit"
+    "check": "tsc -p tsconfig.json --noEmit",
+    "test": "node --import tsx --test test/*.test.ts"
   },
   "dependencies": {
-    "@grantbound/core": "git+https://github.com/Grantbound/grantbound.git#648b2c26a7b1918022be31914a1ca2224b9b0598",
+    "@grantbound/core": "git+https://github.com/Grantbound/grantbound.git#5c3ed5dcd8ed88e3d21c27647259e069cd3e359d",
     "@grantbound/harness-engine": "*",
     "@grantbound/harness-server": "*",
     "ink": "^5.1.0",

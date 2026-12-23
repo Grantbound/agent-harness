@@ -1,6 +1,7 @@
 import type { ChatMessage, ToolCall } from './context.js';
 import {
   createToolNameCodec,
+  validateProviderBaseUrl,
   type AssistantTurn,
   type LanguageModel,
   type StreamOptions,
@@ -215,6 +216,7 @@ export class AnthropicModel implements LanguageModel {
     timeoutMs = 120_000,
     keepStreamController = false,
   ): Promise<{ res: Response; controller?: AbortController; detach?: () => void }> {
+    validateProviderBaseUrl(this.baseUrl, Boolean(this.options.apiKey));
     let lastError: unknown;
     for (let attempt = 0; attempt < ANTHROPIC_MAX_ATTEMPTS; attempt++) {
       let res: Response;
@@ -236,6 +238,7 @@ export class AnthropicModel implements LanguageModel {
             'anthropic-version': '2023-06-01',
           },
           body: payload,
+          redirect: 'error',
           signal: ctrl.signal,
         });
       } catch (err) {

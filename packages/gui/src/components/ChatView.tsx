@@ -12,6 +12,7 @@ import {
   formatTokenCount,
   formatUsdCost,
   groupFeedItems,
+  isUnsafeSingleTokenCommandPrefix,
   launchSubagentApi,
   steerSubagentApi,
   suggestCommandPrefix,
@@ -460,6 +461,16 @@ function ApprovalPromptCard({
   const writeBytes = isWrite ? new TextEncoder().encode(writeContent).length : 0;
   const writeTruncated = isWrite && !showFullWrite && writeContent.length > 1200;
 
+  const escalatedByUntrustedInput = Boolean(
+    approval.escalatedByUntrustedInput || approval.provenance?.includes('untrusted_external'),
+  );
+  const unsafeBashPrefix = isBash && Boolean(cmdPrefix.trim()) && isUnsafeSingleTokenCommandPrefix(cmdPrefix);
+  const alwaysAllowDisabled = resolving
+    || escalatedByUntrustedInput
+    || (isBash && !cmdPrefix.trim())
+    || unsafeBashPrefix
+    || (supportsPathPrefix && !pathPrefix.trim());
+
   const submitDecision = async (body: {
     approved: boolean;
     alwaysAllow?: 'session' | 'workspace';
@@ -502,6 +513,23 @@ function ApprovalPromptCard({
         </div>
       </div>
 
+      {escalatedByUntrustedInput && (
+        <div
+          role="alert"
+          style={{
+            padding: '7px 10px',
+            borderRadius: 8,
+            background: 'var(--danger-soft, rgba(239, 68, 68, 0.14))',
+            border: '1px solid var(--danger, #ef4444)',
+            color: 'var(--danger, #ef4444)',
+            fontSize: 12,
+            fontWeight: 600,
+          }}
+        >
+          Untrusted External Input Active — This action was escalated for human review after reading untrusted external content. Inspect carefully; &ldquo;Always allow&rdquo; is disabled.
+        </div>
+      )}
+
       {isBash ? (
         <div className="terminal-preview">
           <div className="terminal-preview-bar"><TerminalIcon size={12} /> Shell command ({new TextEncoder().encode(rawCommand).length} bytes)</div>
@@ -536,25 +564,32 @@ function ApprovalPromptCard({
         <pre className="code"><code>{JSON.stringify(approval.input, null, 2)}</code></pre>
       )}
 
-      {isBash && (
-        <label className="approval-prefix-row">
-          <span>Command prefix for &ldquo;Always allow&rdquo;:</span>
-          <input
-            value={cmdPrefix}
-            onChange={e => setCmdPrefix(e.target.value)}
-            placeholder="Command prefix (blank = any command)"
-            disabled={resolving}
-          />
-        </label>
+      {isBash && !escalatedByUntrustedInput && (
+        <>
+          <label className="approval-prefix-row">
+            <span>Command prefix for &ldquo;Always allow&rdquo;:</span>
+            <input
+              value={cmdPrefix}
+              onChange={e => setCmdPrefix(e.target.value)}
+              placeholder="Command prefix required for Always allow"
+              disabled={resolving}
+            />
+          </label>
+          {unsafeBashPrefix && (
+            <div style={{ fontSize: 11.5, color: 'var(--warn, #d97706)', marginTop: -2 }}>
+              Enter a 2-word prefix (e.g. &ldquo;{cmdPrefix.trim()} --test&rdquo;) — bare shell/interpreter prefixes cannot be auto-allowed.
+            </div>
+          )}
+        </>
       )}
 
-      {supportsPathPrefix && (
+      {supportsPathPrefix && !escalatedByUntrustedInput && (
         <label className="approval-prefix-row">
           <span>Path prefix for &ldquo;Always allow&rdquo;:</span>
           <input
             value={pathPrefix}
             onChange={e => setPathPrefix(e.target.value)}
-            placeholder="Path prefix e.g. src/ (blank = any path)"
+            placeholder="Path prefix required for Always allow (e.g. src/)"
             disabled={resolving}
           />
         </label>
@@ -572,8 +607,16 @@ function ApprovalPromptCard({
         <button
           type="button"
           className="btn secondary"
-          disabled={resolving}
-          title="Allows matching actions for the rest of this chat only"
+          disabled={alwaysAllowDisabled}
+          title={
+            escalatedByUntrustedInput
+              ? 'Disabled while untrusted external input is active in this chat'
+              : unsafeBashPrefix
+                ? "Enter a 2-word prefix (e.g. 'node --test') — bare shell/interpreter prefixes cannot be auto-allowed"
+                : (isBash && !cmdPrefix.trim()) || (supportsPathPrefix && !pathPrefix.trim())
+                  ? 'Enter a specific prefix to enable Always allow'
+                  : 'Allows matching actions for the rest of this chat only'
+          }
           onClick={() =>
             void submitDecision({
               approved: true,
@@ -588,8 +631,16 @@ function ApprovalPromptCard({
         <button
           type="button"
           className="btn subtle"
-          disabled={resolving}
-          title="Saves an editable Allowlist rule for this workspace"
+          disabled={alwaysAllowDisabled}
+          title={
+            escalatedByUntrustedInput
+              ? 'Disabled while untrusted external input is active in this chat'
+              : unsafeBashPrefix
+                ? "Enter a 2-word prefix (e.g. 'node --test') — bare shell/interpreter prefixes cannot be auto-allowed"
+                : (isBash && !cmdPrefix.trim()) || (supportsPathPrefix && !pathPrefix.trim())
+                  ? 'Enter a specific prefix to enable Always allow'
+                  : 'Saves an editable Allowlist rule for this workspace'
+          }
           onClick={() =>
             void submitDecision({
               approved: true,
@@ -1189,8 +1240,17 @@ export function ChatView({
   // Controlled / uncontrolled right tabbed panel
   const [localRightTab, setLocalRightTab] = useState<ChatRightTab>(initialRightDrawer);
   const rightTab: ChatRightTab = activeRightTab ?? localRightTab;
+  const lastRightTabRef = useRef<Exclude<ChatRightTab, 'none'>>(
+    initialRightDrawer !== 'none' ? initialRightDrawer : 'activity',
+  );
+  if (rightTab !== 'none') {
+    lastRightTabRef.current = rightTab;
+  }
   const setRightTab = useCallback((next: ChatRightTab | ((prev: ChatRightTab) => ChatRightTab)) => {
     const resolved = typeof next === 'function' ? next(rightTab) : next;
+    if (resolved !== 'none') {
+      lastRightTabRef.current = resolved;
+    }
     if (onChangeRightTab) {
       onChangeRightTab(resolved);
     } else {
@@ -2210,7 +2270,7 @@ export function ChatView({
     && views.length === 0
     && queuedMessages.length === 0;
 
-  // Ordered right-panel tabs
+  // Ordered right-panel tabs (rendered inside the right sidebar only when open)
   const panelTabs: Array<{ id: Exclude<ChatRightTab, 'none'>; label: string; count?: number | string; live?: boolean }> = [
     { id: 'review', label: 'Review', count: changedFileCount > 0 ? changedFileCount : undefined },
     { id: 'files', label: 'Files' },
@@ -2221,10 +2281,16 @@ export function ChatView({
     { id: 'activity', label: 'Activity', count: (sessionId ? effectiveSessionReceipts.length : receipts.length) || undefined },
   ];
 
-  // Header quick tabs (knowledge layout tucks Review & Terminal away from header to keep it focused)
-  const headerTabs = layoutMode === 'knowledge'
-    ? panelTabs.filter(t => t.id === 'plan' || t.id === 'files' || t.id === 'browser' || t.id === 'subagents' || t.id === 'activity')
-    : panelTabs;
+  // Compact badge summary for the single header Panel toggle button
+  const livePanelCount = runningSubagentCount + runningBgTasksCount;
+  const activityCount = sessionId ? effectiveSessionReceipts.length : receipts.length;
+  const panelBadgeCount = livePanelCount > 0
+    ? livePanelCount
+    : activityCount > 0
+      ? activityCount
+      : changedFileCount > 0
+        ? changedFileCount
+        : undefined;
 
   // Flatten hierarchy helper for indented tree view in Subagents tab
   const hierarchyRows = useMemo(() => {
@@ -2455,34 +2521,6 @@ export function ChatView({
             </button>
           )}
 
-          {sessionId && onExportAtif && (
-            <button
-              type="button"
-              className="header-pill"
-              disabled={exportingAtif}
-              onClick={async () => {
-                setExportingAtif(true);
-                try { await onExportAtif(); } finally { setExportingAtif(false); }
-              }}
-              title="Export session trajectory as ATIF JSON"
-            >
-              <DownloadIcon size={13} />
-              <span>{exportingAtif ? 'Exporting…' : 'ATIF'}</span>
-            </button>
-          )}
-
-          {onToggleSplitView && (
-            <button
-              type="button"
-              className={`header-pill ${splitViewOpen ? 'active' : ''}`}
-              onClick={onToggleSplitView}
-              title="Toggle Split Chat View (Cmd+Shift+D)"
-            >
-              <SidebarIcon size={13} />
-              <span>Split</span>
-            </button>
-          )}
-
           {!modelConfigured && (
             <button
               type="button"
@@ -2495,21 +2533,21 @@ export function ChatView({
             </button>
           )}
 
-          {headerTabs.map(tab => (
-            <button
-              key={tab.id}
-              type="button"
-              className={`header-pill ${rightTab === tab.id ? 'active' : ''} ${tab.live ? 'subagents-live' : ''}`}
-              onClick={() => setRightTab(d => (d === tab.id ? 'none' : tab.id))}
-              title={`Toggle ${tab.label} pane`}
-            >
-              {tab.live && <span className="tool-dot status-running pulse-dot" />}
-              <span>{tab.label}</span>
-              {tab.count !== undefined && (
-                <span className={`pill-count ${tab.live ? 'live' : ''}`}>{tab.count}</span>
-              )}
-            </button>
-          ))}
+          <button
+            type="button"
+            className={`header-pill ${rightTab !== 'none' ? 'active' : ''} ${livePanelCount > 0 ? 'subagents-live' : ''}`}
+            onClick={() => setRightTab(d => (d === 'none' ? lastRightTabRef.current : 'none'))}
+            aria-expanded={rightTab !== 'none'}
+            aria-label={rightTab !== 'none' ? 'Close workspace sidebar' : 'Open workspace sidebar'}
+            title={rightTab !== 'none' ? 'Close workspace sidebar' : 'Open workspace sidebar (Review, Files, Terminal, Browser, Plan, Subagents, Activity)'}
+          >
+            {livePanelCount > 0 && <span className="tool-dot status-running pulse-dot" />}
+            <SidebarIcon size={13} />
+            <span>Panel</span>
+            {panelBadgeCount !== undefined && (
+              <span className={`pill-count ${livePanelCount > 0 ? 'live' : ''}`}>{panelBadgeCount}</span>
+            )}
+          </button>
         </div>
       </header>
 
@@ -3493,54 +3531,116 @@ export function ChatView({
               }}
             />
 
-            {/* Unified Tab Strip */}
+            {/* Unified Panel Header: scrollable tabs on left, pinned utility actions on right */}
             <div
-              className="right-panel-tabs"
-              role="tablist"
-              aria-label="Right side panel tabs"
+              className="right-panel-header"
               style={{
                 display: 'flex',
                 alignItems: 'center',
-                gap: 4,
+                gap: 6,
                 padding: '6px 8px',
                 borderBottom: '1px solid var(--border)',
-                overflowX: 'auto',
                 flexShrink: 0,
               }}
             >
-              {panelTabs.map(tab => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={rightTab === tab.id}
-                  className={`btn subtle tiny ${rightTab === tab.id ? 'active' : ''}`}
-                  onClick={() => setRightTab(tab.id)}
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 4,
-                    whiteSpace: 'nowrap',
-                    fontWeight: rightTab === tab.id ? 600 : 400,
-                    background: rightTab === tab.id ? 'var(--accent-soft, rgba(201,100,66,0.16))' : undefined,
-                    color: rightTab === tab.id ? 'var(--accent, inherit)' : undefined,
-                  }}
-                >
-                  {tab.live && <span className="tool-dot status-running pulse-dot" />}
-                  <span>{tab.label}</span>
-                  {tab.count !== undefined && <span className="pill-count">{tab.count}</span>}
-                </button>
-              ))}
-              <button
-                type="button"
-                className="icon-btn tiny"
-                style={{ marginLeft: 'auto', flexShrink: 0 }}
-                aria-label="Close side panel"
-                title="Close panel"
-                onClick={() => setRightTab('none')}
+              <div
+                className="right-panel-tabs"
+                role="tablist"
+                aria-label="Right side panel tabs"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  overflowX: 'auto',
+                  flex: 1,
+                  minWidth: 0,
+                }}
               >
-                <XIcon size={13} />
-              </button>
+                {panelTabs.map(tab => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={rightTab === tab.id}
+                    className={`btn subtle tiny ${rightTab === tab.id ? 'active' : ''}`}
+                    onClick={() => setRightTab(tab.id)}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 4,
+                      whiteSpace: 'nowrap',
+                      fontWeight: rightTab === tab.id ? 600 : 400,
+                      background: rightTab === tab.id ? 'var(--accent-soft, rgba(201,100,66,0.16))' : undefined,
+                      color: rightTab === tab.id ? 'var(--accent, inherit)' : undefined,
+                    }}
+                  >
+                    {tab.live && <span className="tool-dot status-running pulse-dot" />}
+                    <span>{tab.label}</span>
+                    {tab.count !== undefined && (
+                      <span className={`pill-count ${tab.live ? 'live' : ''}`}>{tab.count}</span>
+                    )}
+                  </button>
+                ))}
+              </div>
+              <div
+                className="right-panel-actions"
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  flexShrink: 0,
+                  paddingLeft: 6,
+                  borderLeft: '1px solid var(--border)',
+                }}
+              >
+                {onToggleSplitView && (
+                  <button
+                    type="button"
+                    className={`btn subtle tiny ${splitViewOpen ? 'active' : ''}`}
+                    onClick={onToggleSplitView}
+                    title="Toggle Split Chat View (Cmd+Shift+D)"
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 4,
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    <SidebarIcon size={12} />
+                    <span>Split</span>
+                  </button>
+                )}
+                {sessionId && onExportAtif && (
+                  <button
+                    type="button"
+                    className="btn subtle tiny"
+                    disabled={exportingAtif}
+                    onClick={async () => {
+                      setExportingAtif(true);
+                      try { await onExportAtif(); } finally { setExportingAtif(false); }
+                    }}
+                    title="Export session trajectory as ATIF JSON"
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 4,
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    <DownloadIcon size={12} />
+                    <span>{exportingAtif ? 'Exporting…' : 'ATIF'}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="icon-btn tiny"
+                  aria-label="Close side panel"
+                  title="Close panel"
+                  onClick={() => setRightTab('none')}
+                >
+                  <XIcon size={13} />
+                </button>
+              </div>
             </div>
 
             {/* Tab Body */}

@@ -33,6 +33,10 @@ const FORBIDDEN_CHILD_CAPABILITIES = new Set<string>([
   'harness.subagent.status',
   'harness.subagent.cancel',
   'harness.subagent.message',
+  'harness.view.emit',
+  'harness.schedule.create',
+  'harness.schedule.update',
+  'harness.schedule.delete',
 ]);
 
 /** Tracks ephemeral inline prompts by runId so `harness.subagent.message` can resume ephemeral subagent runs. */
@@ -530,6 +534,8 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
             store: runtime.store,
             checkpoints: runtime.checkpoints,
             secrets: runtime.secrets,
+            runtime,
+            hooks: runtime.hooks,
             maxTurns,
             inlineSpec,
             reasoningEffort,
@@ -844,6 +850,8 @@ export function subagentMessageCapability(workspace: Workspace, runtime: Harness
             store: runtime.store,
             checkpoints: runtime.checkpoints,
             secrets: runtime.secrets,
+            runtime,
+            hooks: runtime.hooks,
             maxTurns,
             inlineSpec,
             reasoningEffort,

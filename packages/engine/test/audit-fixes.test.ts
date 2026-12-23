@@ -288,7 +288,7 @@ test('MCP URL validator blocks IPv4-mapped IMDS & non-loopback HTTP with secrets
     return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
   }) as typeof fetch;
   try {
-    const client = createHttpMcpClient('https://mcp.example.com/rpc');
+    const client = createHttpMcpClient('https://mcp.example.com/rpc', {}, 30_000, 8_000, async () => [{ address: '93.184.216.34' }]);
     const res = (await client.listTools()) as { tools?: Array<{ name: string }> };
     assert.equal(res.tools?.length, 1);
     assert.equal(res.tools?.[0]?.name, 'ping');

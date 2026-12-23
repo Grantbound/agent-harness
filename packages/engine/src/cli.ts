@@ -274,7 +274,7 @@ export async function runCli(argv: string[], write: (text: string) => void = tex
       osSandbox,
     });
     activeCup = grantbound;
-    // Hydrate persisted workspace deny/allowlist policies (preserving ALL built-in policies and clamping custom priority <= 40)
+    // Hydrate persisted workspace deny/allowlist policies (preserving ALL built-in policies, clamping custom priority <= 25, and rejecting wildcard ** / secret:* allow policies)
     const initialBuiltIns = grantbound.policy.list();
     const builtInById = new Map(initialBuiltIns.map(p => [p.id, p]));
     await grantbound.hydrate();
@@ -282,7 +282,10 @@ export async function runCli(argv: string[], write: (text: string) => void = tex
       const builtIn = builtInById.get(pol.id);
       if (builtIn) {
         if (builtIn.system) grantbound.policy.registerSystemPolicy(builtIn);
-        else grantbound.policy.replace(builtIn);
+        else {
+          if (pol.system) grantbound.policy.remove(pol.id, { allowSystem: true });
+          grantbound.policy.replace(builtIn);
+        }
         continue;
       }
       const isStrayProtected =
@@ -292,14 +295,30 @@ export async function runCli(argv: string[], write: (text: string) => void = tex
         || pol.id.startsWith('mode-')
         || pol.id.startsWith('session-mode-')
         || pol.id.startsWith('workflow-mode-');
-      if (isStrayProtected) {
-        grantbound.policy.remove(pol.id);
+      const resources: string[] = [];
+      if (typeof pol.resource?.id === 'string') resources.push(pol.resource.id);
+      if (Array.isArray(pol.resource?.ids)) {
+        for (const rid of pol.resource.ids) {
+          if (typeof rid === 'string') resources.push(rid);
+        }
+      }
+      const hasOverbroadAllow =
+        pol.effect === 'allow'
+        && resources.some(r => {
+          const s = r.trim();
+          return s === '*' || s === '**' || s.startsWith('secret:') || s.includes('**');
+        });
+      if (isStrayProtected || hasOverbroadAllow) {
+        grantbound.policy.remove(pol.id, { allowSystem: true });
         continue;
       }
       const { system: _strippedSystem, ...cleanPol } = pol;
       const clampedPriority = typeof cleanPol.priority === 'number' && Number.isFinite(cleanPol.priority)
-        ? Math.min(cleanPol.priority, 40)
-        : 25;
+        ? Math.min(cleanPol.priority, 25)
+        : 20;
+      if (pol.system) {
+        grantbound.policy.remove(pol.id, { allowSystem: true });
+      }
       grantbound.policy.replace({ ...cleanPol, priority: clampedPriority });
     }
     // Re-register any built-in policy that hydration might have omitted
@@ -314,7 +333,7 @@ export async function runCli(argv: string[], write: (text: string) => void = tex
     const atifWriter = atifPath
       ? new AtifTrajectoryWriter(atifPath, {
           sessionId,
-          version: process.env.GRANTBOUND_CLI_VERSION ?? '1.5.0',
+          version: process.env.GRANTBOUND_CLI_VERSION ?? '1.5.1',
           modelName: resolvedConfig?.model,
         })
       : undefined;

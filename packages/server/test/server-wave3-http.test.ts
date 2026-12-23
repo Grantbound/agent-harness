@@ -144,7 +144,8 @@ test('Wave 3 HTTP security: auth enforcement, Origin rejection, Studio vs API CS
     const studioCsp = studioRes.headers.get('content-security-policy') ?? '';
     assert.match(studioCsp, /script-src 'self'/);
     assert.match(studioCsp, /img-src 'self' data: blob:/);
-    assert.match(studioCsp, /frame-src 'self' http:\/\/127\.0\.0\.1:\* http:\/\/localhost:\* data: blob:/);
+    assert.match(studioCsp, /frame-src 'self' http:\/\/127\.0\.0\.1:\* http:\/\/localhost:\*;/);
+    assert.doesNotMatch(studioCsp, /frame-src[^;]*\b(?:data:|blob:)/);
     assert.match(studioCsp, /frame-ancestors 'none'/);
 
     // 5. GET /api/mcp/snippet uses actual bound port

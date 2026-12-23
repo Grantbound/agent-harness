@@ -281,6 +281,47 @@ export function serializeOpenAiMessage(message: ChatMessage, codec: ToolNameCode
   };
 }
 
+const PROVIDER_METADATA_HOSTS = new Set([
+  '169.254.169.254',
+  '169.254.170.2',
+  '100.100.100.200',
+  'fd00:ec2::254',
+  '::ffff:169.254.169.254',
+  '::ffff:169.254.170.2',
+  '::ffff:100.100.100.200',
+  '::ffff:a9fe:a9fe',
+  '::ffff:a9fe:aa02',
+  '::ffff:6464:64c8',
+  'metadata.google.internal',
+  'metadata.goog',
+  'metadata',
+  'instance-data',
+]);
+
+/** Validate a model provider base URL (blocks metadata SSRF, embedded creds, and non-loopback HTTP when sending API keys). */
+export function validateProviderBaseUrl(rawUrl: string, hasCredentials = false): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error('PROVIDER_INVALID_BASE_URL: baseUrl must be a valid http(s) URL');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`PROVIDER_INVALID_BASE_URL: scheme "${parsed.protocol}" is not allowed`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('PROVIDER_INVALID_BASE_URL: embedded credentials in baseUrl are not allowed');
+  }
+  const cleanHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (PROVIDER_METADATA_HOSTS.has(cleanHost) || cleanHost.startsWith('169.254.')) {
+    throw new Error(`PROVIDER_METADATA_URL_BLOCKED: cloud metadata endpoint "${cleanHost}" is forbidden`);
+  }
+  if (hasCredentials && parsed.protocol !== 'https:' && !isLoopbackBaseUrl(rawUrl)) {
+    throw new Error('PROVIDER_INSECURE_TRANSPORT: refusing to transmit API credentials over non-loopback http://');
+  }
+  return parsed;
+}
+
 export class OpenAiCompatibleModel implements LanguageModel {
   constructor(
     private readonly options: {
@@ -302,6 +343,7 @@ export class OpenAiCompatibleModel implements LanguageModel {
   }
 
   async complete(messages: ChatMessage[], tools: ToolSpec[], signal?: AbortSignal): Promise<AssistantTurn> {
+    validateProviderBaseUrl(this.options.baseUrl, Boolean(this.options.apiKey && this.options.apiKey !== 'local'));
     const url = `${this.options.baseUrl.replace(/\/$/, '')}/chat/completions`;
     const timeoutMs = this.options.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
     const originalNames = new Set<string>();
@@ -342,6 +384,7 @@ export class OpenAiCompatibleModel implements LanguageModel {
             authorization: `Bearer ${this.options.apiKey}`,
           },
           body: payload,
+          redirect: 'error',
           signal: reqSignal,
         });
       } catch (error) {
@@ -398,6 +441,7 @@ export class OpenAiCompatibleModel implements LanguageModel {
   }
 
   async stream(messages: ChatMessage[], tools: ToolSpec[], options?: StreamOptions): Promise<AssistantTurn> {
+    validateProviderBaseUrl(this.options.baseUrl, Boolean(this.options.apiKey && this.options.apiKey !== 'local'));
     const url = `${this.options.baseUrl.replace(/\/$/, '')}/chat/completions`;
     const timeoutMs = this.options.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
     const originalNames = new Set<string>();
@@ -452,6 +496,7 @@ export class OpenAiCompatibleModel implements LanguageModel {
             authorization: `Bearer ${this.options.apiKey}`,
           },
           body: payloadStr,
+          redirect: 'error',
           signal: ctrl.signal,
         });
       } catch (err) {

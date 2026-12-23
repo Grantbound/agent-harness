@@ -1230,6 +1230,7 @@ export function FileTreeEditor({
               <iframe
                 src={rawUrl}
                 title={selectedPath}
+                sandbox=""
                 style={{ flex: 1, width: '100%', border: 'none', background: '#ffffff' }}
               />
             </div>

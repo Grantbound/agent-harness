@@ -177,19 +177,28 @@ export function validateMcpServerUrl(rawUrl: string, hasSecrets = false): URL {
   return parsed;
 }
 
-async function assertSafeMcpDns(rawUrl: string): Promise<void> {
+export async function assertSafeMcpDns(
+  rawUrl: string,
+  dnsLookup?: (host: string) => Promise<Array<{ address: string }>>,
+): Promise<void> {
   const parsed = validateMcpServerUrl(rawUrl, false);
   const host = parsed.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '');
   if (!host || isLoopbackHost(host) || /^[\d.]+$/.test(host) || host.includes(':')) return;
-  const { lookup } = await import('node:dns/promises');
+  const resolver = dnsLookup ?? (async (h: string) => {
+    const { lookup } = await import('node:dns/promises');
+    return lookup(h, { all: true });
+  });
   let records: Array<{ address: string }>;
   try {
-    records = await lookup(host, { all: true });
-  } catch {
-    return;
+    records = await resolver(host);
+  } catch (err) {
+    throw new Error(`MCP_DNS_LOOKUP_FAILED: failed to resolve "${host}": ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (!records || records.length === 0) {
+    throw new Error(`MCP_DNS_LOOKUP_FAILED: no DNS records found for "${host}"`);
   }
   for (const rec of records) {
-    if (isCloudMetadataHost(rec.address)) {
+    if (isCloudMetadataHost(rec.address) || rec.address === '0.0.0.0' || rec.address === '::') {
       throw new Error('MCP_METADATA_URL_BLOCKED: MCP host resolved to a cloud metadata or link-local IP');
     }
   }
@@ -201,10 +210,11 @@ export function createHttpMcpClient(
   headers: Record<string, string> = {},
   timeoutMs = 30_000,
   listTimeoutMs = Math.min(timeoutMs, 8_000),
+  dnsLookup?: (host: string) => Promise<Array<{ address: string }>>,
 ): MCPClient {
   return new MCPClient({
     async send(request: MCPRequest): Promise<MCPResponse> {
-      await assertSafeMcpDns(url);
+      await assertSafeMcpDns(url, dnsLookup);
       const effectiveTimeout = request.method === 'tools/list' ? listTimeoutMs : timeoutMs;
       const res = await fetch(url, {
         method: 'POST',
@@ -441,7 +451,11 @@ export async function loadAndMountWorkspaceMcp(
   grantbound: Grantbound,
   subjectId = 'agent:coder',
   secrets: SecretManager = new SecretManager(workspace.root),
+  options?: { trusted?: boolean },
 ): Promise<MountedMcpServer[]> {
+  if (options?.trusted === false) {
+    return [];
+  }
   const parsed = await readMcpConfigFile(workspace);
   const entries = Object.entries(parsed.servers ?? {}).filter(([, cfg]) => {
     if (!cfg || cfg.enabled === false) return false;

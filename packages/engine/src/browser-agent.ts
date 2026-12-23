@@ -2,6 +2,8 @@ import { lookup } from 'node:dns/promises';
 import { EventEmitter } from 'node:events';
 import { createConnection, isIP } from 'node:net';
 import { defineCapability, type Capability, type ExecutionContext, type Grantbound } from '@grantbound/core';
+import { scrubEnv } from './sandbox.js';
+import { redactSecretPatterns } from './secrets.js';
 import { extractHtmlContent, isBlockedIpAddress } from './web-tools.js';
 
 const DEFAULT_SESSION_ID = 'default';
@@ -48,6 +50,10 @@ export interface BrowserPolicyConfig {
   deniedDomains?: string[];
   /** Allow localhost / loopback targets for previewing local dev servers (default: true). */
   allowLocalhost?: boolean;
+  /** Optional explicit allowlist of loopback ports when allowLocalhost is true. */
+  allowedLocalhostPorts?: number[];
+  /** Loopback ports explicitly blocked (e.g., Studio's own control server port). */
+  blockedPorts?: number[];
   /** Block non-localhost private/RFC1918/link-local IPs and internal domains (default: true). */
   blockPrivateIps?: boolean;
 }
@@ -220,7 +226,7 @@ export interface PlaywrightBrowserLike {
 
 export interface PlaywrightModuleLike {
   chromium: {
-    launch(options?: { headless?: boolean }): Promise<PlaywrightBrowserLike>;
+    launch(options?: { headless?: boolean; env?: Record<string, string> }): Promise<PlaywrightBrowserLike>;
   };
 }
 
@@ -366,9 +372,23 @@ export function validateBrowserUrl(rawUrl: string, policy?: BrowserPolicyConfig)
   const allowLocalhost = policy?.allowLocalhost ?? true;
   const blockPrivateIps = policy?.blockPrivateIps ?? true;
   const isLocal = isLocalhostHostname(cleanHost);
+  const effectivePort = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
+  const effectivePortNum = Number(effectivePort);
 
-  if (isLocal && !allowLocalhost) {
-    throw new Error(`BROWSER_SSRF_BLOCKED: localhost target "${cleanHost}" is disabled by browser policy`);
+  if (isLocal) {
+    if (!allowLocalhost) {
+      throw new Error(`BROWSER_SSRF_BLOCKED: localhost target "${cleanHost}" is disabled by browser policy`);
+    }
+    if (policy?.blockedPorts && policy.blockedPorts.includes(effectivePortNum)) {
+      throw new Error(`BROWSER_SSRF_BLOCKED: localhost port ${effectivePortNum} is blocked by browser policy`);
+    }
+    if (
+      policy?.allowedLocalhostPorts
+      && policy.allowedLocalhostPorts.length > 0
+      && !policy.allowedLocalhostPorts.includes(effectivePortNum)
+    ) {
+      throw new Error(`BROWSER_SSRF_BLOCKED: localhost port ${effectivePortNum} is not in allowedLocalhostPorts`);
+    }
   }
 
   if (!isLocal && blockPrivateIps) {
@@ -379,8 +399,6 @@ export function validateBrowserUrl(rawUrl: string, policy?: BrowserPolicyConfig)
       throw new Error(`BROWSER_SSRF_BLOCKED: internal hostname "${cleanHost}" is blocked by browser policy`);
     }
   }
-
-  const effectivePort = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
 
   // Denylist always takes precedence
   const denied = (policy?.deniedDomains ?? []).filter(d => typeof d === 'string' && d.trim().length > 0);
@@ -739,7 +757,7 @@ function renderWireframeSvg(doc: HttpDomDocument | undefined, viewport: BrowserV
   const inputPreview = (doc?.inputs ?? []).slice(0, 4).map((inp, idx) => {
     const iy = Math.min(h - 110, Math.max(y + 12, 340)) + idx * 34;
     const label = inp.name || inp.id || inp.placeholder || inp.type;
-    const val = inp.value || inp.placeholder || '';
+    const val = inp.type === 'password' ? '[REDACTED_PASSWORD]' : (inp.value || inp.placeholder || '');
     return `<rect x="32" y="${iy}" width="420" height="26" rx="4" fill="#1e293b" stroke="#475569"/>`
       + `<text x="42" y="${iy + 17}" font-family="ui-monospace, monospace" font-size="12" fill="#e2e8f0">${escapeXml(truncateLine(`${label}: ${val}`, 54))}</text>`;
   }).join('\n  ');
@@ -821,6 +839,23 @@ function matchesSelectorOnAttrs(
 const MUTATING_DOM_EXPR_RE =
   /\b(?:fetch|XMLHttpRequest|WebSocket|EventSource|eval|Function|import|open|close|submit|click|focus|remove|appendChild|insertBefore|replaceChild|setAttribute|removeAttribute|write|writeln)\s*\(|\b(?:localStorage|sessionStorage|indexedDB)\s*\.\s*(?:setItem|removeItem|clear)|\bdocument\s*\.\s*cookie\s*=|\.(?:innerHTML|outerHTML|textContent|value|src|href)\s*=[^=]/i;
 
+const MAX_SELECTOR_MATCHES = 100;
+const MAX_HTML_SELECTOR_LEN = 128;
+
+function redactBrowserValue(value: unknown, depth = 0): unknown {
+  if (depth > 16) return value;
+  if (typeof value === 'string') return redactSecretPatterns(value);
+  if (Array.isArray(value)) return value.map(item => redactBrowserValue(item, depth + 1));
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = redactBrowserValue(v, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
+
 function assertReadOnlyDomExpression(expression: string): void {
   const trimmed = expression.trim();
   if (!trimmed) {
@@ -849,7 +884,13 @@ function queryHttpDom(doc: HttpDomDocument | undefined, expression: string): unk
   if (expr === 'links') return doc.links.map(l => ({ text: l.text, href: l.resolvedHref }));
   if (expr === 'headings') return doc.headings;
   if (expr === 'inputs') {
-    return doc.inputs.map(i => ({ tag: i.tag, type: i.type, name: i.name, id: i.id, value: i.value }));
+    return doc.inputs.map(i => ({
+      tag: i.tag,
+      type: i.type,
+      name: i.name,
+      id: i.id,
+      value: i.type === 'password' ? '[REDACTED_PASSWORD]' : i.value,
+    }));
   }
   if (expr === 'forms') return doc.forms;
 
@@ -916,41 +957,45 @@ function queryHttpDomSelector(
     }
   }
 
-  // Inputs
+  // Inputs (never expose password field values)
   for (const i of doc.inputs) {
     if (matchesSelectorOnAttrs(sel, { tag: i.tag, id: i.id, name: i.name, className: i.className, type: i.type, placeholder: i.placeholder })) {
-      out.push({ text: i.value, value: i.value, attrs: { type: i.type, ...(i.name ? { name: i.name } : {}), ...(i.id ? { id: i.id } : {}) } });
+      const safeVal = i.type === 'password' ? '[REDACTED_PASSWORD]' : i.value;
+      out.push({ text: safeVal, value: safeVal, attrs: { type: i.type, ...(i.name ? { name: i.name } : {}), ...(i.id ? { id: i.id } : {}) } });
     }
   }
 
   if (out.length > 0) return out;
+  if (sel.length > MAX_HTML_SELECTOR_LEN) return out;
 
-  // Generic tag/id/class regex search in raw HTML for elements like <p>, <div id="app">, <span class="badge">
-  if (sel.startsWith('#')) {
-    const idEsc = escapeRegexLiteral(sel.slice(1));
-    const re = new RegExp(`<([a-z0-9]+)\\b[^>]*\\bid\\s*=\\s*["']${idEsc}["'][^>]*>([\\s\\S]*?)<\\/\\1>`, 'gi');
+  // Generic tag/id/class bounded search in raw HTML for elements like <p>, <div id="app">, <span class="badge">
+  if (sel.startsWith('#') && /^#[a-zA-Z0-9_-]{1,120}$/.test(sel)) {
+    const idVal = sel.slice(1);
+    const idEsc = escapeRegexLiteral(idVal);
+    const re = new RegExp(`<([a-z0-9]+)\\b[^>]{0,1024}\\bid\\s*=\\s*["']${idEsc}["'][^>]{0,1024}>([\\s\\S]{0,65536}?)<\\/\\1>`, 'gi');
     let m: RegExpExecArray | null;
-    while ((m = re.exec(doc.rawHtml)) !== null) {
-      out.push({ text: stripTags(m[2] ?? ''), attrs: { id: sel.slice(1) } });
+    while ((m = re.exec(doc.rawHtml)) !== null && out.length < MAX_SELECTOR_MATCHES) {
+      out.push({ text: stripTags(m[2] ?? ''), attrs: { id: idVal } });
     }
     return out;
   }
 
-  if (sel.startsWith('.')) {
-    const clsEsc = escapeRegexLiteral(sel.slice(1));
-    const re = new RegExp(`<([a-z0-9]+)\\b[^>]*\\bclass\\s*=\\s*["'][^"']*\\b${clsEsc}\\b[^"']*["'][^>]*>([\\s\\S]*?)<\\/\\1>`, 'gi');
+  if (sel.startsWith('.') && /^\.[a-zA-Z0-9_-]{1,120}$/.test(sel)) {
+    const clsVal = sel.slice(1);
+    const clsEsc = escapeRegexLiteral(clsVal);
+    const re = new RegExp(`<([a-z0-9]+)\\b[^>]{0,1024}\\bclass\\s*=\\s*["'][^"']{0,512}\\b${clsEsc}\\b[^"']{0,512}["'][^>]{0,1024}>([\\s\\S]{0,65536}?)<\\/\\1>`, 'gi');
     let m: RegExpExecArray | null;
-    while ((m = re.exec(doc.rawHtml)) !== null) {
-      out.push({ text: stripTags(m[2] ?? ''), attrs: { class: sel.slice(1) } });
+    while ((m = re.exec(doc.rawHtml)) !== null && out.length < MAX_SELECTOR_MATCHES) {
+      out.push({ text: stripTags(m[2] ?? ''), attrs: { class: clsVal } });
     }
     return out;
   }
 
-  if (/^[a-z][a-z0-9]*$/i.test(sel)) {
+  if (/^[a-z][a-z0-9]{0,31}$/i.test(sel)) {
     const tagEsc = escapeRegexLiteral(sel.toLowerCase());
-    const re = new RegExp(`<${tagEsc}\\b[^>]*>([\\s\\S]*?)<\\/${tagEsc}>`, 'gi');
+    const re = new RegExp(`<${tagEsc}\\b[^>]{0,1024}>([\\s\\S]{0,65536}?)<\\/${tagEsc}>`, 'gi');
     let m: RegExpExecArray | null;
-    while ((m = re.exec(doc.rawHtml)) !== null) {
+    while ((m = re.exec(doc.rawHtml)) !== null && out.length < MAX_SELECTOR_MATCHES) {
       out.push({ text: stripTags(m[1] ?? ''), attrs: {} });
     }
   }
@@ -1050,6 +1095,15 @@ export class BrowserSessionManager extends EventEmitter {
     this.playwrightLoader = options.playwrightLoader ?? defaultPlaywrightLoader;
   }
 
+  /** Add a loopback port to the browser policy's blockedPorts list (e.g. Studio's own HTTP server port). */
+  addBlockedPort(port: number): void {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return;
+    const existing = this.policy.blockedPorts ?? [];
+    if (!existing.includes(port)) {
+      this.policy.blockedPorts = [...existing, port];
+    }
+  }
+
   override on(eventName: 'update', listener: (event: BrowserSessionUpdateEvent) => void): this;
   override on(eventName: string | symbol, listener: (...args: unknown[]) => void): this;
   override on(eventName: string | symbol, listener: (...args: any[]) => void): this {
@@ -1083,7 +1137,7 @@ export class BrowserSessionManager extends EventEmitter {
   private pushConsoleLog(session: InternalBrowserSession, entry: Omit<BrowserConsoleLog, 'timestamp'> & { timestamp?: string }): void {
     const log: BrowserConsoleLog = {
       level: entry.level,
-      text: entry.text,
+      text: redactSecretPatterns(entry.text),
       timestamp: entry.timestamp ?? new Date().toISOString(),
       ...(entry.source ? { source: entry.source } : {}),
     };
@@ -1122,7 +1176,7 @@ export class BrowserSessionManager extends EventEmitter {
       try {
         const mod = await this.playwrightLoader();
         if (mod) {
-          this.pwBrowser = await mod.chromium.launch({ headless: true });
+          this.pwBrowser = await mod.chromium.launch({ headless: true, env: scrubEnv(process.env) });
           this.resolvedDriver = 'playwright';
           return 'playwright';
         }
@@ -1172,7 +1226,7 @@ export class BrowserSessionManager extends EventEmitter {
       });
       const pwPage = await pwContext.newPage();
 
-      // Enforce BrowserPolicyConfig on all subresource/navigation requests inside Playwright
+      // Enforce BrowserPolicyConfig + DNS SSRF checks on all subresource/navigation requests inside Playwright
       if (typeof pwPage.route === 'function') {
         await pwPage.route('**/*', async route => {
           const reqUrl = route.request().url();
@@ -1181,7 +1235,7 @@ export class BrowserSessionManager extends EventEmitter {
             return;
           }
           try {
-            validateBrowserUrl(reqUrl, this.policy);
+            await validateBrowserUrlWithDns(reqUrl, this.policy, this.dnsLookup);
             await route.continue();
           } catch {
             this.pushNetworkLog(session, {
@@ -1373,14 +1427,15 @@ export class BrowserSessionManager extends EventEmitter {
         timeout: this.timeoutMs,
       });
       const finalUrl = session.pwPage.url() || validated.toString();
-      // Re-validate post-redirect final URL
-      validateBrowserUrl(finalUrl, this.policy);
+      // Re-validate post-redirect final URL with DNS SSRF check
+      await validateBrowserUrlWithDns(finalUrl, this.policy, this.dnsLookup);
 
       const title = await session.pwPage.title().catch(() => '');
       const status = res?.status() ?? 200;
-      const textPreview = await session.pwPage
+      const rawTextPreview = await session.pwPage
         .evaluate<string>(() => (document.body?.innerText ?? '').slice(0, 4000))
         .catch(() => '');
+      const textPreview = redactSecretPatterns(rawTextPreview);
       const counts = await session.pwPage
         .evaluate<{ links: number; inputs: number }>(() => ({
           links: document.querySelectorAll('a[href]').length,
@@ -1436,7 +1491,7 @@ export class BrowserSessionManager extends EventEmitter {
       title: doc.title,
       status: doc.status,
       driver: 'http-dom',
-      textPreview: doc.text.slice(0, 4000),
+      textPreview: redactSecretPatterns(doc.text.slice(0, 4000)),
       linksCount: doc.links.length,
       inputsCount: doc.inputs.length,
       screenshotBase64: shot.base64,
@@ -1459,7 +1514,7 @@ export class BrowserSessionManager extends EventEmitter {
       }
       const nextUrl = session.pwPage.url() || prevUrl;
       if (nextUrl && nextUrl !== 'about:blank') {
-        validateBrowserUrl(nextUrl, this.policy);
+        await validateBrowserUrlWithDns(nextUrl, this.policy, this.dnsLookup);
       }
       session.state.url = nextUrl;
       session.state.title = await session.pwPage.title().catch(() => session.state.title);
@@ -1731,7 +1786,7 @@ export class BrowserSessionManager extends EventEmitter {
 
     if (session.state.driver === 'playwright' && session.pwPage) {
       const trimmed = expression.trim();
-      const value = await session.pwPage.evaluate<unknown, string>((expr: string) => {
+      const rawValue = await session.pwPage.evaluate<unknown, string>((expr: string) => {
         if (expr === 'document.title' || expr === 'title') return document.title;
         if (expr === 'document.URL' || expr === 'location.href' || expr === 'window.location.href') return location.href;
         if (expr === 'document.body.innerText' || expr === 'body' || expr === 'text') return document.body?.innerText ?? '';
@@ -1749,36 +1804,47 @@ export class BrowserSessionManager extends EventEmitter {
           }));
         }
         if (expr === 'inputs') {
-          return Array.from(document.querySelectorAll('input,textarea,select')).map(el => ({
-            tag: el.tagName.toLowerCase(),
-            type: (el as HTMLInputElement).type || el.tagName.toLowerCase(),
-            name: (el as HTMLInputElement).name || undefined,
-            id: el.id || undefined,
-            value: (el as HTMLInputElement).value ?? '',
-          }));
+          return Array.from(document.querySelectorAll('input,textarea,select')).map(el => {
+            const inputEl = el as HTMLInputElement;
+            const inputType = (inputEl.type || el.tagName).toLowerCase();
+            return {
+              tag: el.tagName.toLowerCase(),
+              type: inputType,
+              name: inputEl.name || undefined,
+              id: el.id || undefined,
+              value: inputType === 'password' ? '[REDACTED_PASSWORD]' : (inputEl.value ?? ''),
+            };
+          });
         }
         // Fallback: safe CSS selector lookup via querySelectorAll (no dynamic JS eval)
         const nodes = Array.from(document.querySelectorAll(expr));
         if (nodes.length === 0) return null;
         if (nodes.length === 1) {
           const el = nodes[0]!;
-          return 'value' in el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT')
-            ? (el as HTMLInputElement).value
-            : (el.textContent ?? '').trim();
+          if ('value' in el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT')) {
+            const inputEl = el as HTMLInputElement;
+            return (inputEl.type || '').toLowerCase() === 'password' ? '[REDACTED_PASSWORD]' : inputEl.value;
+          }
+          return (el.textContent ?? '').trim();
         }
-        return nodes.map(el => (el.textContent ?? '').trim());
+        return nodes.map(el => {
+          if (el.tagName === 'INPUT' && ((el as HTMLInputElement).type || '').toLowerCase() === 'password') {
+            return '[REDACTED_PASSWORD]';
+          }
+          return (el.textContent ?? '').trim();
+        });
       }, trimmed);
 
       return {
         sessionId: session.state.id,
         expression: trimmed,
-        value,
+        value: redactBrowserValue(rawValue),
         driver: 'playwright',
         url: session.state.url,
       };
     }
 
-    const value = queryHttpDom(session.doc, expression);
+    const value = redactBrowserValue(queryHttpDom(session.doc, expression));
     return {
       sessionId: session.state.id,
       expression: expression.trim(),

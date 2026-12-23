@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, mkdtempSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import type { ProgressChunk } from '@grantbound/core';
 import { BASH_TIMEOUT_MS, HARNESS_DIR } from './constants.js';
@@ -32,6 +33,7 @@ const SECRET_ENV_PATTERNS = [
   /^GOOGLE_API/i,
   /^CLOUDFLARE_/i,
   /^AWS_/i,
+  /^AZURE_/i,
   /^GITHUB_/i,
   /^GH_TOKEN$/i,
   /^NPM_TOKEN$/i,
@@ -41,6 +43,36 @@ const SECRET_ENV_PATTERNS = [
   /^SLACK_/i,
   /^DISCORD_/i,
   /^SSH_/i,
+  /^DATADOG_/i,
+  /^POSTHOG_/i,
+  /^SUPABASE_/i,
+  /^KUBECONFIG$/i,
+  /^DOCKER_AUTH_CONFIG$/i,
+  /^PGPASSFILE$/i,
+  /^NETRC$/i,
+  /^VAULT_ADDR$/i,
+  /^PIP_INDEX_URL$/i,
+  /^UV_INDEX_URL$/i,
+  /^GOPROXY$/i,
+  /^LD_/i,
+  /^DYLD_/i,
+  /^NODE_OPTIONS$/i,
+  /^NODE_EXTRA_CA_CERTS$/i,
+  /^BASH_ENV$/i,
+  /^ENV$/i,
+  /^SHELLOPTS$/i,
+  /^PS4$/i,
+  /^ZDOTDIR$/i,
+  /^PYTHONPATH$/i,
+  /^PYTHONSTARTUP$/i,
+  /^PYTHONUSERBASE$/i,
+  /^PYTHONHOME$/i,
+  /^PERL5OPT$/i,
+  /^RUBYOPT$/i,
+  /^GIT_SSH_COMMAND$/i,
+  /^GIT_CONFIG_PARAMETERS$/i,
+  /^GIT_CONFIG_COUNT$/i,
+  /^BASH_FUNC_/i,
   /^GRANTBOUND_MASTER_KEY$/i,
   /^GRANTBOUND_SERVER_TOKEN$/i,
 ];
@@ -62,7 +94,12 @@ function canonicalizePath(target: string): string {
 }
 
 /** Build a hardened macOS Seatbelt (SBPL) profile with escaped path literals, canonical symlink resolution, sensitive directory read+write denial, and .harness/ isolation. */
-export function buildSeatbeltProfile(workspaceRoot: string, allowNetwork: boolean, sensitiveDirs: string[] = getSensitiveHostDirs()): string {
+export function buildSeatbeltProfile(
+  workspaceRoot: string,
+  allowNetwork: boolean,
+  sensitiveDirs: string[] = getSensitiveHostDirs(),
+  privateTmpDir?: string,
+): string {
   const canonRoot = canonicalizePath(workspaceRoot);
   const wsEsc = escapeSbplString(workspaceRoot);
   const canonWsEsc = canonRoot !== workspaceRoot ? escapeSbplString(canonRoot) : undefined;
@@ -78,6 +115,15 @@ export function buildSeatbeltProfile(workspaceRoot: string, allowNetwork: boolea
   const allowWsWriteClause = canonWsEsc
     ? `(subpath "${wsEsc}") (subpath "${canonWsEsc}")`
     : `(subpath "${wsEsc}")`;
+  let tmpWriteClause = '(subpath "/tmp") (subpath "/private/tmp")';
+  if (privateTmpDir) {
+    const canonTmp = canonicalizePath(privateTmpDir);
+    const tmpEsc = escapeSbplString(privateTmpDir);
+    const canonTmpEsc = canonTmp !== privateTmpDir ? escapeSbplString(canonTmp) : undefined;
+    tmpWriteClause = canonTmpEsc
+      ? `(subpath "${tmpEsc}") (subpath "${canonTmpEsc}")`
+      : `(subpath "${tmpEsc}")`;
+  }
   const denyHarnessReadClause = canonHarnessEsc
     ? `(deny file-read* (subpath "${harnessEsc}"))(deny file-read* (subpath "${canonHarnessEsc}"))`
     : `(deny file-read* (subpath "${harnessEsc}"))`;
@@ -85,7 +131,37 @@ export function buildSeatbeltProfile(workspaceRoot: string, allowNetwork: boolea
     ? `(deny file-write* (subpath "${harnessEsc}"))(deny file-write* (subpath "${canonHarnessEsc}"))`
     : `(deny file-write* (subpath "${harnessEsc}"))`;
   // SBPL is last-match-wins: deny sensitive dirs and .harness/ writes AFTER allowing workspace writes so $HOME workspaces cannot overwrite ~/.ssh, ~/.config/grantbound, or .harness/grantbound.db.
-  return `(version 1)(allow default)${netClause}${denyReadClause}${denyHarnessReadClause}(deny file-write* (subpath "/"))(allow file-write* ${allowWsWriteClause} (subpath "/tmp") (subpath "/private/tmp"))${denySensitiveWriteClause}${denyHarnessWriteClause}`;
+  return `(version 1)(allow default)${netClause}${denyReadClause}${denyHarnessReadClause}(deny file-write* (subpath "/"))(allow file-write* ${allowWsWriteClause} ${tmpWriteClause})${denySensitiveWriteClause}${denyHarnessWriteClause}`;
+}
+
+/** Create a chunk-overlap streaming redactor so secrets split across stdout/stderr/PTY chunk boundaries cannot leak. */
+export function createStreamingRedactor(
+  redact: (text: string) => string,
+  overlapLen = 128,
+): { push: (chunk: string) => string; flush: () => string } {
+  const holdLen = Math.max(0, Math.floor(overlapLen));
+  let pending = '';
+  return {
+    push(chunk: string): string {
+      if (!chunk) return '';
+      if (holdLen <= 0) return redact(chunk);
+      const combined = redact(pending + chunk);
+      if (combined.length <= holdLen) {
+        pending = combined;
+        return '';
+      }
+      const emitLen = combined.length - holdLen;
+      const toEmit = combined.slice(0, emitLen);
+      pending = combined.slice(emitLen);
+      return toEmit;
+    },
+    flush(): string {
+      if (!pending) return '';
+      const out = redact(pending);
+      pending = '';
+      return out;
+    },
+  };
 }
 
 function isAncestorPath(candidate: string, target: string): boolean {
@@ -93,7 +169,7 @@ function isAncestorPath(candidate: string, target: string): boolean {
   return rel === '' || (!isAbsolute(rel) && rel.split(sep)[0] !== '..');
 }
 
-/** Return a scrubbed copy of process.env with credentials/secrets removed. */
+/** Return a scrubbed copy of process.env with credentials/secrets and execution-hijacking vars removed. */
 export function scrubEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
   const clean: Record<string, string> = {};
   for (const [key, value] of Object.entries(env)) {
@@ -235,6 +311,8 @@ export interface SandboxedCommandResult {
   timeoutMs: number;
   sandbox: OsSandboxKind;
   reason?: string;
+  /** Populated when osSandbox="auto" fell back to "none" because no OS sandbox binary was available. */
+  sandboxWarning?: string;
 }
 
 function killProcessGroup(pid: number | undefined, sig: NodeJS.Signals): void {
@@ -271,6 +349,9 @@ export async function runSandboxedCommand(options: SandboxedCommandOptions): Pro
   if (osSandbox === 'strict' && sandbox === 'none') {
     throw new Error('OS_SANDBOX_UNAVAILABLE: osSandbox="strict" requires bwrap (Linux) or sandbox-exec (macOS)');
   }
+  const sandboxWarning = osSandbox === 'auto' && sandbox === 'none'
+    ? 'OS_SANDBOX_UNAVAILABLE_FALLBACK_NONE'
+    : undefined;
 
   let effectiveCommand = command;
   if (!argv && effectiveCommand && process.platform !== 'win32' && rlimits) {
@@ -291,18 +372,32 @@ export async function runSandboxedCommand(options: SandboxedCommandOptions): Pro
 
   let bin = targetBin;
   let args = targetArgs;
+  let privateTmpDir: string | undefined;
+  const cleanupPrivateTmp = () => {
+    if (!privateTmpDir) return;
+    const dir = privateTmpDir;
+    privateTmpDir = undefined;
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup
+    }
+  };
 
   if (sandbox === 'bwrap') {
     bin = 'bwrap';
     args = buildBwrapArgs(workspace.root, targetBin, targetArgs, allowNetwork);
   } else if (sandbox === 'sandbox-exec') {
-    const profile = buildSeatbeltProfile(workspace.root, allowNetwork);
+    privateTmpDir = mkdtempSync(join(tmpdir(), 'gb-sbx-'));
+    env.TMPDIR = privateTmpDir;
+    const profile = buildSeatbeltProfile(workspace.root, allowNetwork, getSensitiveHostDirs(), privateTmpDir);
     bin = 'sandbox-exec';
     args = ['-p', profile, targetBin, ...targetArgs];
   }
 
   return new Promise((resolvePromise, reject) => {
     if (signal?.aborted) {
+      cleanupPrivateTmp();
       resolvePromise({
         stdout: '',
         stderr: 'Aborted before start',
@@ -313,6 +408,7 @@ export async function runSandboxedCommand(options: SandboxedCommandOptions): Pro
         timeoutMs,
         sandbox,
         reason: 'ABORTED',
+        ...(sandboxWarning ? { sandboxWarning } : {}),
       });
       return;
     }
@@ -377,6 +473,7 @@ export async function runSandboxedCommand(options: SandboxedCommandOptions): Pro
       settled = true;
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
+      cleanupPrivateTmp();
       const tailOut = stdoutDecoder.decode();
       if (tailOut) {
         if (stdout.length < MAX_BUFFER_BYTES) stdout += tailOut.slice(0, MAX_BUFFER_BYTES - stdout.length);
@@ -401,6 +498,7 @@ export async function runSandboxedCommand(options: SandboxedCommandOptions): Pro
         signal: exitSignal ?? null,
         timeoutMs,
         sandbox,
+        ...(sandboxWarning ? { sandboxWarning } : {}),
       };
       if (aborted) result.reason = 'ABORTED';
       else if (timedOut) result.reason = 'BASH_TIMEOUT';
@@ -453,6 +551,7 @@ export async function runSandboxedCommand(options: SandboxedCommandOptions): Pro
       settled = true;
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
+      cleanupPrivateTmp();
       reject(error);
     });
     child.on('close', (code, exitSignal) => {

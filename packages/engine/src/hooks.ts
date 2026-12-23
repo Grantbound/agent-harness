@@ -63,7 +63,8 @@ function safeParseJsonObject(raw: string): Record<string, unknown> {
 export function createDefaultHooks(options: DefaultHooksOptions): LifecycleHooks {
   const blocked = compileBlockedPatterns(options.blockedBashPatterns);
   const osSandbox = options.osSandbox ?? 'auto';
-  const enableDeclarativeHooks = options.enableDeclarativeHooks !== false;
+  // Fail closed: never auto-execute untrusted repo .harness/hooks.json unless explicitly opted in / workspace trusted
+  const enableDeclarativeHooks = options.enableDeclarativeHooks === true;
   const hookEventOpts = {
     redact: options.redact,
     allowWebhook: options.allowWebhookHooks === true,
@@ -104,7 +105,7 @@ export function createDefaultHooks(options: DefaultHooksOptions): LifecycleHooks
         ? (input as Record<string, unknown>)
         : {};
 
-      if (call.name === 'workspace.bash') {
+      if (call.name === 'workspace.bash' || call.name === 'workspace.bg_start') {
         const cmd = String(inputObj.command ?? '');
         for (const pat of blocked) {
           if (pat.test(cmd)) {

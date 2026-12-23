@@ -818,8 +818,8 @@ test('RichArtifacts renders HighlightedCode, MermaidDiagramCard, MathBlock, Sand
   );
   assert.match(widgetHtml, /Demo Counter/);
   assert.match(widgetHtml, /Sandboxed/);
-  assert.match(widgetHtml, /sandbox="allow-scripts"/);
-  assert.match(widgetHtml, /srcDoc=/i);
+  assert.match(widgetHtml, /Render Preview/);
+  assert.match(widgetHtml, /never enter credentials or secrets here/i);
 
   const diffHtml = renderToStaticMarkup(
     React.createElement(LcsDiffBlock, {
@@ -887,8 +887,8 @@ test('MarkdownContent keeps currency amounts literal while rendering inline/disp
   assert.match(html, /<svg/);
   assert.match(html, /Policy Check/);
 
-  // html-widget fenced block renders SandboxedHtmlArtifact iframe
+  // html-widget fenced block renders SandboxedHtmlArtifact click-to-preview card
   assert.match(html, /KPI Card/);
-  assert.match(html, /sandbox="allow-scripts"/);
-  assert.match(html, /99\.9% uptime/);
+  assert.match(html, /Sandboxed/);
+  assert.match(html, /Render Preview/);
 });

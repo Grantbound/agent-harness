@@ -215,6 +215,15 @@ test('Studio server Round 2 hardening: file browser traversal/symlinks, policy h
     priority: 999,
     system: true,
   });
+  await preStore.persistence.savePolicy?.({
+    id: 'poison-custom-nonwildcard',
+    effect: 'allow',
+    principal: { id: 'agent:coder' },
+    operation: 'execute',
+    resource: { id: 'workspace.read' },
+    priority: 999,
+    system: true,
+  });
   preStore.close();
 
   const controller = await HarnessSessionController.create({
@@ -225,10 +234,12 @@ test('Studio server Round 2 hardening: file browser traversal/symlinks, policy h
   const headers = { authorization: 'Bearer tok-r2-secret', 'content-type': 'application/json' };
 
   try {
-    // 1. Policy hydration strips `system` & clamps priority <= 40 on custom policies, and restores built-ins
-    const poisonedCustom = controller.listPolicies().find(p => p.id === 'poison-custom-system');
+    // 1. Untrusted workspace drops wildcard allow policies, clamps non-wildcard hydrated custom policies below `ask` mode (<= 20), strips `system`, and restores built-ins
+    const poisonedWildcard = controller.listPolicies().find(p => p.id === 'poison-custom-system');
+    assert.equal(poisonedWildcard, undefined, 'wildcard allow policy from untrusted DB must be dropped');
+    const poisonedCustom = controller.listPolicies().find(p => p.id === 'poison-custom-nonwildcard');
     assert.ok(poisonedCustom);
-    assert.equal(poisonedCustom.priority, 40);
+    assert.ok(poisonedCustom.priority <= 20, `expected untrusted hydrated priority <= 20, got ${poisonedCustom.priority}`);
     assert.equal(poisonedCustom.system, undefined);
     const restoredBuiltIn = controller.listPolicies().find(p => p.id === 'agent:coder-cap-workspace.bash');
     assert.ok(restoredBuiltIn);

@@ -540,6 +540,7 @@ test('hooks.ts evaluates declarative .harness/hooks.json for preTool, postTool, 
 
     const hooks = createDefaultHooks({
       workspace,
+      enableDeclarativeHooks: true,
       blockedBashPatterns: [/curl\s+.*\|\s*sh/, 'dd\\s+if=/dev/zero'],
     });
 

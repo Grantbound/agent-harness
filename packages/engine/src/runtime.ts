@@ -2,7 +2,7 @@ import type { Grantbound } from '@grantbound/core';
 import type { CheckpointManager } from './checkpoints.js';
 import type { GrantboundStore } from './grantbound-store.js';
 import type { ApprovalMode } from './grants.js';
-import type { ApprovalRequest, ApprovalResponse } from './loop.js';
+import type { ApprovalRequest, ApprovalResponse, LifecycleHooks } from './loop.js';
 import type { LanguageModel } from './provider.js';
 import type { AgentGeneratedView } from './resources.js';
 import type { SecretManager } from './secrets.js';
@@ -19,6 +19,12 @@ export interface HarnessRuntime {
   secrets?: SecretManager;
   approvalMode?: ApprovalMode;
   osSandbox?: 'auto' | 'strict' | 'off';
+  /** Active lifecycle hooks (e.g. blockedBashPatterns) propagated to subagents and evaluators. */
+  hooks?: LifecycleHooks;
+  /** Canonical root paths of active isolated git worktrees authorized for subagent workspace resolution. */
+  allowedWorktrees?: Set<string>;
+  /** Whether the active workspace has been explicitly trusted by the user (gates hooks, stdio MCP, repo-local tsc, DB policies). */
+  trusted?: boolean;
   onViewEmitted?: (view: AgentGeneratedView) => void;
   /** Live registry of foreground and background subagent runs. */
   subagentJobs?: SubagentJobManager;

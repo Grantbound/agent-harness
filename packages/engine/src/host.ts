@@ -203,14 +203,16 @@ export function createHarnessCup(
   }
 
   if (enableExtended || opts.codeIntel) {
-    const codeIntelCaps = registerCodeIntelCapabilities(grantbound, workspace, opts.codeIntel);
+    const codeIntelCaps = registerCodeIntelCapabilities(grantbound, workspace, opts.codeIntel, runtime);
     allCapabilityIds.push(...codeIntelCaps.map(c => c.id));
   }
 
   if (enableExtended || opts.bgTasks) {
     const bgTasks = opts.bgTasks ?? new BackgroundTaskManager({
       defaultCwd: workspace.root,
-      redact: secrets.createRedactor().redact,
+      redact: text => secrets.redactText(text),
+      osSandbox: runtime.osSandbox,
+      allowNetwork: opts.allowNetwork,
     });
     const bgCaps = registerBackgroundTaskCapabilities(grantbound, bgTasks, workspace);
     allCapabilityIds.push(...bgCaps.map(c => c.id));
@@ -227,7 +229,23 @@ export function createHarnessCup(
     allCapabilityIds.push(...swarmCaps.map(c => c.id));
   }
 
-  allowCapabilitiesFor(grantbound, coder.id, allCapabilityIds, { allowDelegate: true });
+  const nonDelegableCaps = new Set<string>([
+    'harness.subagent.create',
+    'harness.subagent.run',
+    'harness.subagent.status',
+    'harness.subagent.cancel',
+    'harness.subagent.message',
+    'harness.view.emit',
+    'harness.schedule.create',
+    'harness.schedule.update',
+    'harness.schedule.delete',
+  ]);
+  const delegableIds = allCapabilityIds.filter(id => !nonDelegableCaps.has(id));
+  const nonDelegableIds = allCapabilityIds.filter(id => nonDelegableCaps.has(id));
+  allowCapabilitiesFor(grantbound, coder.id, delegableIds, { allowDelegate: true });
+  if (nonDelegableIds.length > 0) {
+    allowCapabilitiesFor(grantbound, coder.id, nonDelegableIds, { allowDelegate: false });
+  }
   installDefaultResourcePolicies(grantbound, coder.id, human.id);
   applyApprovalMode(grantbound, approvalMode, coder.id);
   secrets.registerSecretResources(grantbound);

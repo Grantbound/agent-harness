@@ -1143,7 +1143,12 @@ function readBalancedGroup(src: string, start: number): { content: string; end: 
   return { content: src[start] ?? '', end: Math.min(src.length, start + 1) };
 }
 
-function renderTexNodes(src: string, keyPrefix = 'm'): React.ReactNode[] {
+const MAX_TEX_DEPTH = 24;
+
+function renderTexNodes(src: string, keyPrefix = 'm', depth = 0): React.ReactNode[] {
+  if (depth > MAX_TEX_DEPTH) {
+    return [<React.Fragment key={`${keyPrefix}-max`}>{src}</React.Fragment>];
+  }
   const nodes: React.ReactNode[] = [];
   let i = 0;
   let k = 0;
@@ -1158,7 +1163,7 @@ function renderTexNodes(src: string, keyPrefix = 'm'): React.ReactNode[] {
       while (i < src.length && src[i] === ' ') i++;
       const grp = readBalancedGroup(src, i);
       i = grp.end;
-      const children = renderTexNodes(grp.content, nextKey());
+      const children = renderTexNodes(grp.content, nextKey(), depth + 1);
       nodes.push(
         isSup ? (
           <sup key={nextKey()} style={{ fontSize: '0.72em', lineHeight: 0 }}>
@@ -1176,7 +1181,7 @@ function renderTexNodes(src: string, keyPrefix = 'm'): React.ReactNode[] {
     if (ch === '{') {
       const grp = readBalancedGroup(src, i);
       i = grp.end;
-      nodes.push(<React.Fragment key={nextKey()}>{renderTexNodes(grp.content, nextKey())}</React.Fragment>);
+      nodes.push(<React.Fragment key={nextKey()}>{renderTexNodes(grp.content, nextKey(), depth + 1)}</React.Fragment>);
       continue;
     }
 
@@ -1221,9 +1226,9 @@ function renderTexNodes(src: string, keyPrefix = 'm'): React.ReactNode[] {
             }}
           >
             <span style={{ padding: '0 3px', borderBottom: '1px solid currentColor' }}>
-              {renderTexNodes(num.content, nextKey())}
+              {renderTexNodes(num.content, nextKey(), depth + 1)}
             </span>
-            <span style={{ padding: '1px 3px 0' }}>{renderTexNodes(den.content, nextKey())}</span>
+            <span style={{ padding: '1px 3px 0' }}>{renderTexNodes(den.content, nextKey(), depth + 1)}</span>
           </span>,
         );
         continue;
@@ -1247,7 +1252,7 @@ function renderTexNodes(src: string, keyPrefix = 'm'): React.ReactNode[] {
             {rootIdx && <sup style={{ fontSize: '0.65em', marginRight: -2 }}>{rootIdx}</sup>}
             <span aria-hidden="true">√</span>
             <span style={{ borderTop: '1px solid currentColor', padding: '0 2px' }}>
-              {renderTexNodes(rad.content, nextKey())}
+              {renderTexNodes(rad.content, nextKey(), depth + 1)}
             </span>
           </span>,
         );
@@ -1272,7 +1277,7 @@ function renderTexNodes(src: string, keyPrefix = 'm'): React.ReactNode[] {
         i = grp.end;
         nodes.push(
           <strong key={nextKey()} style={{ fontStyle: 'normal' }}>
-            {renderTexNodes(grp.content, nextKey())}
+            {renderTexNodes(grp.content, nextKey(), depth + 1)}
           </strong>,
         );
         continue;
@@ -1305,7 +1310,7 @@ function renderTexNodes(src: string, keyPrefix = 'm'): React.ReactNode[] {
             key={nextKey()}
             style={cmd === 'overline' ? { textDecoration: 'overline' } : undefined}
           >
-            {renderTexNodes(grp.content, nextKey())}
+            {renderTexNodes(grp.content, nextKey(), depth + 1)}
             {accent}
           </span>,
         );
@@ -1428,16 +1433,34 @@ export interface SandboxedHtmlArtifactProps {
   className?: string;
 }
 
-function prepareSandboxedSrcDoc(html: string): string {
-  const trimmed = html.trim();
-  if (/^<!doctype\s+html/i.test(trimmed) || /^<html[\s>]/i.test(trimmed)) {
-    return trimmed;
+const ARTIFACT_SECURITY_HEAD_TAGS = [
+  `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; frame-src 'none'; connect-src 'none'; form-action 'none'; base-uri 'none';" />`,
+  `<meta http-equiv="x-dns-prefetch-control" content="off" />`,
+].join('\n');
+
+export function prepareSandboxedSrcDoc(html: string): string {
+  // Strip attacker-supplied <meta> (e.g. refresh/CSP overrides) and network-hint <link> tags
+  const sanitized = html
+    .trim()
+    .replace(/<meta\b[^>]*>/gi, '')
+    .replace(/<link\b[^>]*\brel\s*=\s*['"]?(?:dns-prefetch|preconnect|prefetch|preload|prerender|modulepreload)[^>]*>/gi, '')
+    .replace(/<base\b[^>]*>/gi, '');
+
+  if (/^<!doctype\s+html/i.test(sanitized) || /^<html[\s>]/i.test(sanitized)) {
+    if (/<head[\s>]/i.test(sanitized)) {
+      return sanitized.replace(/<head([^>]*)>/i, `<head$1>\n${ARTIFACT_SECURITY_HEAD_TAGS}\n`);
+    }
+    if (/<html([^>]*)>/i.test(sanitized)) {
+      return sanitized.replace(/<html([^>]*)>/i, `<html$1>\n<head>\n${ARTIFACT_SECURITY_HEAD_TAGS}\n</head>\n`);
+    }
+    return `<!doctype html>\n<html>\n<head>\n${ARTIFACT_SECURITY_HEAD_TAGS}\n</head>\n${sanitized}`;
   }
   return `<!doctype html>
 <html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
+${ARTIFACT_SECURITY_HEAD_TAGS}
 <style>
   html, body {
     margin: 0;
@@ -1449,7 +1472,7 @@ function prepareSandboxedSrcDoc(html: string): string {
 </style>
 </head>
 <body>
-${trimmed}
+${sanitized}
 </body>
 </html>`;
 }
@@ -1463,6 +1486,7 @@ export function SandboxedHtmlArtifact({
   const [collapsed, setCollapsed] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [showSource, setShowSource] = useState(false);
+  const [previewArmed, setPreviewArmed] = useState(false);
   const [copied, handleCopy] = useCopyText(html);
 
   const srcDoc = useMemo(() => prepareSandboxedSrcDoc(html), [html]);
@@ -1504,12 +1528,12 @@ export function SandboxedHtmlArtifact({
           </button>
           <span style={{ fontSize: 12.5, fontWeight: 650, color: 'var(--text)' }}>{title}</span>
           <span className="badge allow" style={{ fontSize: 10 }}>
-            Sandboxed
+            Sandboxed · Offline
           </span>
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-          {!collapsed && !showSource && (
+          {!collapsed && !showSource && previewArmed && (
             <button
               type="button"
               className="btn subtle tiny"
@@ -1540,11 +1564,59 @@ export function SandboxedHtmlArtifact({
         </div>
       </div>
 
+      {/* Warning banner */}
+      {!collapsed && !showSource && (
+        <div
+          style={{
+            padding: '5px 11px',
+            fontSize: 11,
+            color: 'var(--muted)',
+            background: 'var(--surface)',
+            borderBottom: '1px solid var(--border-soft)',
+          }}
+        >
+          Model-generated preview (network blocked) — never enter credentials or secrets here.
+        </div>
+      )}
+
       {/* Body */}
       {!collapsed &&
         (showSource ? (
           <div style={{ padding: 8 }}>
             <HighlightedCode code={html} language="html" showLineNumbers maxHeight={frameHeight} />
+          </div>
+        ) : !previewArmed ? (
+          <div
+            style={{
+              padding: '22px 16px',
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 10,
+              background: 'var(--surface)',
+              textAlign: 'center',
+            }}
+          >
+            <span style={{ fontSize: 12, color: 'var(--muted)' }}>
+              Click to render this isolated offline HTML artifact, or inspect its source first.
+            </span>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button
+                type="button"
+                className="btn primary tiny"
+                onClick={() => setPreviewArmed(true)}
+              >
+                Render Preview
+              </button>
+              <button
+                type="button"
+                className="btn subtle tiny"
+                onClick={() => setShowSource(true)}
+              >
+                Inspect Source
+              </button>
+            </div>
           </div>
         ) : (
           <iframe

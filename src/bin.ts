@@ -58,7 +58,7 @@ function resolveCliVersion(): string {
   } catch {
     // ignore and use fallback
   }
-  return '1.5.0';
+  return '1.5.1';
 }
 
 const CLI_VERSION = resolveCliVersion();
@@ -805,13 +805,56 @@ if (verb === 'daemon') {
 }
 
 if (verb === 'acp') {
+  const { isSensitiveHostPath } = await import('@grantbound/harness-engine');
+  const { isAbsolute: isAbsPath, relative: relPath, sep: pathSep } = await import('node:path');
   const userCfg = await loadUserConfig();
   const defaultWorkspaceDir = resolve(flagValue('--workspace', flagValue('-C', process.cwd())));
+  const canonicalDefaultWorkspace = (() => {
+    try { return realpathSync(defaultWorkspaceDir); } catch { return defaultWorkspaceDir; }
+  })();
   const rawMode = flagValue('--mode', userCfg.approvalMode ?? 'ask');
   const defaultMode: ApprovalMode = (APPROVAL_MODES as readonly string[]).includes(rawMode)
     ? (rawMode as ApprovalMode)
     : 'ask';
+  const rawMaxMode = optionalFlag('--max-mode');
+  const maxMode: ApprovalMode = rawMaxMode && (APPROVAL_MODES as readonly string[]).includes(rawMaxMode)
+    ? (rawMaxMode as ApprovalMode)
+    : defaultMode;
   const defaultModel = optionalFlag('--model');
+
+  const modePrivilegeRank: Record<ApprovalMode, number> = {
+    explore: 0,
+    plan: 0,
+    debug: 0,
+    ask: 1,
+    allowlist: 2,
+    autonomous: 3,
+    turbo: 4,
+  };
+  const maxPrivilegeRank = modePrivilegeRank[maxMode];
+  const assertAllowedAcpMode = (candidate: ApprovalMode): ApprovalMode => {
+    if (modePrivilegeRank[candidate] > maxPrivilegeRank) {
+      throw new Error(`ACP_MODE_EXCEEDS_MAX: mode "${candidate}" exceeds allowed ACP --max-mode "${maxMode}"`);
+    }
+    return candidate;
+  };
+  const assertConfinedAcpCwd = (rawCwd: string | undefined): string => {
+    const absRoot = resolve(rawCwd?.trim() || defaultWorkspaceDir);
+    if (isSensitiveHostPath(absRoot)) {
+      throw new Error('ACP_CWD_DENIED: sensitive host path cannot be opened as an ACP workspace');
+    }
+    const canonCandidate = (() => {
+      try { return realpathSync(absRoot); } catch { return absRoot; }
+    })();
+    if (isSensitiveHostPath(canonCandidate)) {
+      throw new Error('ACP_CWD_DENIED: sensitive host path cannot be opened as an ACP workspace');
+    }
+    const rel = relPath(canonicalDefaultWorkspace, canonCandidate);
+    if (rel !== '' && (isAbsPath(rel) || rel.split(pathSep)[0] === '..')) {
+      throw new Error(`ACP_CWD_OUTSIDE_WORKSPACE: requested cwd "${absRoot}" escapes configured workspace "${defaultWorkspaceDir}"`);
+    }
+    return canonCandidate;
+  };
 
   const { HarnessSessionController } = await import('@grantbound/harness-server');
   type ControllerInstance = Awaited<ReturnType<typeof HarnessSessionController.create>>;
@@ -831,7 +874,7 @@ if (verb === 'acp') {
   };
 
   const getOrCreateController = async (cwd: string): Promise<ControllerInstance> => {
-    const absRoot = resolve(cwd || defaultWorkspaceDir);
+    const absRoot = assertConfinedAcpCwd(cwd);
     const existing = controllersByRoot.get(absRoot);
     if (existing) return existing;
     const ctrl = await HarnessSessionController.create({
@@ -895,12 +938,14 @@ if (verb === 'acp') {
     }),
 
     newSession: async params => {
-      const cwd = resolve(params.cwd || defaultWorkspaceDir);
+      const cwd = assertConfinedAcpCwd(params.cwd);
       const ctrl = await getOrCreateController(cwd);
       const requestedMode = params.mode?.trim();
-      const effectiveMode: ApprovalMode = requestedMode && (APPROVAL_MODES as readonly string[]).includes(requestedMode)
-        ? (requestedMode as ApprovalMode)
-        : defaultMode;
+      const effectiveMode: ApprovalMode = assertAllowedAcpMode(
+        requestedMode && (APPROVAL_MODES as readonly string[]).includes(requestedMode)
+          ? (requestedMode as ApprovalMode)
+          : defaultMode,
+      );
       const meta = await ctrl.createSession({ title: 'ACP Session' });
       ctrl.setMode(effectiveMode, meta.runId);
       sessionControllers.set(meta.runId, ctrl);
@@ -916,11 +961,13 @@ if (verb === 'acp') {
         sessionId: meta.runId,
         modes: {
           currentModeId: effectiveMode,
-          availableModes: APPROVAL_MODES.map(id => ({
-            id,
-            name: modeDescriptions[id].name,
-            description: modeDescriptions[id].description,
-          })),
+          availableModes: APPROVAL_MODES
+            .filter(id => modePrivilegeRank[id] <= maxPrivilegeRank)
+            .map(id => ({
+              id,
+              name: modeDescriptions[id].name,
+              description: modeDescriptions[id].description,
+            })),
         },
         ...(configuredModels.length > 0
           ? {
@@ -938,8 +985,10 @@ if (verb === 'acp') {
     },
 
     prompt: async (params, ctx) => {
-      const ctrl = sessionControllers.get(params.sessionId) ?? (await getOrCreateController(defaultWorkspaceDir));
-      sessionControllers.set(params.sessionId, ctrl);
+      const ctrl = sessionControllers.get(params.sessionId);
+      if (!ctrl) {
+        throw new Error(`ACP_UNKNOWN_SESSION: session "${params.sessionId}" was not created via session/new`);
+      }
       const promptText = extractPromptText(params.prompt);
       const selectedModel = sessionModels.get(params.sessionId) ?? defaultModel;
       let modelId: string | undefined;
@@ -1026,11 +1075,13 @@ if (verb === 'acp') {
       if (!(APPROVAL_MODES as readonly string[]).includes(modeId)) {
         throw new Error(`Invalid mode "${modeId}": expected ${APPROVAL_MODES.join(', ')}`);
       }
+      const checkedMode = assertAllowedAcpMode(modeId as ApprovalMode);
       const ctrl = sessionControllers.get(params.sessionId);
-      if (ctrl) {
-        ctrl.setMode(modeId as ApprovalMode, params.sessionId);
+      if (!ctrl) {
+        throw new Error(`ACP_UNKNOWN_SESSION: session "${params.sessionId}" was not created via session/new`);
       }
-      return { modeId };
+      ctrl.setMode(checkedMode, params.sessionId);
+      return { modeId: checkedMode };
     },
 
     setModel: params => {

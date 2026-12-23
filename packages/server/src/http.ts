@@ -37,7 +37,7 @@ const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
 const MAX_SSE_CONNECTIONS = 32;
 const SESSION_COOKIE_NAME = 'gb_session';
 const CSP_HEADER = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
-const STUDIO_CSP_HEADER = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-src 'self' http://127.0.0.1:* http://localhost:* data: blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+const STUDIO_CSP_HEADER = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-src 'self' http://127.0.0.1:* http://localhost:*; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -197,9 +197,8 @@ async function readJsonBody(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Pr
 }
 
 function constantTimeEquals(a: string, b: string): boolean {
-  const left = Buffer.from(a);
-  const right = Buffer.from(b);
-  if (left.length !== right.length) return false;
+  const left = createHash('sha256').update(a).digest();
+  const right = createHash('sha256').update(b).digest();
   return timingSafeEqual(left, right);
 }
 
@@ -363,8 +362,20 @@ export async function startHarnessServer(
       authenticate: () => ctrl.coder,
       resolveContext: (_req, _sub, clientCtx) => {
         const sid = mcpSessionStorage.getStore();
+        const safeCtx: Record<string, unknown> = {};
+        if (clientCtx && typeof clientCtx === 'object') {
+          if (typeof clientCtx.purpose === 'string' && clientCtx.purpose.trim()) {
+            safeCtx.purpose = clientCtx.purpose.trim().slice(0, 256);
+          }
+          if (typeof clientCtx.requestId === 'string' && clientCtx.requestId.trim()) {
+            safeCtx.requestId = clientCtx.requestId.trim().slice(0, 128);
+          }
+          if (!sid && typeof clientCtx.sessionId === 'string' && clientCtx.sessionId.trim()) {
+            safeCtx.sessionId = clientCtx.sessionId.trim().slice(0, 128);
+          }
+        }
         return {
-          ...clientCtx,
+          ...safeCtx,
           channel: 'mcp',
           workspace: ctrl.workspace.root,
           ...(sid ? { sessionId: sid } : {}),
@@ -418,7 +429,7 @@ export async function startHarnessServer(
   }, 25_000);
   heartbeat.unref?.();
 
-  // Sliding-window rate limit for failed /api/auth/session attempts (20 / 15 min per client IP)
+  // Sliding-window rate limit for failed auth attempts (20 / 15 min per client IP)
   const AUTH_RATE_WINDOW_MS = 15 * 60_000;
   const AUTH_RATE_MAX_FAILURES = 20;
   const authFailuresByIp = new Map<string, number[]>();
@@ -437,7 +448,10 @@ export async function startHarnessServer(
   const recordAuthFailure = (ip: string): void => {
     const now = Date.now();
     if (authFailuresByIp.size >= 1024 && !authFailuresByIp.has(ip)) {
-      authFailuresByIp.clear();
+      const oldestKey = authFailuresByIp.keys().next().value;
+      if (oldestKey !== undefined) {
+        authFailuresByIp.delete(oldestKey);
+      }
     }
     const list = (authFailuresByIp.get(ip) ?? []).filter(t => now - t < AUTH_RATE_WINDOW_MS);
     list.push(now);
@@ -477,6 +491,9 @@ export async function startHarnessServer(
             approvalMode: userCfg.approvalMode ?? controller.getMode(),
             osSandbox: userCfg.osSandbox ?? controller.runtime.osSandbox ?? 'auto',
           });
+      if (actualPort > 0) {
+        nextController.browserManager.addBlockedPort(actualPort);
+      }
 
       const prevController = controller;
       unsubController();
@@ -537,12 +554,23 @@ export async function startHarnessServer(
       // Token-to-HttpOnly-cookie handshake ONLY on `GET /?token=<authToken>`
       if (method === 'GET' && path === '/' && authToken) {
         const tokenParam = urlObj.searchParams.get('token');
-        if (tokenParam && constantTimeEquals(tokenParam, authToken)) {
-          res.writeHead(302, {
-            location: '/',
-            'set-cookie': `${SESSION_COOKIE_NAME}=${encodeURIComponent(authToken)}; HttpOnly; SameSite=Strict; Path=/`,
-          });
-          res.end();
+        if (tokenParam !== null) {
+          const remoteIp = req.socket.remoteAddress ?? 'unknown';
+          if (isAuthRateLimited(remoteIp)) {
+            sendJson(req, res, 429, { error: 'too_many_attempts' }, allowedOrigins);
+            return;
+          }
+          if (tokenParam && constantTimeEquals(tokenParam, authToken)) {
+            authFailuresByIp.delete(remoteIp);
+            res.writeHead(302, {
+              location: '/',
+              'set-cookie': `${SESSION_COOKIE_NAME}=${encodeURIComponent(authToken)}; HttpOnly; SameSite=Strict; Path=/`,
+            });
+            res.end();
+            return;
+          }
+          recordAuthFailure(remoteIp);
+          sendJson(req, res, 401, { error: 'invalid_token' }, allowedOrigins);
           return;
         }
       }
@@ -608,9 +636,22 @@ export async function startHarnessServer(
       }
 
       // Optional Bearer / HttpOnly cookie authentication on all non-health API and MCP endpoints
-      if (authToken && !requestAuthorized(req, authToken)) {
-        sendJson(req, res, 401, { error: 'unauthorized' }, allowedOrigins);
-        return;
+      if (authToken) {
+        const remoteIp = req.socket.remoteAddress ?? 'unknown';
+        if (isAuthRateLimited(remoteIp)) {
+          sendJson(req, res, 429, { error: 'too_many_attempts' }, allowedOrigins);
+          return;
+        }
+        if (!requestAuthorized(req, authToken)) {
+          const presentedCreds = Boolean(
+            req.headers.authorization || parseCookies(req.headers.cookie)[SESSION_COOKIE_NAME],
+          );
+          if (presentedCreds) {
+            recordAuthFailure(remoteIp);
+          }
+          sendJson(req, res, 401, { error: 'unauthorized' }, allowedOrigins);
+          return;
+        }
       }
 
       // Wave 3 extended API routes (mounted strictly behind Host/Origin + auth checks)
@@ -1802,7 +1843,10 @@ export async function startHarnessServer(
           apiKeySecret: typeof body.apiKeySecret === 'string' ? body.apiKeySecret : undefined,
           thinkingLevel: typeof body.thinkingLevel === 'string' ? body.thinkingLevel : undefined,
         });
-        sendJson(req, res, result.ok ? 200 : (result.errorCode === 'MODEL_NOT_CONFIGURED' ? 400 : 502), result, allowedOrigins);
+        const isClientError = result.errorCode === 'MODEL_NOT_CONFIGURED'
+          || result.errorCode === 'UNTRUSTED_BASE_URL_SECRET_BLOCKED'
+          || result.errorCode === 'INVALID_BASE_URL';
+        sendJson(req, res, result.ok ? 200 : (isClientError ? 400 : 502), result, allowedOrigins);
         return;
       }
 
@@ -2364,6 +2408,9 @@ export async function startHarnessServer(
   });
   const addr = server.address();
   actualPort = typeof addr === 'object' && addr ? addr.port : port;
+  if (actualPort > 0) {
+    controller.browserManager.addBlockedPort(actualPort);
+  }
   const sets = buildAllowedSets(host, actualPort, options.allowedOrigins);
   allowedOrigins = sets.origins;
   allowedHosts = sets.hosts;

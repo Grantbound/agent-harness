@@ -4,7 +4,13 @@ import { loadUserConfig, type ApprovalMode, type ThinkingLevel } from '@grantbou
 import { HarnessSessionController } from '@grantbound/harness-server';
 import { TuiApp } from './App.js';
 
-export { TuiApp, type TuiAppProps } from './App.js';
+export {
+  TuiApp,
+  deriveApprovalScope,
+  formatApprovalPreview,
+  sanitizeTerminalText,
+  type TuiAppProps,
+} from './App.js';
 export { inkAuthorizedViewRenderer } from './renderer.js';
 
 export async function runHarnessTui(options: {

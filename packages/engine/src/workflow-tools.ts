@@ -19,7 +19,8 @@ import {
 } from '@grantbound/core';
 import { runEvaluatorSubagent } from './evaluator.js';
 import { CODER_SUBJECT_ID, type GrantboundStore } from './grantbound-store.js';
-import { GUARDED_CAPABILITIES } from './grants.js';
+import { GUARDED_CAPABILITIES, isReadOnlyMode } from './grants.js';
+import { lookupActiveApprovalCallback } from './loop.js';
 import type { LanguageModel } from './provider.js';
 import type { HarnessRuntime } from './runtime.js';
 import type { Workspace } from './workspace.js';
@@ -843,6 +844,7 @@ export interface EvaluatorCapabilityOutput {
   findings: string[];
   turns?: number;
   text: string;
+  provenance?: string[];
 }
 
 function asRecord(input: unknown): Record<string, unknown> {
@@ -856,10 +858,11 @@ function str(input: Record<string, unknown>, key: string): string {
 }
 
 function resolveSessionId(input: Record<string, unknown>, context: ExecutionContext): string {
-  const fromInput = str(input, 'sessionId').trim();
-  if (fromInput) return fromInput;
+  // Prefer authenticated execution context.sessionId so an agent/subagent can never hijack another session's plan/steps/ask_user
   const fromCtx = (context as Record<string, unknown>).sessionId;
   if (typeof fromCtx === 'string' && fromCtx.trim()) return fromCtx.trim();
+  const fromInput = str(input, 'sessionId').trim();
+  if (fromInput) return fromInput;
   return 'default';
 }
 
@@ -1170,6 +1173,40 @@ export function registerWorkflowCapabilities(
         { role: actorId === CODER_SUBJECT_ID ? 'coder' : 'subagent', workspaceId: workspace.root },
         true,
       );
+      const rawSessionId = (context as Record<string, unknown>).sessionId;
+      const parentSessionId = typeof rawSessionId === 'string' && rawSessionId.trim() ? rawSessionId.trim() : undefined;
+      const initialProvenance = Array.isArray(context.provenance) && context.provenance.length > 0
+        ? [...context.provenance]
+        : undefined;
+
+      // Reject allowBash when the calling session/workspace is in a read-only mode (plan/explore/debug)
+      let allowBash = rec.allowBash === true;
+      if (allowBash) {
+        if (deps.runtime?.approvalMode && isReadOnlyMode(deps.runtime.approvalMode)) {
+          throw new Error('EVALUATOR_BASH_FORBIDDEN_IN_READONLY_MODE');
+        }
+        const bashDecision = await cup.authorize({
+          subject: parentSubject,
+          operation: 'execute',
+          resource: { id: 'workspace.bash' },
+          purpose: 'coding',
+          context: {
+            purpose: 'coding',
+            workspace: workspace.root,
+            ...(parentSessionId ? { sessionId: parentSessionId } : {}),
+            provenance: initialProvenance ?? [],
+          },
+        });
+        if (bashDecision.effect === 'deny') {
+          throw new Error('EVALUATOR_BASH_DENIED_BY_POLICY');
+        }
+      }
+
+      const parentApprovalCb = lookupActiveApprovalCallback(cup, parentSessionId);
+      const approvalCallback = deps.runtime?.requestApproval && parentSessionId
+        ? (req: Parameters<NonNullable<typeof parentApprovalCb>>[0]) =>
+            deps.runtime!.requestApproval!(parentSessionId, req, context.signal)
+        : parentApprovalCb;
 
       const runner = deps.runEvaluator ?? runEvaluatorSubagent;
       const result = await runner({
@@ -1177,9 +1214,16 @@ export function registerWorkflowCapabilities(
         grantbound: cup,
         model,
         store,
+        checkpoints: deps.runtime?.checkpoints,
+        secrets: deps.runtime?.secrets,
+        runtime: deps.runtime,
+        hooks: deps.runtime?.hooks,
         parentSubject,
+        parentSessionId,
+        initialProvenance,
+        callbacks: approvalCallback ? { onApprovalRequired: approvalCallback } : undefined,
         goal: fullGoal,
-        allowBash: rec.allowBash === true,
+        allowBash,
         maxTurns: typeof rec.maxTurns === 'number' && Number.isFinite(rec.maxTurns) ? Math.max(1, Math.trunc(rec.maxTurns)) : undefined,
         signal: context.signal,
       });
@@ -1191,6 +1235,7 @@ export function registerWorkflowCapabilities(
         findings,
         turns: result.turns,
         text: result.text,
+        ...(result.provenance && result.provenance.length > 0 ? { provenance: result.provenance } : {}),
       };
     },
   });

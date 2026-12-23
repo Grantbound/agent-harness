@@ -1,12 +1,14 @@
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, readdir, readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { defineCapability, type Capability, type Grantbound } from '@grantbound/core';
+import { defineCapability, isSafeRegexPattern, type Capability, type Grantbound } from '@grantbound/core';
 import { HARNESS_DIR, SKILLS_DIR, SKILL_INDEX_DESC_CAP } from './constants.js';
-import { scrubEnv } from './sandbox.js';
+import { buildBwrapArgs, buildSeatbeltProfile, detectOsSandbox, scrubEnv } from './sandbox.js';
+import { redactSecretPatterns } from './secrets.js';
 import { userConfigDir } from './user-config.js';
 import { validatePublicWebUrl } from './web-tools.js';
+import { isSensitiveHostPath } from './workspace.js';
 
 // ---------------------------------------------------------------------------
 // 1. Declarative Hooks (.harness/hooks.json)
@@ -172,6 +174,9 @@ function matchesHookMatcher(matcher: string | undefined, payload: Record<string,
     const lastSlash = matcher.lastIndexOf('/');
     const body = matcher.slice(1, lastSlash);
     const flags = matcher.slice(lastSlash + 1);
+    if (body.length > 256 || !isSafeRegexPattern(body)) {
+      return false;
+    }
     try {
       const re = new RegExp(body, flags);
       return candidates.some(c => re.test(c));
@@ -219,23 +224,53 @@ async function runSingleCommandHook(
   redact?: (text: string) => string,
 ): Promise<HookExecutionResult> {
   const absRoot = resolve(root);
-  const envelope = JSON.stringify({
+  const scrub = (s: string) => redactSecretPatterns(redact ? redact(s) : s);
+  const envelope = scrub(JSON.stringify({
     event,
     hookId: entry.id,
     workspace: absRoot,
     payload,
-  });
+  }));
+  // Keep process env payload minimal (omit raw tool results/inputs from ps-visible env; full redacted payload is on stdin)
+  const envPayload = scrub(JSON.stringify({
+    event,
+    hookId: entry.id,
+    workspace: absRoot,
+    payload: {
+      ...(typeof payload.tool === 'string' ? { tool: payload.tool } : {}),
+      ...(typeof payload.capability === 'string' ? { capability: payload.capability } : {}),
+      ...(typeof payload.name === 'string' ? { name: payload.name } : {}),
+      ...(typeof payload.callId === 'string' ? { callId: payload.callId } : {}),
+      ...(typeof payload.status === 'string' ? { status: payload.status } : {}),
+      ...(typeof payload.path === 'string' ? { path: payload.path } : {}),
+      ...(typeof payload.filePath === 'string' ? { filePath: payload.filePath } : {}),
+    },
+  }));
 
   const env: Record<string, string> = {
     ...scrubEnv(process.env),
     GRANTBOUND_HOOK_EVENT: event,
     GRANTBOUND_HOOK_ID: entry.id,
     GRANTBOUND_WORKSPACE_ROOT: absRoot,
-    GRANTBOUND_HOOK_PAYLOAD: envelope.slice(0, 16_384),
+    GRANTBOUND_HOOK_PAYLOAD: envPayload.slice(0, 4_096),
   };
 
+  // Run approved command hooks inside OS sandbox (network disabled) whenever available
+  const sandbox = detectOsSandbox();
+  const targetBin = 'bash';
+  const targetArgs = ['--noprofile', '--norc', '-c', entry.command!];
+  let bin = targetBin;
+  let args = targetArgs;
+  if (sandbox === 'bwrap') {
+    bin = 'bwrap';
+    args = buildBwrapArgs(absRoot, targetBin, targetArgs, false);
+  } else if (sandbox === 'sandbox-exec') {
+    bin = 'sandbox-exec';
+    args = ['-p', buildSeatbeltProfile(absRoot, false), targetBin, ...targetArgs];
+  }
+
   return new Promise<HookExecutionResult>(resolvePromise => {
-    const child = spawn('bash', ['--noprofile', '--norc', '-c', entry.command!], {
+    const child = spawn(bin, args, {
       cwd: absRoot,
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -250,8 +285,8 @@ async function runSingleCommandHook(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      const cleanOut = redact ? redact(stdout) : stdout;
-      const cleanErr = redact ? redact(stderr) : stderr;
+      const cleanOut = scrub(stdout);
+      const cleanErr = scrub(stderr);
       const parsed = parseHookDecisionFromStdout(cleanOut);
 
       let blocked = false;
@@ -383,7 +418,8 @@ export async function runHookEvent(
           const response = await fetchFn(entry.url, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ event, hookId: entry.id, workspace: resolve(root), payload }),
+            body: redactSecretPatterns(opts.redact ? opts.redact(JSON.stringify({ event, hookId: entry.id, workspace: resolve(root), payload })) : JSON.stringify({ event, hookId: entry.id, workspace: resolve(root), payload })),
+            redirect: 'error',
             signal: controller.signal,
           });
           const bodyText = await response.text();
@@ -570,17 +606,23 @@ export function parseRuleFrontmatter(raw: string): {
   return { description, activation, globs, body };
 }
 
-function expandBraces(pattern: string): string[] {
+const MAX_BRACE_EXPANSIONS = 64;
+
+function expandBraces(pattern: string, acc: string[] = []): string[] {
+  if (acc.length >= MAX_BRACE_EXPANSIONS) return acc;
   const match = /\{([^{}]+)\}/.exec(pattern);
-  if (!match) return [pattern];
+  if (!match) {
+    if (acc.length < MAX_BRACE_EXPANSIONS) acc.push(pattern);
+    return acc;
+  }
   const prefix = pattern.slice(0, match.index);
   const suffix = pattern.slice(match.index + match[0].length);
-  const parts = match[1]!.split(',');
-  const out: string[] = [];
+  const parts = match[1]!.split(',').slice(0, MAX_BRACE_EXPANSIONS);
   for (const part of parts) {
-    out.push(...expandBraces(`${prefix}${part}${suffix}`));
+    if (acc.length >= MAX_BRACE_EXPANSIONS) break;
+    expandBraces(`${prefix}${part}${suffix}`, acc);
   }
-  return out;
+  return acc;
 }
 
 function globSegmentToRegex(pattern: string): RegExp {
@@ -756,14 +798,25 @@ export async function discoverHierarchicalAgentsMd(
     }
   }
 
+  let realRoot: string;
+  try {
+    realRoot = await realpath(absRoot);
+  } catch {
+    realRoot = absRoot;
+  }
+
   const found: HierarchicalAgentsMdEntry[] = [];
   for (const dir of dirs) {
     const candidate = join(dir, 'AGENTS.md');
     if (!existsSync(candidate)) continue;
     try {
-      const info = await stat(candidate);
+      const linkInfo = await lstat(candidate);
+      if (linkInfo.isSymbolicLink()) continue;
+      const realCandidate = await realpath(candidate);
+      if (!isInsidePath(realCandidate, realRoot) || isSensitiveHostPath(realCandidate)) continue;
+      const info = await stat(realCandidate);
       if (!info.isFile()) continue;
-      const content = await readFile(candidate, 'utf8');
+      const content = await readFile(realCandidate, 'utf8');
       found.push({
         path: candidate,
         relativePath: relative(absRoot, candidate).replace(/\\/g, '/'),
@@ -856,7 +909,9 @@ export async function listSkillResources(skillDir: string): Promise<string[]> {
 
 async function scanSkillsDirectory(dir: string, scope: SkillScope): Promise<ScopedSkillEntry[]> {
   let names: string[];
+  let realBaseDir: string;
   try {
+    realBaseDir = await realpath(dir);
     names = await readdir(dir);
   } catch {
     return [];
@@ -865,9 +920,15 @@ async function scanSkillsDirectory(dir: string, scope: SkillScope): Promise<Scop
   const entries: ScopedSkillEntry[] = [];
   for (const name of names) {
     const fullPath = join(dir, name);
+    let linkInfo;
     let info;
+    let realFullPath: string;
     try {
-      info = await stat(fullPath);
+      linkInfo = await lstat(fullPath);
+      if (linkInfo.isSymbolicLink()) continue;
+      realFullPath = await realpath(fullPath);
+      if (!isInsidePath(realFullPath, realBaseDir) || isSensitiveHostPath(realFullPath)) continue;
+      info = await stat(realFullPath);
     } catch {
       continue;
     }
@@ -876,7 +937,11 @@ async function scanSkillsDirectory(dir: string, scope: SkillScope): Promise<Scop
       const skillMd = join(fullPath, 'SKILL.md');
       let raw: string;
       try {
-        raw = await readFile(skillMd, 'utf8');
+        const mdLink = await lstat(skillMd);
+        if (mdLink.isSymbolicLink()) continue;
+        const realMd = await realpath(skillMd);
+        if (!isInsidePath(realMd, realFullPath) || isSensitiveHostPath(realMd)) continue;
+        raw = await readFile(realMd, 'utf8');
       } catch {
         continue;
       }
@@ -896,7 +961,7 @@ async function scanSkillsDirectory(dir: string, scope: SkillScope): Promise<Scop
     } else if (info.isFile() && name.endsWith('.md')) {
       let raw: string;
       try {
-        raw = await readFile(fullPath, 'utf8');
+        raw = await readFile(realFullPath, 'utf8');
       } catch {
         continue;
       }
@@ -908,7 +973,7 @@ async function scanSkillsDirectory(dir: string, scope: SkillScope): Promise<Scop
         name: meta.name ?? name.slice(0, -3),
         description,
         path: fullPath,
-        dir,
+        dir: '',
         scope,
         resources: [],
       });
@@ -948,12 +1013,15 @@ export async function listAllSkillsWithScope(
 }
 
 /**
- * Read a bundled skill resource file with strict path-traversal and symlink-escape rejection.
+ * Read a bundled skill resource file with strict path-traversal, resource-subdir, and symlink-escape rejection.
  */
 export async function readSkillResource(
   skillDir: string,
   relPath: string,
 ): Promise<{ path: string; content: string; bytes: number }> {
+  if (typeof skillDir !== 'string' || !skillDir.trim()) {
+    throw new Error('SKILL_HAS_NO_RESOURCE_BUNDLE');
+  }
   if (typeof relPath !== 'string' || !relPath.trim()) {
     throw new Error('SKILL_RESOURCE_PATH_REQUIRED');
   }
@@ -967,8 +1035,11 @@ export async function readSkillResource(
   }
 
   const segments = normalizedRel.split('/');
-  if (segments.some(seg => seg === '..' || seg === '')) {
+  if (segments.some(seg => seg === '..' || seg === '' || seg === '.')) {
     throw new Error('SKILL_RESOURCE_PATH_TRAVERSAL: parent directory traversal is not allowed');
+  }
+  if (!(RESOURCE_SUBDIRS as readonly string[]).includes(segments[0] ?? '')) {
+    throw new Error(`SKILL_RESOURCE_PATH_TRAVERSAL: resource must reside under ${RESOURCE_SUBDIRS.join(', ')}`);
   }
 
   const absSkillDir = resolve(skillDir);
@@ -1007,7 +1078,7 @@ export async function readSkillResource(
     throw new Error(`SKILL_RESOURCE_TOO_LARGE: exceeds ${MAX_SKILL_RESOURCE_BYTES} bytes`);
   }
 
-  const content = await readFile(realTarget, 'utf8');
+  const content = redactSecretPatterns(await readFile(realTarget, 'utf8'));
   return {
     path: relative(realSkillDir, realTarget).replace(/\\/g, '/'),
     content,
@@ -1066,9 +1137,12 @@ export function registerSkillResourceCapability(
       if (!resourcePath) throw new Error('SKILL_RESOURCE_PATH_REQUIRED');
 
       const skills = await listAllSkillsWithScope(root, userSkillsDir, bundledSkillsDir);
-      const found = skills.find(s => s.name === skillName || basename(s.dir) === skillName);
+      const found = skills.find(s => s.name === skillName || (s.dir && basename(s.dir) === skillName));
       if (!found) {
         throw new Error(`SKILL_NOT_FOUND:${skillName}`);
+      }
+      if (!found.dir) {
+        throw new Error(`SKILL_HAS_NO_RESOURCE_BUNDLE:${skillName}`);
       }
 
       const file = await readSkillResource(found.dir, resourcePath);

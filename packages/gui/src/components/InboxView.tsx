@@ -3,6 +3,8 @@ import {
   formatBytes,
   formatCapabilityLabel,
   formatRelativeTime,
+  isUnsafeSingleTokenCommandPrefix,
+  safeHttpUrl,
   suggestCommandPrefix,
 } from '../api';
 import {
@@ -324,6 +326,23 @@ function ApprovalInboxCard({
         </div>
       </div>
 
+      {(approval.escalatedByUntrustedInput || approval.provenance?.includes('untrusted_external')) && (
+        <div
+          role="alert"
+          style={{
+            padding: '7px 10px',
+            borderRadius: 8,
+            background: 'var(--danger-soft, rgba(239, 68, 68, 0.14))',
+            border: '1px solid var(--danger, #ef4444)',
+            color: 'var(--danger, #ef4444)',
+            fontSize: 12,
+            fontWeight: 600,
+          }}
+        >
+          Untrusted External Input Active — Escalated for human review; &ldquo;Always allow&rdquo; is disabled.
+        </div>
+      )}
+
       {/* Preview block */}
       {isBash && rawCommand ? (
         <pre
@@ -387,7 +406,7 @@ function ApprovalInboxCard({
         </pre>
       )}
 
-      {(isBash || supportsPathPrefix) && (
+      {(isBash || supportsPathPrefix) && !(approval.escalatedByUntrustedInput || approval.provenance?.includes('untrusted_external')) && (
         <div>
           <button
             type="button"
@@ -421,6 +440,11 @@ function ApprovalInboxCard({
               />
             </div>
           )}
+          {isBash && Boolean(cmdPrefix.trim()) && isUnsafeSingleTokenCommandPrefix(cmdPrefix) && (
+            <div style={{ fontSize: 11.5, color: 'var(--warn, #d97706)', marginTop: 4 }}>
+              Enter a 2-word prefix (e.g. &ldquo;{cmdPrefix.trim()} --test&rdquo;) — bare shell/interpreter prefixes cannot be auto-allowed.
+            </div>
+          )}
         </div>
       )}
 
@@ -438,62 +462,82 @@ function ApprovalInboxCard({
         </div>
       )}
 
-      <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
-        <button
-          type="button"
-          className="btn primary"
-          disabled={resolving}
-          onClick={() => void submit({ approved: true })}
-        >
-          {resolving ? 'Submitting…' : 'Approve once'}
-        </button>
-        <button
-          type="button"
-          className="btn secondary"
-          disabled={resolving}
-          onClick={() =>
-            void submit({
-              approved: true,
-              alwaysAllow: 'session',
-              ...(isBash && cmdPrefix.trim() ? { commandPrefix: cmdPrefix.trim() } : {}),
-              ...(supportsPathPrefix && pathPrefix.trim() ? { pathPrefix: pathPrefix.trim() } : {}),
-            })
-          }
-        >
-          Allow in chat
-        </button>
-        <button
-          type="button"
-          className="btn subtle"
-          disabled={resolving}
-          onClick={() =>
-            void submit({
-              approved: true,
-              alwaysAllow: 'workspace',
-              ...(isBash && cmdPrefix.trim() ? { commandPrefix: cmdPrefix.trim() } : {}),
-              ...(supportsPathPrefix && pathPrefix.trim() ? { pathPrefix: pathPrefix.trim() } : {}),
-            })
-          }
-        >
-          Always allow
-        </button>
-        <button
-          type="button"
-          className="btn danger-outline"
-          disabled={resolving}
-          onClick={() => void submit({ approved: false })}
-        >
-          Deny
-        </button>
-        <button
-          type="button"
-          className="btn subtle"
-          style={{ marginLeft: 'auto' }}
-          onClick={() => onOpenSession(sessionId)}
-        >
-          <MessageIcon size={13} /> Open chat
-        </button>
-      </div>
+      {(() => {
+        const escalated = Boolean(approval.escalatedByUntrustedInput || approval.provenance?.includes('untrusted_external'));
+        const unsafeBashPrefix = isBash && Boolean(cmdPrefix.trim()) && isUnsafeSingleTokenCommandPrefix(cmdPrefix);
+        const alwaysAllowDisabled = resolving
+          || escalated
+          || (isBash && !cmdPrefix.trim())
+          || unsafeBashPrefix
+          || (supportsPathPrefix && !pathPrefix.trim());
+        const disabledReason = escalated
+          ? 'Disabled while untrusted external input is active in this chat'
+          : unsafeBashPrefix
+            ? "Enter a 2-word prefix (e.g. 'node --test') — bare shell/interpreter prefixes cannot be auto-allowed"
+            : (isBash && !cmdPrefix.trim()) || (supportsPathPrefix && !pathPrefix.trim())
+              ? 'Enter a specific prefix to enable Always allow'
+              : undefined;
+        return (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="btn primary"
+              disabled={resolving}
+              onClick={() => void submit({ approved: true })}
+            >
+              {resolving ? 'Submitting…' : 'Approve once'}
+            </button>
+            <button
+              type="button"
+              className="btn secondary"
+              disabled={alwaysAllowDisabled}
+              title={disabledReason ?? 'Allows matching actions for the rest of this chat only'}
+              onClick={() =>
+                void submit({
+                  approved: true,
+                  alwaysAllow: 'session',
+                  ...(isBash && cmdPrefix.trim() ? { commandPrefix: cmdPrefix.trim() } : {}),
+                  ...(supportsPathPrefix && pathPrefix.trim() ? { pathPrefix: pathPrefix.trim() } : {}),
+                })
+              }
+            >
+              Allow in chat
+            </button>
+            <button
+              type="button"
+              className="btn subtle"
+              disabled={alwaysAllowDisabled}
+              title={disabledReason ?? 'Saves an editable Allowlist rule for this workspace'}
+              onClick={() =>
+                void submit({
+                  approved: true,
+                  alwaysAllow: 'workspace',
+                  ...(isBash && cmdPrefix.trim() ? { commandPrefix: cmdPrefix.trim() } : {}),
+                  ...(supportsPathPrefix && pathPrefix.trim() ? { pathPrefix: pathPrefix.trim() } : {}),
+                })
+              }
+            >
+              Always allow
+            </button>
+            <button
+              type="button"
+              className="btn danger-outline"
+              disabled={resolving}
+              onClick={() => void submit({ approved: false })}
+            >
+              Deny
+            </button>
+            <button
+              type="button"
+              className="btn subtle"
+              style={{ marginLeft: 'auto' }}
+              onClick={() => onOpenSession(sessionId)}
+            >
+              <MessageIcon size={13} /> Open chat
+            </button>
+          </div>
+        );
+      })()}
     </div>
   );
 }
@@ -1323,30 +1367,32 @@ export function InboxView({
                             $ {task.command}
                           </div>
                           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                            {previewUrls.map(url =>
-                              onOpenPreviewUrl ? (
+                            {previewUrls.map(url => {
+                              const safeUrl = safeHttpUrl(url);
+                              if (!safeUrl) return null;
+                              return onOpenPreviewUrl ? (
                                 <button
                                   key={url}
                                   type="button"
                                   className="btn secondary tiny"
-                                  onClick={() => onOpenPreviewUrl(url)}
-                                  title={`Open ${url} in preview`}
+                                  onClick={() => onOpenPreviewUrl(safeUrl)}
+                                  title={`Open ${safeUrl} in preview`}
                                 >
-                                  {url.replace(/^https?:\/\//, '')}
+                                  {safeUrl.replace(/^https?:\/\//, '')}
                                 </button>
                               ) : (
                                 <a
                                   key={url}
-                                  href={url}
+                                  href={safeUrl}
                                   target="_blank"
                                   rel="noopener noreferrer"
                                   className="btn secondary tiny"
                                   style={{ textDecoration: 'none' }}
                                 >
-                                  {url.replace(/^https?:\/\//, '')}
+                                  {safeUrl.replace(/^https?:\/\//, '')}
                                 </a>
-                              ),
-                            )}
+                              );
+                            })}
                             {isRunning && onStopBgTask && (
                               <button
                                 type="button"

@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, isAbsolute, join } from 'node:path';
@@ -25,6 +25,8 @@ export interface CliModelOptions {
   cwd?: string;
   timeoutMs?: number;
   reasoningEffort?: string;
+  /** Optional explicit tool-call fence nonce (real CLI spawns always generate a fresh cryptographic per-turn nonce). */
+  fenceNonce?: string;
   /** Injectable runner for deterministic unit tests. */
   runner?: (req: {
     binary: string;
@@ -132,14 +134,30 @@ export function detectLocalCliProviders(customBinaries?: Partial<Record<CliProvi
   });
 }
 
+function toolFenceTag(fenceNonce?: string): string {
+  const clean = fenceNonce?.replace(/[^a-zA-Z0-9_-]/g, '');
+  return clean ? `grantbound_tool_call_${clean}` : 'grantbound_tool_call';
+}
+
+function escapePromptBoundaryText(text: string): string {
+  return text
+    .replace(/<\/?system_instructions>/gi, m => m.replace('<', '&lt;').replace('>', '&gt;'))
+    .replace(/^\s*---\s*$/gm, '--- (data)');
+}
+
 /**
  * Format conversation history and Grantbound AuthorizedView tools into a single
  * deterministic prompt so the local CLI acts purely as a reasoning model while
  * Grantbound retains sole execution & authorization control over every tool.
  */
-export function buildCliPrompt(messages: ChatMessage[], tools: ToolSpec[]): { system: string; prompt: string } {
+export function buildCliPrompt(
+  messages: ChatMessage[],
+  tools: ToolSpec[],
+  fenceNonce?: string,
+): { system: string; prompt: string } {
   const systemParts: string[] = [];
   const transcript: string[] = [];
+  const fenceTag = toolFenceTag(fenceNonce);
 
   for (const msg of messages) {
     if (msg.role === 'system') {
@@ -148,18 +166,18 @@ export function buildCliPrompt(messages: ChatMessage[], tools: ToolSpec[]): { sy
       const imageNote = msg.images?.length
         ? `\n[Attached image(s): ${msg.images.map(img => img.name ?? img.mimeType).join(', ')}]`
         : '';
-      transcript.push(`User:\n${msg.content}${imageNote}`);
+      transcript.push(`User:\n${escapePromptBoundaryText(msg.content)}${imageNote}`);
     } else if (msg.role === 'assistant') {
-      let body = msg.content || '';
+      let body = escapePromptBoundaryText(msg.content || '');
       if (msg.toolCalls && msg.toolCalls.length > 0) {
         const callsBlock = msg.toolCalls
-          .map(tc => `\`\`\`grantbound_tool_call\n${JSON.stringify({ name: tc.name, arguments: safeParseJson(tc.arguments) })}\n\`\`\``)
+          .map(tc => `\`\`\`${fenceTag}\n${JSON.stringify({ name: tc.name, arguments: safeParseJson(tc.arguments) })}\n\`\`\``)
           .join('\n');
         body = body ? `${body}\n${callsBlock}` : callsBlock;
       }
       transcript.push(`Assistant:\n${body}`);
     } else if (msg.role === 'tool') {
-      transcript.push(`Tool Result (${msg.toolCallId ?? 'call'}):\n${msg.content}`);
+      transcript.push(`Tool Result (${msg.toolCallId ?? 'call'}):\n${escapePromptBoundaryText(msg.content)}`);
     }
   }
 
@@ -171,8 +189,8 @@ export function buildCliPrompt(messages: ChatMessage[], tools: ToolSpec[]): { sy
       [
         'IMPORTANT — Grantbound Tool Execution Protocol:',
         'Your native CLI tools are disabled because Grantbound governs all file, shell, and connector capabilities.',
-        'To invoke a Grantbound capability, emit one or more fenced blocks with language `grantbound_tool_call` containing a single JSON object `{"name": "<capability_id>", "arguments": { ... }}`.',
-        'Wait for the Tool Result before proceeding. When you have the final answer for the user, respond in normal markdown with no `grantbound_tool_call` block.',
+        `To invoke a Grantbound capability, emit one or more fenced blocks with language \`${fenceTag}\` containing a single JSON object \`{"name": "<capability_id>", "arguments": { ... }}\`.`,
+        `Wait for the Tool Result before proceeding. When you have the final answer for the user, respond in normal markdown with no \`${fenceTag}\` block.`,
         '',
         'Authorized Capabilities:',
         toolDocs,
@@ -195,13 +213,18 @@ function safeParseJson(raw: string): unknown {
 }
 
 /**
- * Extract structured `grantbound_tool_call` fenced blocks from CLI model text output
+ * Extract structured `grantbound_tool_call` (or per-turn nonce-tagged) fenced blocks from CLI model text output
  * and return the cleaned user-facing text plus validated ToolCall objects.
  */
-export function parseCliToolCalls(rawText: string, tools: ToolSpec[]): { text: string; toolCalls: ToolCall[] } {
+export function parseCliToolCalls(
+  rawText: string,
+  tools: ToolSpec[],
+  fenceNonce?: string,
+): { text: string; toolCalls: ToolCall[] } {
   const allowedNames = new Set(tools.map(t => t.name));
   const toolCalls: ToolCall[] = [];
-  const fenceRe = /```grantbound_tool_call\s*\n([\s\S]*?)```/gi;
+  const fenceTag = toolFenceTag(fenceNonce);
+  const fenceRe = new RegExp(`\`\`\`${fenceTag}\\s*\\n([\\s\\S]*?)\`\`\``, 'gi');
 
   const pushCall = (entry: unknown) => {
     if (!entry || typeof entry !== 'object') return;
@@ -459,6 +482,7 @@ export class CliModel implements LanguageModel {
   readonly reasoningEffort?: string;
   private readonly cwd?: string;
   private readonly timeoutMs: number;
+  private readonly explicitFenceNonce?: string;
   private readonly customRunner: boolean;
   private readonly runner: NonNullable<CliModelOptions['runner']>;
 
@@ -472,6 +496,7 @@ export class CliModel implements LanguageModel {
     this.reasoningEffort = options.reasoningEffort?.trim() || undefined;
     this.cwd = options.cwd;
     this.timeoutMs = options.timeoutMs ?? 180_000;
+    this.explicitFenceNonce = options.fenceNonce?.trim() || undefined;
     this.customRunner = Boolean(options.runner);
     this.runner = options.runner ?? (req => defaultRunProcess({ ...req, provider: this.provider, timeoutMs: this.timeoutMs }));
   }
@@ -484,12 +509,13 @@ export class CliModel implements LanguageModel {
       cwd: this.cwd,
       timeoutMs: this.timeoutMs,
       reasoningEffort: effort,
+      ...(this.explicitFenceNonce ? { fenceNonce: this.explicitFenceNonce } : {}),
       ...(this.customRunner ? { runner: this.runner } : {}),
     });
   }
 
-  private buildCommand(messages: ChatMessage[], tools: ToolSpec[]): { args: string[]; stdin: string } {
-    const { system, prompt } = buildCliPrompt(messages, tools);
+  private buildCommand(messages: ChatMessage[], tools: ToolSpec[], fenceNonce?: string): { args: string[]; stdin: string } {
+    const { system, prompt } = buildCliPrompt(messages, tools, fenceNonce);
 
     if (this.provider === 'claude-cli') {
       // Pass system instructions via stdin (never argv) to prevent ps disclosure and OS ARG_MAX / E2BIG failures.
@@ -533,7 +559,10 @@ export class CliModel implements LanguageModel {
   }
 
   async stream(messages: ChatMessage[], tools: ToolSpec[], options?: StreamOptions): Promise<AssistantTurn> {
-    const { args, stdin } = this.buildCommand(messages, tools);
+    // Generate a fresh cryptographic per-turn fence nonce on real CLI invocations so untrusted text cannot forge tool calls
+    const turnFenceNonce = this.explicitFenceNonce ?? (this.customRunner ? undefined : randomBytes(8).toString('hex'));
+    const activeFencePrefix = `\`\`\`${toolFenceTag(turnFenceNonce)}`;
+    const { args, stdin } = this.buildCommand(messages, tools, turnFenceNonce);
     let streamedText = '';
     let finalText = '';
     let usage: TokenUsage | undefined;
@@ -546,7 +575,7 @@ export class CliModel implements LanguageModel {
       if (parsed.delta) {
         sawStructuredJson = true;
         streamedText += parsed.delta;
-        if (!streamedText.includes('```grantbound_tool_call')) {
+        if (!streamedText.includes(activeFencePrefix)) {
           options?.onTextDelta?.(parsed.delta);
         }
       }
@@ -559,11 +588,11 @@ export class CliModel implements LanguageModel {
       }
     };
 
-    // Isolate real Codex CLI executions into an empty scratch directory so native reads cannot bypass Grantbound
+    // Isolate real CLI executions (both claude-cli and codex-cli) into an empty scratch directory so native reads or project hooks cannot bypass Grantbound
     let isolatedDir: string | undefined;
     let effectiveCwd = this.cwd;
-    if (this.provider === 'codex-cli' && !this.customRunner) {
-      isolatedDir = mkdtempSync(join(tmpdir(), 'gb-codex-iso-'));
+    if (!this.customRunner) {
+      isolatedDir = mkdtempSync(join(tmpdir(), `gb-${this.provider}-iso-`));
       effectiveCwd = isolatedDir;
     }
 
@@ -589,7 +618,7 @@ export class CliModel implements LanguageModel {
     }
 
     const rawText = finalText || streamedText || (!sawStructuredJson ? res.stdout.trim() : '');
-    const { text, toolCalls } = parseCliToolCalls(rawText, tools);
+    const { text, toolCalls } = parseCliToolCalls(rawText, tools, turnFenceNonce);
     if (!streamedText && text) {
       options?.onTextDelta?.(text);
     }

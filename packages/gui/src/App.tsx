@@ -2635,15 +2635,25 @@ export function App() {
 
   // Settings, Models, Secrets, Vars
   const handleUpdateSettings = async (patch: Parameters<typeof SettingsPage>[0]['onUpdateSettings'] extends (p: infer P) => Promise<void> ? P : never) => {
+    const prevDefaultMode = settings?.defaultMode ?? health?.mode ?? 'ask';
     const updated = await apiJson<StudioSettingsDto>('/api/config', {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(patch),
     });
     setSettings(updated);
-    if (updated.defaultMode && !activeSessionRef.current) {
+    if (updated.defaultMode) {
       setDraftMode(updated.defaultMode);
-      setChatMode(updated.defaultMode);
+      if (!activeSessionRef.current) {
+        setChatMode(updated.defaultMode);
+      } else if (patch.approvalMode && chatMode === prevDefaultMode) {
+        setChatMode(updated.defaultMode);
+        await apiJson(`/api/sessions/${encodeURIComponent(activeSessionRef.current)}`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ approvalMode: updated.defaultMode }),
+        }).catch(() => {});
+      }
     }
     if (patch.approvalMode) await refreshPoliciesSlice();
   };

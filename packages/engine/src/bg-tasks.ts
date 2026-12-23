@@ -3,10 +3,28 @@ import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { resolve } from 'node:path';
 import { defineCapability, type Capability, type Grantbound } from '@grantbound/core';
-import { scrubEnv } from './sandbox.js';
+import { HARNESS_DIR } from './constants.js';
+import {
+  buildBwrapArgs,
+  buildSeatbeltProfile,
+  createStreamingRedactor,
+  detectOsSandbox,
+  scrubEnv,
+  type OsSandboxKind,
+} from './sandbox.js';
+import { BLOCKED_VAR_NAMES, redactSecretPatterns } from './secrets.js';
 import type { Workspace } from './workspace.js';
 
 export const DEFAULT_BG_OUTPUT_MAX_BYTES = 64 * 1024; // 64 KiB ring buffer
+export const MAX_CONCURRENT_BG_TASKS = 16;
+
+const BG_HARNESS_SHELL_PATH_RE = /(?:^|[\s'"`=:/\\])\.harness(?:[/\\]|$|[\s'"`;|&)])|\bgrantbound\.db(?:-wal|-shm)?\b/i;
+
+function assertNoHarnessAccessInBgCommand(command: string): void {
+  if (BG_HARNESS_SHELL_PATH_RE.test(command)) {
+    throw new Error('HARNESS_SHELL_ACCESS_FORBIDDEN: background commands cannot read or modify .harness/ or grantbound.db');
+  }
+}
 
 export type BackgroundTaskStatus = 'running' | 'exited' | 'stopped' | 'failed';
 
@@ -17,6 +35,8 @@ export interface BackgroundTaskStartOptions {
   env?: Record<string, string>;
   redact?: (text: string) => string;
   maxOutputBytes?: number;
+  osSandbox?: 'auto' | 'strict' | 'off';
+  allowNetwork?: boolean;
 }
 
 export interface BackgroundTaskRecord {
@@ -50,6 +70,9 @@ export interface BackgroundTaskManagerOptions {
   defaultCwd?: string;
   redact?: (text: string) => string;
   maxOutputBytes?: number;
+  osSandbox?: 'auto' | 'strict' | 'off';
+  allowNetwork?: boolean;
+  maxTasks?: number;
 }
 
 interface InternalTaskState {
@@ -160,7 +183,7 @@ function num(input: Record<string, unknown>, key: string): number | undefined {
 
 /**
  * Manages long-running background shell tasks (dev servers, watchers, test suites)
- * with Grantbound env scrubbing, secret redaction, 64KB ring-buffered output,
+ * with Grantbound OS sandboxing, env scrubbing, secret redaction, 64KB ring-buffered output,
  * automatic `localhost:<port>` URL detection, and EventEmitter notifications.
  */
 export class BackgroundTaskManager extends EventEmitter {
@@ -168,26 +191,61 @@ export class BackgroundTaskManager extends EventEmitter {
   private readonly defaultCwd: string;
   private readonly defaultRedact?: (text: string) => string;
   private readonly defaultMaxOutputBytes: number;
+  private readonly defaultOsSandbox: 'auto' | 'strict' | 'off';
+  private readonly defaultAllowNetwork: boolean;
+  private readonly maxTasks: number;
 
   constructor(options: BackgroundTaskManagerOptions = {}) {
     super();
     this.defaultCwd = resolve(options.defaultCwd ?? process.cwd());
     this.defaultRedact = options.redact;
     this.defaultMaxOutputBytes = Math.max(1024, options.maxOutputBytes ?? DEFAULT_BG_OUTPUT_MAX_BYTES);
+    this.defaultOsSandbox = options.osSandbox ?? 'auto';
+    this.defaultAllowNetwork = options.allowNetwork ?? false;
+    this.maxTasks = Math.max(1, options.maxTasks ?? MAX_CONCURRENT_BG_TASKS);
   }
 
   start(opts: BackgroundTaskStartOptions): BackgroundTaskRecord {
     const command = opts.command?.trim();
     if (!command) throw new Error('BG_COMMAND_REQUIRED');
+    assertNoHarnessAccessInBgCommand(command);
+
+    const runningCount = [...this.tasks.values()].filter(t => t.record.status === 'running').length;
+    if (runningCount >= this.maxTasks) {
+      throw new Error(`BG_MAX_CONCURRENT_TASKS:${this.maxTasks}`);
+    }
 
     const id = `bg_${randomUUID().slice(0, 8)}`;
     const cwd = resolve(opts.cwd ?? this.defaultCwd);
     const label = opts.label?.trim() || command.slice(0, 60);
     const maxBytes = Math.max(1024, opts.maxOutputBytes ?? this.defaultMaxOutputBytes);
-    const redact = opts.redact ?? this.defaultRedact;
+    const redactFn = opts.redact ?? this.defaultRedact;
+    const osSandbox = opts.osSandbox ?? this.defaultOsSandbox;
+    const allowNetwork = opts.allowNetwork ?? this.defaultAllowNetwork;
 
-    const env = { ...scrubProcessEnv(process.env), ...(opts.env ?? {}) };
-    const child = spawn('bash', ['--noprofile', '--norc', '-c', command], {
+    const env: Record<string, string> = { ...scrubProcessEnv(process.env) };
+    for (const [k, v] of Object.entries(opts.env ?? {})) {
+      if (BLOCKED_VAR_NAMES.has(k) || k.startsWith('BASH_FUNC_')) continue;
+      env[k] = v;
+    }
+
+    const sandbox: OsSandboxKind = osSandbox === 'off' ? 'none' : detectOsSandbox();
+    if (osSandbox === 'strict' && sandbox === 'none') {
+      throw new Error('OS_SANDBOX_UNAVAILABLE: osSandbox="strict" requires bwrap (Linux) or sandbox-exec (macOS)');
+    }
+    const targetBin = 'bash';
+    const targetArgs = ['--noprofile', '--norc', '-c', command];
+    let bin = targetBin;
+    let args = targetArgs;
+    if (sandbox === 'bwrap') {
+      bin = 'bwrap';
+      args = buildBwrapArgs(cwd, targetBin, targetArgs, allowNetwork);
+    } else if (sandbox === 'sandbox-exec') {
+      bin = 'sandbox-exec';
+      args = ['-p', buildSeatbeltProfile(cwd, allowNetwork), targetBin, ...targetArgs];
+    }
+
+    const child = spawn(bin, args, {
       cwd,
       env,
       detached: process.platform !== 'win32',
@@ -230,10 +288,12 @@ export class BackgroundTaskManager extends EventEmitter {
 
     this.tasks.set(id, state);
 
-    const appendOutput = (stream: 'stdout' | 'stderr', rawChunk: Buffer | string) => {
-      const rawText = typeof rawChunk === 'string' ? rawChunk : rawChunk.toString('utf8');
-      if (!rawText) return;
-      const text = redact ? redact(rawText) : rawText;
+    const scrub = (s: string) => (redactFn ? redactSecretPatterns(redactFn(s)) : redactSecretPatterns(s));
+    const stdoutRedactor = createStreamingRedactor(scrub, 128);
+    const stderrRedactor = createStreamingRedactor(scrub, 128);
+
+    const emitRedactedChunk = (stream: 'stdout' | 'stderr', text: string) => {
+      if (!text) return;
       const chunkBuf = Buffer.from(text, 'utf8');
       state.totalBytes += chunkBuf.byteLength;
 
@@ -267,12 +327,39 @@ export class BackgroundTaskManager extends EventEmitter {
         state.record.ports = [...state.portSet];
       }
 
+      // Re-redact the sliding tail of the ring buffer to prevent any split-chunk secret residue
+      const currentStr = state.buffer.toString('utf8');
+      const reScrubbed = scrub(currentStr);
+      if (reScrubbed !== currentStr) {
+        state.buffer = Buffer.from(reScrubbed, 'utf8');
+        state.record.outputBytes = state.buffer.byteLength;
+      }
+
       this.emit('update', {
         task: this.snapshot(state),
         stream,
         chunk: text,
         ...(newUrls.length > 0 ? { newUrls } : {}),
       });
+    };
+
+    const appendOutput = (stream: 'stdout' | 'stderr', rawChunk: Buffer | string) => {
+      const rawText = typeof rawChunk === 'string' ? rawChunk : rawChunk.toString('utf8');
+      if (!rawText) return;
+      const streamRedactor = stream === 'stdout' ? stdoutRedactor : stderrRedactor;
+      const flushed = streamRedactor.push(rawText);
+      if (flushed) emitRedactedChunk(stream, flushed);
+      // Flush complete lines immediately so interactive/dev-server output and localhost URLs appear promptly
+      if (rawText.includes('\n')) {
+        const lineFlushed = streamRedactor.flush();
+        if (lineFlushed) emitRedactedChunk(stream, lineFlushed);
+      }
+    };
+    const flushPendingOutput = () => {
+      const sOut = stdoutRedactor.flush();
+      if (sOut) emitRedactedChunk('stdout', sOut);
+      const sErr = stderrRedactor.flush();
+      if (sErr) emitRedactedChunk('stderr', sErr);
     };
 
     child.stdout?.on('data', (chunk: Buffer | string) => appendOutput('stdout', chunk));
@@ -282,8 +369,10 @@ export class BackgroundTaskManager extends EventEmitter {
     const finalize = (code: number | null, signal: NodeJS.Signals | null, errMessage?: string) => {
       if (settled) return;
       settled = true;
+      flushPendingOutput();
       if (errMessage) {
         appendOutput('stderr', `\n[spawn error] ${errMessage}\n`);
+        flushPendingOutput();
       }
       state.record.exitCode = code;
       state.record.signal = signal;
@@ -433,10 +522,19 @@ export function registerBackgroundTaskCapabilities(
         const rec = asRecord(input);
         const command = str(rec, 'command');
         const label = str(rec, 'label') || undefined;
-        const rawCwd = str(rec, 'cwd');
-        const cwd = rawCwd
-          ? (workspace ? workspace.resolvePath(rawCwd) : resolve(rawCwd))
-          : workspace?.root;
+        const rawCwd = str(rec, 'cwd').trim();
+        let cwd: string | undefined = workspace?.root;
+        if (rawCwd) {
+          if (workspace) {
+            const normSegs = rawCwd.replace(/\\/g, '/').split('/').filter(Boolean);
+            if (normSegs.some(seg => seg.toLowerCase() === HARNESS_DIR.toLowerCase())) {
+              throw new Error('HARNESS_CWD_FORBIDDEN: background tasks cannot run inside .harness/');
+            }
+            cwd = await workspace.resolveExisting(rawCwd);
+          } else {
+            cwd = resolve(rawCwd);
+          }
+        }
         const task = manager.start({ command, label, cwd });
         return { task };
       },

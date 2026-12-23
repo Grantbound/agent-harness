@@ -5,7 +5,7 @@ import { existsSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import type { Writable } from 'node:stream';
 import { scrubEnv } from './sandbox.js';
-import { BLOCKED_VAR_NAMES, type SecretManager } from './secrets.js';
+import { BLOCKED_VAR_NAMES, redactSecretPatterns, type SecretManager } from './secrets.js';
 import { isSensitiveHostPath, type Workspace } from './workspace.js';
 
 export const DEFAULT_TERMINAL_BUFFER_BYTES = 128 * 1024;
@@ -241,15 +241,55 @@ export function detectPtyBackend(): PtyBackendKind {
   return cachedBackend;
 }
 
+const ALLOWED_SHELL_BASENAMES = new Set<string>([
+  'bash',
+  'sh',
+  'zsh',
+  'dash',
+  'fish',
+  'ksh',
+  'ash',
+  'csh',
+  'tcsh',
+  'bash.exe',
+  'sh.exe',
+  'cmd',
+  'cmd.exe',
+  'powershell',
+  'powershell.exe',
+  'pwsh',
+  'pwsh.exe',
+]);
+
+const MAX_CONCURRENT_TERMINALS = 16;
+
+function validateShellBinary(candidate: string): string {
+  const trimmed = candidate.trim();
+  if (!trimmed || /[\x00-\x1f\x7f;&|`$<>'"\s]/.test(trimmed)) {
+    throw new Error(`TERMINAL_SHELL_FORBIDDEN:${trimmed}`);
+  }
+  const base = trimmed.replace(/^.*[/\\]/, '').toLowerCase();
+  if (!ALLOWED_SHELL_BASENAMES.has(base)) {
+    throw new Error(`TERMINAL_SHELL_FORBIDDEN:${trimmed} (only standard interactive shells are allowed)`);
+  }
+  return trimmed;
+}
+
 function resolveDefaultShell(preferred?: string): string {
-  if (preferred?.trim()) return preferred.trim();
+  if (preferred?.trim()) return validateShellBinary(preferred);
   if (process.platform === 'win32') {
     const bashProbe = spawnSync('bash', ['--version'], { stdio: 'ignore', timeout: 2000 });
     if (bashProbe.status === 0) return 'bash';
-    return process.env.COMSPEC?.trim() || 'cmd.exe';
+    return validateShellBinary(process.env.COMSPEC?.trim() || 'cmd.exe');
   }
   const envShell = process.env.SHELL?.trim();
-  if (envShell && existsSync(envShell)) return envShell;
+  if (envShell && existsSync(envShell)) {
+    try {
+      return validateShellBinary(envShell);
+    } catch {
+      /* fall back to standard shell */
+    }
+  }
   if (existsSync('/bin/bash')) return '/bin/bash';
   return '/bin/sh';
 }
@@ -368,6 +408,10 @@ export class TerminalSessionManager extends EventEmitter {
   }
 
   create(opts: CreateTerminalOptions = {}): TerminalSession {
+    const runningCount = [...this.sessions.values()].filter(s => s.status === 'running').length;
+    if (runningCount >= MAX_CONCURRENT_TERMINALS) {
+      throw new Error(`TERMINAL_MAX_CONCURRENT:${MAX_CONCURRENT_TERMINALS}`);
+    }
     const cwd = this.validateCwd(opts.cwd);
     const id = opts.id?.trim() || randomUUID();
     if (this.sessions.has(id)) {
@@ -388,7 +432,7 @@ export class TerminalSessionManager extends EventEmitter {
       LINES: String(rows),
     };
     for (const [k, v] of Object.entries(opts.env ?? {})) {
-      if (BLOCKED_VAR_NAMES.has(k)) continue;
+      if (BLOCKED_VAR_NAMES.has(k) || k.startsWith('BASH_FUNC_')) continue;
       env[k] = v;
     }
 
@@ -405,6 +449,7 @@ export class TerminalSessionManager extends EventEmitter {
       const ctrl = child.stdio[3];
       resizeStream = ctrl && 'write' in ctrl ? (ctrl as Writable) : null;
     } else if (backend === 'script') {
+      // shell has passed validateShellBinary (strict allowlist with zero metacharacters/whitespace)
       const scriptArgs = process.platform === 'darwin'
         ? ['-q', '/dev/null', shell, '-i']
         : ['-qefc', `${shell} -i`, '/dev/null'];
@@ -429,7 +474,8 @@ export class TerminalSessionManager extends EventEmitter {
       /* ignore async EPIPE when terminal exits mid-write */
     });
 
-    const redactor = this.secrets ? this.secrets.createRedactor() : undefined;
+    const redactDynamic = (text: string): string =>
+      this.secrets ? this.secrets.redactText(text) : redactSecretPatterns(text);
     let resolveExit!: () => void;
     const exitPromise = new Promise<void>(r => {
       resolveExit = r;
@@ -452,12 +498,25 @@ export class TerminalSessionManager extends EventEmitter {
     };
     this.sessions.set(id, internal);
 
+    let overlapTail = '';
     const handleOutput = (chunk: Buffer | string) => {
       const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
       if (!text) return;
-      const safeText = redactor ? redactor.redact(text) : text;
+      const combined = overlapTail + text;
+      const redactedCombined = redactDynamic(combined);
+      let safeText: string;
+      if (redactedCombined.startsWith(overlapTail)) {
+        safeText = redactedCombined.slice(overlapTail.length);
+      } else {
+        // A secret spanned the chunk boundary; emit the redacted delta and scrub the stored ring buffer
+        safeText = redactDynamic(text);
+      }
+      overlapTail = redactedCombined.slice(-256);
       const chunkBuf = Buffer.from(safeText, 'utf8');
-      internal.rawBuffer = trimRingBuffer(Buffer.concat([internal.rawBuffer, chunkBuf]), this.maxBufferBytes);
+      const nextBuf = trimRingBuffer(Buffer.concat([internal.rawBuffer, chunkBuf]), this.maxBufferBytes);
+      const bufStr = nextBuf.toString('utf8');
+      const scrubbedBuf = redactDynamic(bufStr);
+      internal.rawBuffer = scrubbedBuf === bufStr ? nextBuf : Buffer.from(scrubbedBuf, 'utf8');
       this.emit('data', { id, data: safeText } satisfies TerminalDataEvent);
     };
 

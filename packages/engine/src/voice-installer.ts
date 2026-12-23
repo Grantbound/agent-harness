@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { createWriteStream, existsSync, statSync } from 'node:fs';
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -54,6 +55,8 @@ export interface VoiceModelDefinition {
   appleSiliconOnly?: boolean;
   /** Direct GGML download URL for whisper.cpp models */
   downloadUrl?: string;
+  /** Optional expected SHA-256 hex digest for direct downloads. */
+  sha256?: string;
   /** Target filename inside voiceModelsDir() */
   modelFilename?: string;
   /** HuggingFace / model identifier for Python runtimes */
@@ -470,9 +473,7 @@ function assertSafeModelDownloadUrl(rawUrl: string): URL {
   const allowed =
     host === 'huggingface.co'
     || host.endsWith('.huggingface.co')
-    || host.endsWith('.hf.co')
-    || host.endsWith('.cloudfront.net')
-    || host.endsWith('.r2.cloudflarestorage.com');
+    || host.endsWith('.hf.co');
   if (!allowed) {
     throw new Error(`Refusing model download from untrusted host: ${host}`);
   }
@@ -486,6 +487,7 @@ async function downloadFileWithProgress(
     fetchFn: typeof fetch;
     signal?: AbortSignal;
     maxBytes?: number;
+    expectedSha256?: string;
     onChunk: (downloadedBytes: number, totalBytes?: number) => void;
   },
 ): Promise<number> {
@@ -520,6 +522,7 @@ async function downloadFileWithProgress(
   }
   const reader = res.body.getReader();
   const out = createWriteStream(tmpPath);
+  const sha256 = options.expectedSha256 ? createHash('sha256') : undefined;
   let streamError: Error | null = null;
   out.on('error', err => {
     streamError = err;
@@ -572,7 +575,9 @@ async function downloadFileWithProgress(
         if (downloaded > maxBytes) {
           throw new Error(`Model download exceeded maximum allowed size (${maxBytes} bytes)`);
         }
-        if (!out.write(Buffer.from(value))) {
+        const chunkBuf = Buffer.from(value);
+        sha256?.update(chunkBuf);
+        if (!out.write(chunkBuf)) {
           await waitForDrain();
         }
         options.onChunk(downloaded, Number.isFinite(totalBytes) && totalBytes! > 0 ? totalBytes : undefined);
@@ -596,6 +601,12 @@ async function downloadFileWithProgress(
       out.once('error', onErr);
       out.end();
     });
+    if (sha256 && options.expectedSha256) {
+      const actual = sha256.digest('hex').toLowerCase();
+      if (actual !== options.expectedSha256.trim().toLowerCase()) {
+        throw new Error(`Model download SHA-256 checksum mismatch (expected ${options.expectedSha256}, got ${actual})`);
+      }
+    }
     await rename(tmpPath, destPath);
     return downloaded;
   } catch (err) {
@@ -685,6 +696,7 @@ export async function installVoiceModel(
         await downloadFileWithProgress(def.downloadUrl!, destPath, {
           fetchFn: fetchImpl,
           signal,
+          expectedSha256: def.sha256,
           onChunk: (downloaded, total) => {
             const pct = total ? 20 + Math.round((downloaded / total) * 75) : 50;
             const detail = total
