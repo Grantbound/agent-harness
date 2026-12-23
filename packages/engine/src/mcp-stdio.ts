@@ -417,7 +417,7 @@ export class StdioMcpClient {
         {
           protocolVersion: '2024-11-05',
           capabilities: {},
-          clientInfo: { name: 'grantbound-agent-harness', version: '1.5.1' },
+          clientInfo: { name: 'grantbound-agent-harness', version: '1.5.2' },
         },
         this.initTimeoutMs,
       );

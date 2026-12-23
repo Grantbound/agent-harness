@@ -17,6 +17,7 @@ import {
 export interface TerminalSessionDto {
   id: string;
   title: string;
+  kind?: string;
   cwd: string;
   cols?: number;
   rows?: number;
@@ -870,6 +871,14 @@ export function TerminalPane({
                     >
                       {term.title || 'Terminal'}
                     </span>
+                    {term.kind && term.kind !== 'shell' && (
+                      <span
+                        className="badge info"
+                        style={{ fontSize: 10, padding: '1px 5px', flexShrink: 0 }}
+                      >
+                        {term.kind}
+                      </span>
+                    )}
                     <button
                       type="button"
                       className="mini-icon-btn danger"

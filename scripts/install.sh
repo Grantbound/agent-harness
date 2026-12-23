@@ -4,7 +4,7 @@ set -eu
 REPO="${GRANTBOUND_REPO:-Grantbound/agent-harness}"
 BIN_DIR="${GRANTBOUND_INSTALL_DIR:-$HOME/.local/bin}"
 SHARE_DIR="${GRANTBOUND_HOME:-$HOME/.local/share/grantbound}"
-VERSION="${GRANTBOUND_VERSION:-1.5.1}"
+VERSION="${GRANTBOUND_VERSION:-1.5.2}"
 SITE_BASE="${GRANTBOUND_SITE_URL:-https://grantbound.com}"
 FORCE_BUNDLE="${GRANTBOUND_FORCE_BUNDLE:-0}"
 

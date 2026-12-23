@@ -105,8 +105,10 @@ export function createDefaultHooks(options: DefaultHooksOptions): LifecycleHooks
         ? (input as Record<string, unknown>)
         : {};
 
-      if (call.name === 'workspace.bash' || call.name === 'workspace.bg_start') {
-        const cmd = String(inputObj.command ?? '');
+      if (call.name === 'workspace.bash' || call.name === 'workspace.bg_start' || call.name === 'workspace.terminal_write') {
+        const cmd = call.name === 'workspace.terminal_write'
+          ? String(inputObj.input ?? '')
+          : String(inputObj.command ?? '');
         for (const pat of blocked) {
           if (pat.test(cmd)) {
             return { allow: false, reason: `Matched blocked command pattern: ${pat.source}` };

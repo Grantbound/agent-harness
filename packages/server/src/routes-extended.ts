@@ -1277,6 +1277,7 @@ export async function handleExtendedRoutes(ctx: ExtendedRouteContext): Promise<b
         const terminal = controller.createTerminal({
           id: typeof body.id === 'string' && body.id.trim() ? body.id.trim() : undefined,
           title: typeof body.title === 'string' ? body.title : undefined,
+          kind: typeof body.kind === 'string' && body.kind.trim() ? (body.kind.trim() as any) : undefined,
           cwd: cwdCheck.cwd,
           cols: typeof body.cols === 'number' && Number.isInteger(body.cols) ? body.cols : undefined,
           rows: typeof body.rows === 'number' && Number.isInteger(body.rows) ? body.rows : undefined,

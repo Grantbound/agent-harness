@@ -415,3 +415,65 @@ test('SRV-MODE-1: mid-run mode switch auto-resolves non-tainted pending approval
   }
 });
 
+test('SRV-TERM-1: agent persistent terminal/REPL tools share Studio TerminalSessionManager and emit terminal_created, terminal_data, and terminal_closed events', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'gb-srv-term-'));
+  try {
+    const ctrl = await HarnessSessionController.create({
+      workspaceDir: root,
+      approvalMode: 'turbo',
+      startScheduler: false,
+    });
+    const events: Array<{ type: string; id?: string; terminalId?: string }> = [];
+    const unsub = ctrl.subscribe(ev => {
+      if (ev.type === 'terminal_created') events.push({ type: ev.type, terminalId: ev.terminal.id });
+      else if (ev.type === 'terminal_data' || ev.type === 'terminal_closed' || ev.type === 'terminal_exit') {
+        events.push({ type: ev.type, id: ev.id });
+      }
+    });
+    try {
+      const openRes = await ctrl.grantbound.executeWithResult({
+        subject: ctrl.coder,
+        capability: 'workspace.terminal_open',
+        input: { kind: 'python', title: 'Agent Py REPL', waitMs: 1000 },
+        context: { purpose: 'coding', channel: 'gui', workspace: root, sessionId: 's-term' },
+      });
+      assert.equal(openRes.receipt.status, 'succeeded');
+      const termId = (openRes.result as { id: string }).id;
+      assert.ok(ctrl.listTerminals().some(t => t.id === termId && t.kind === 'python'));
+      assert.ok(events.some(e => e.type === 'terminal_created' && e.terminalId === termId));
+
+      await ctrl.grantbound.executeWithResult({
+        subject: ctrl.coder,
+        capability: 'workspace.terminal_write',
+        input: { id: termId, input: 'studio_x = 123', waitMs: 2000, idleMs: 200 },
+        context: { purpose: 'coding', channel: 'gui', workspace: root, sessionId: 's-term' },
+      });
+      const write2 = await ctrl.grantbound.executeWithResult({
+        subject: ctrl.coder,
+        capability: 'workspace.terminal_write',
+        input: { id: termId, input: 'print("STUDIO=" + str(studio_x + 1))', waitMs: 2500, idleMs: 250 },
+        context: { purpose: 'coding', channel: 'gui', workspace: root, sessionId: 's-term' },
+      });
+      assert.equal(write2.receipt.status, 'succeeded');
+      assert.match((write2.result as { output: string }).output, /STUDIO=124/);
+      assert.ok(events.some(e => e.type === 'terminal_data' && e.id === termId));
+
+      const closeRes = await ctrl.grantbound.executeWithResult({
+        subject: ctrl.coder,
+        capability: 'workspace.terminal_close',
+        input: { id: termId },
+        context: { purpose: 'coding', channel: 'gui', workspace: root, sessionId: 's-term' },
+      });
+      assert.equal(closeRes.receipt.status, 'succeeded');
+      assert.equal(ctrl.listTerminals().some(t => t.id === termId), false);
+      assert.ok(events.some(e => e.type === 'terminal_closed' && e.id === termId));
+    } finally {
+      unsub();
+      ctrl.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+

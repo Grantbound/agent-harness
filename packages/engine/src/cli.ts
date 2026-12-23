@@ -11,8 +11,10 @@ import { ensureHarnessLayout, loadHarnessState } from './harness-state.js';
 import { runAgentLoop } from './loop.js';
 import { createModel, resolveModelConfig, stripReasoning } from './provider.js';
 import { runNamedSubagent } from './run-subagent.js';
+import { SecretManager } from './secrets.js';
 import { SessionLog } from './session.js';
 import { createSubagent, listSubagents, loadSubagent } from './subagent.js';
+import { TerminalSessionManager } from './terminal-pty.js';
 import { Workspace } from './workspace.js';
 
 interface CliOptions {
@@ -266,11 +268,15 @@ export async function runCli(argv: string[], write: (text: string) => void = tex
   await ensureHarnessLayout(workspace);
   const store = openGrantboundStore(workspace);
   await store.ready;
+  const secrets = new SecretManager(workspace.root);
+  const terminals = new TerminalSessionManager(workspace, { secrets });
   let activeCup: ReturnType<typeof createHarnessCup>['grantbound'] | undefined;
   try {
     const { grantbound, coder, runtime } = createHarnessCup(workspace, {
       receipts: store.receiptSink,
       store,
+      secrets,
+      terminals,
       osSandbox,
     });
     activeCup = grantbound;
@@ -333,7 +339,7 @@ export async function runCli(argv: string[], write: (text: string) => void = tex
     const atifWriter = atifPath
       ? new AtifTrajectoryWriter(atifPath, {
           sessionId,
-          version: process.env.GRANTBOUND_CLI_VERSION ?? '1.5.1',
+          version: process.env.GRANTBOUND_CLI_VERSION ?? '1.5.2',
           modelName: resolvedConfig?.model,
         })
       : undefined;
@@ -388,6 +394,7 @@ export async function runCli(argv: string[], write: (text: string) => void = tex
     write(`${stripReasoning(result.text)}\n\n[stop=${result.stopReason} turns=${result.turns}${usageStr} session=${result.sessionId}]\n`);
     return 0;
   } finally {
+    await terminals.killAll().catch(() => {});
     await activeCup?.flushPersistence().catch(() => {});
     store.close();
   }
@@ -463,11 +470,15 @@ async function runSubagentCommand(
       ?? (envOsSandbox === 'auto' || envOsSandbox === 'strict' || envOsSandbox === 'off' ? envOsSandbox : 'auto');
     const store = openGrantboundStore(workspace);
     await store.ready;
+    const secrets = new SecretManager(workspace.root);
+    const terminals = new TerminalSessionManager(workspace, { secrets });
     let activeCup: ReturnType<typeof createHarnessCup>['grantbound'] | undefined;
     try {
       const { grantbound, runtime } = createHarnessCup(workspace, {
         receipts: store.receiptSink,
         store,
+        secrets,
+        terminals,
         osSandbox,
       });
       activeCup = grantbound;
@@ -487,6 +498,7 @@ async function runSubagentCommand(
       write(`${stripReasoning(result.text)}\n\n[stop=${result.stopReason} turns=${result.turns} session=${result.sessionId}]\n`);
       return 0;
     } finally {
+      await terminals.killAll().catch(() => {});
       await activeCup?.flushPersistence().catch(() => {});
       store.close();
     }

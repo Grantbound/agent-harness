@@ -368,8 +368,10 @@ export type HarnessStreamEvent =
       exitCode?: number | null;
       signal?: NodeJS.Signals | null;
     }
+  | { type: 'terminal_created'; terminal: TerminalSession }
   | { type: 'terminal_data'; id: string; data: string }
   | { type: 'terminal_exit'; id: string; exitCode: number | null; signal: NodeJS.Signals | null }
+  | { type: 'terminal_closed'; id: string }
   | { type: 'plan_updated'; sessionId: string; plan: SessionPlan }
   | { type: 'steps_updated'; sessionId: string; steps: SessionStepsState }
   | { type: 'run_finished'; sessionId: string; result: StreamLoopResult; modelId?: string; modelLabel?: string; thinkingLevel?: ThinkingLevel }
@@ -520,7 +522,14 @@ export interface ControllerOptions {
 
 const VALID_MODES: readonly ApprovalMode[] = APPROVAL_MODES;
 const CONNECTOR_NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
-const PROTECTED_UI_ACTION_CAPABILITIES = new Set(['workspace.bash', 'workspace.exec', 'harness.subagent.create', 'harness.subagent.run']);
+const PROTECTED_UI_ACTION_CAPABILITIES = new Set([
+  'workspace.bash',
+  'workspace.exec',
+  'workspace.terminal_open',
+  'workspace.terminal_write',
+  'harness.subagent.create',
+  'harness.subagent.run',
+]);
 const FORBIDDEN_SUBAGENT_CAPABILITIES = new Set([
   'harness.subagent.create',
   'harness.subagent.run',
@@ -569,6 +578,11 @@ const CAPABILITY_FRIENDLY_NAMES: Record<string, string> = {
   'workspace.bg_status': 'Background Task Status',
   'workspace.bg_output': 'Background Task Output',
   'workspace.bg_stop': 'Stop Background Task',
+  'workspace.terminal_open': 'Open Persistent Terminal / REPL',
+  'workspace.terminal_write': 'Write to Terminal / REPL',
+  'workspace.terminal_read': 'Read Terminal Output',
+  'workspace.terminal_list': 'List Persistent Terminals',
+  'workspace.terminal_close': 'Close Persistent Terminal',
   'browser.navigate': 'Browser Navigate',
   'browser.click': 'Browser Click',
   'browser.type': 'Browser Type',
@@ -1253,17 +1267,27 @@ export class HarnessSessionController {
       this.bgTasks.off('exit', onBgExit);
     });
 
+    const onTermCreated = (terminal: TerminalSession) => {
+      this.emit({ type: 'terminal_created', terminal });
+    };
     const onTermData = (ev: TerminalDataEvent) => {
       this.emit({ type: 'terminal_data', id: ev.id, data: ev.data });
     };
     const onTermExit = (ev: TerminalExitEvent) => {
       this.emit({ type: 'terminal_exit', id: ev.id, exitCode: ev.exitCode, signal: ev.signal });
     };
+    const onTermClosed = (ev: { id: string }) => {
+      this.emit({ type: 'terminal_closed', id: ev.id });
+    };
+    this.terminals.on('created', onTermCreated);
     this.terminals.on('data', onTermData);
     this.terminals.on('exit', onTermExit);
+    this.terminals.on('closed', onTermClosed);
     this.cleanupCallbacks.push(() => {
+      this.terminals.off('created', onTermCreated);
       this.terminals.off('data', onTermData);
       this.terminals.off('exit', onTermExit);
+      this.terminals.off('closed', onTermClosed);
     });
   }
 
@@ -1425,6 +1449,7 @@ export class HarnessSessionController {
       scheduler: automationScheduler,
       codeIntel,
       bgTasks,
+      terminals,
       swarmBoard,
       userSkillsDir,
       allowNetwork,
@@ -4460,7 +4485,7 @@ export class HarnessSessionController {
 
     const writer = new AtifTrajectoryWriter('', {
       sessionId,
-      version: '1.5.1',
+      version: '1.5.2',
       ...(detectedModelName ? { modelName: detectedModelName } : {}),
     });
 

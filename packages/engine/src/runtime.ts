@@ -21,6 +21,8 @@ export interface HarnessRuntime {
   osSandbox?: 'auto' | 'strict' | 'off';
   /** Active lifecycle hooks (e.g. blockedBashPatterns) propagated to subagents and evaluators. */
   hooks?: LifecycleHooks;
+  /** Optional blocked shell/terminal input patterns enforced by workspace.terminal_write. */
+  blockedBashPatterns?: Array<RegExp | string>;
   /** Canonical root paths of active isolated git worktrees authorized for subagent workspace resolution. */
   allowedWorktrees?: Set<string>;
   /** Whether the active workspace has been explicitly trusted by the user (gates hooks, stdio MCP, repo-local tsc, DB policies). */

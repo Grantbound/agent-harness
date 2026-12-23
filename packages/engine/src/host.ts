@@ -27,6 +27,7 @@ import {
   subagentStatusCapability,
 } from './subagent-tool.js';
 import { registerSwarmBoardCapabilities, SwarmBoard } from './swarm-board.js';
+import { registerTerminalCapabilities, TerminalSessionManager } from './terminal-pty.js';
 import { codingCapabilities, type SandboxRlimits } from './tools.js';
 import { webCapabilities } from './web-tools.js';
 import {
@@ -78,7 +79,7 @@ export interface CreateHarnessCupOptions {
   osSandbox?: 'auto' | 'strict' | 'off';
   checkpointOptions?: CheckpointManagerOptions;
   defaultSubagentBackground?: boolean;
-  /** When true, register all Wave 1 extended capability groups (git worktrees, browser, workflow, scheduler, code intel, bg tasks, skill resources, swarm board). */
+  /** When true, register all Wave 1 extended capability groups (git worktrees, browser, workflow, scheduler, code intel, bg tasks, persistent terminals/REPLs, skill resources, swarm board). */
   enableExtendedTools?: boolean;
   /** Optional browser session manager (passing this automatically registers browser.* capabilities). */
   browserManager?: BrowserSessionManager;
@@ -90,6 +91,8 @@ export interface CreateHarnessCupOptions {
   codeIntel?: WorkspaceCodeIntelligence;
   /** Optional background task manager (passing this automatically registers workspace.bg_* capabilities). */
   bgTasks?: BackgroundTaskManager;
+  /** Optional persistent PTY terminal & REPL manager (passing this automatically registers workspace.terminal_* capabilities). */
+  terminals?: TerminalSessionManager;
   /** Optional swarm board (passing this automatically registers harness.swarm.* capabilities). */
   swarmBoard?: SwarmBoard;
   /** Optional user-global skills directory (passing this automatically registers harness.skill.resource). */
@@ -216,6 +219,12 @@ export function createHarnessCup(
     });
     const bgCaps = registerBackgroundTaskCapabilities(grantbound, bgTasks, workspace);
     allCapabilityIds.push(...bgCaps.map(c => c.id));
+  }
+
+  if (enableExtended || opts.terminals) {
+    const terminals = opts.terminals ?? new TerminalSessionManager(workspace, { secrets });
+    const termCaps = registerTerminalCapabilities(grantbound, terminals, workspace, runtime);
+    allCapabilityIds.push(...termCaps.map(c => c.id));
   }
 
   if (enableExtended || opts.userSkillsDir !== undefined) {

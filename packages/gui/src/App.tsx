@@ -1419,6 +1419,15 @@ export function App() {
           setSessionStepsMap(prev => ({ ...prev, [msg.sessionId]: msg.steps as SessionStepsState }));
         } else if (msg.type === 'browser_update' && msg.state) {
           setBrowserState(msg.state as BrowserSessionStateDto);
+        } else if (msg.type === 'terminal_created' && msg.terminal && typeof (msg.terminal as TerminalSessionDto).id === 'string') {
+          const created = msg.terminal as TerminalSessionDto;
+          setTerminals(prev => (prev.some(t => t.id === created.id) ? prev : [...prev, created]));
+          if (typeof created.buffer === 'string' && created.buffer) {
+            setTerminalBuffers(prev => ({
+              ...prev,
+              [created.id]: prev[created.id] ? prev[created.id] : created.buffer!,
+            }));
+          }
         } else if (msg.type === 'terminal_data' && typeof msg.id === 'string' && typeof msg.data === 'string') {
           setTerminalBuffers(prev => {
             const combined = `${prev[msg.id] ?? ''}${msg.data}`;
@@ -1431,6 +1440,13 @@ export function App() {
           setTerminals(prev =>
             prev.map(t => (t.id === msg.id ? { ...t, status: 'exited', exitCode: msg.exitCode ?? null } : t)),
           );
+        } else if (msg.type === 'terminal_closed' && typeof msg.id === 'string') {
+          setTerminals(prev => prev.filter(t => t.id !== msg.id));
+          setTerminalBuffers(prev => {
+            const next = { ...prev };
+            delete next[msg.id];
+            return next;
+          });
         } else if (msg.type === 'bg_task_update' && msg.task) {
           const updatedTask = msg.task as BackgroundTaskDto;
           setBgTasks(prev => {
