@@ -1,16 +1,36 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { basename } from 'node:path';
 import { Box, Text, useApp, useInput } from 'ink';
 import type { AuthorizedView, Receipt } from '@grantbound/core';
 import {
+  APPROVAL_MODES,
+  compactMessagesRange,
+  computeContextFill,
+  estimateTokens,
+  estimateUsageCost,
+  getGitStatusDetailed,
+  getModelContextWindow,
+  isReadOnlyMode,
+  listWorktrees,
   normalizeThinkingLevel,
+  nowIso,
   stripReasoning,
   THINKING_LEVEL_LABELS,
   THINKING_LEVELS,
   type ApprovalMode,
   type ApprovalRequest,
+  type ChatMessage,
   type ConfiguredModelSummary,
+  type ContextFillResult,
+  type LoopUsage,
+  type MessageAttachment,
+  type PersistedSubagentRun,
   type ProviderKind,
+  type SessionEvent,
+  type SubagentApprovalRequest,
+  type SubagentRunRecord,
   type ThinkingLevel,
+  type ToolCall,
 } from '@grantbound/harness-engine';
 import type { HarnessSessionController } from '@grantbound/harness-server';
 import { inkAuthorizedViewRenderer } from './renderer.js';
@@ -23,6 +43,24 @@ interface FeedItem {
   text: string;
   meta?: string;
 }
+
+interface LiveUsageState {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  estimatedUsd: number;
+  contextFill: ContextFillResult | null;
+}
+
+const EMPTY_USAGE: LiveUsageState = {
+  inputTokens: 0,
+  outputTokens: 0,
+  cacheReadTokens: 0,
+  cacheCreationTokens: 0,
+  estimatedUsd: 0,
+  contextFill: null,
+};
 
 export interface TuiAppProps {
   controller: HarnessSessionController;
@@ -40,6 +78,170 @@ function formatMessageMeta(modelLabel?: string, thinking?: ThinkingLevel): strin
   if (modelLabel) parts.push(modelLabel);
   if (thinking && thinking !== 'default') parts.push(`think:${thinking}`);
   return parts.length > 0 ? parts.join(' · ') : undefined;
+}
+
+function formatCompactTokens(tokens: number): string {
+  const safe = Math.max(0, Math.round(tokens));
+  if (safe >= 1_000_000) return `${(safe / 1_000_000).toFixed(2)}M`;
+  if (safe >= 1_000) return `${(safe / 1_000).toFixed(1)}k`;
+  return String(safe);
+}
+
+function formatUsd(usd: number): string {
+  if (!Number.isFinite(usd) || usd <= 0) return '$0.00';
+  if (usd < 0.01) return `$${usd.toFixed(4)}`;
+  if (usd < 1) return `$${usd.toFixed(3)}`;
+  return `$${usd.toFixed(2)}`;
+}
+
+function getModeBadge(mode: ApprovalMode): {
+  label: string;
+  color: string;
+  backgroundColor?: string;
+  bold: boolean;
+  readOnly: boolean;
+} {
+  if (mode === 'plan') {
+    return { label: ' PLAN [RO] ', color: 'black', backgroundColor: 'cyan', bold: true, readOnly: true };
+  }
+  if (mode === 'explore') {
+    return { label: ' EXPLORE [RO] ', color: 'white', backgroundColor: 'blue', bold: true, readOnly: true };
+  }
+  if (mode === 'debug') {
+    return { label: ' DEBUG [RO] ', color: 'white', backgroundColor: 'magenta', bold: true, readOnly: true };
+  }
+  if (mode === 'turbo') {
+    return { label: 'mode=turbo', color: 'red', bold: true, readOnly: false };
+  }
+  if (mode === 'ask') {
+    return { label: 'mode=ask', color: 'yellow', bold: false, readOnly: false };
+  }
+  return { label: `mode=${mode}`, color: 'green', bold: false, readOnly: false };
+}
+
+function extractSubagentApprovalMeta(approval: ApprovalRequest): {
+  subagentName?: string;
+  subagentDisplayName?: string;
+  subagentRunId?: string;
+} {
+  const top = approval as Partial<SubagentApprovalRequest>;
+  const prev = approval.preview as Partial<SubagentApprovalRequest['preview']>;
+  const subagentName = typeof top.subagentName === 'string' && top.subagentName.trim()
+    ? top.subagentName.trim()
+    : typeof prev?.subagentName === 'string' && prev.subagentName.trim()
+      ? prev.subagentName.trim()
+      : undefined;
+  const subagentDisplayName = typeof top.subagentDisplayName === 'string' && top.subagentDisplayName.trim()
+    ? top.subagentDisplayName.trim()
+    : typeof prev?.subagentDisplayName === 'string' && prev.subagentDisplayName.trim()
+      ? prev.subagentDisplayName.trim()
+      : undefined;
+  const subagentRunId = typeof top.subagentRunId === 'string' && top.subagentRunId.trim()
+    ? top.subagentRunId.trim()
+    : typeof prev?.subagentRunId === 'string' && prev.subagentRunId.trim()
+      ? prev.subagentRunId.trim()
+      : undefined;
+  return {
+    ...(subagentName ? { subagentName } : {}),
+    ...(subagentDisplayName ? { subagentDisplayName } : {}),
+    ...(subagentRunId ? { subagentRunId } : {}),
+  };
+}
+
+function sessionEventsToChatMessages(events: unknown[]): ChatMessage[] {
+  const messages: ChatMessage[] = [];
+  for (const raw of events) {
+    if (!raw || typeof raw !== 'object') continue;
+    const ev = raw as {
+      kind?: string;
+      text?: string;
+      attachments?: MessageAttachment[];
+      name?: string;
+      observation?: string;
+      toolCalls?: ToolCall[];
+      toolCallId?: string;
+    };
+    if (ev.kind === 'user' && (ev.text || (ev.attachments && ev.attachments.length > 0))) {
+      const attSummary = ev.attachments && ev.attachments.length > 0
+        ? `\n[Attached files: ${ev.attachments.map(a => (a.workspacePath ? `${a.name} (${a.workspacePath})` : a.name)).join(', ')}]`
+        : '';
+      messages.push({ role: 'user', content: `${ev.text ?? ''}${attSummary}`.trim() });
+    } else if (ev.kind === 'assistant' && (ev.text || ev.toolCalls?.length)) {
+      messages.push({
+        role: 'assistant',
+        content: ev.text ?? '',
+        ...(ev.toolCalls?.length ? { toolCalls: ev.toolCalls } : {}),
+      });
+    } else if (ev.kind === 'tool' && ev.name) {
+      const snippet = String(ev.observation ?? '').replace(/\s+/g, ' ').trim().slice(0, 600);
+      messages.push({
+        role: 'tool',
+        content: `[prior tool ${ev.name}]: ${snippet}`,
+        ...(ev.toolCallId ? { toolCallId: ev.toolCallId } : {}),
+      });
+    }
+  }
+  return messages;
+}
+
+function chatMessagesToSessionEvents(
+  messages: ChatMessage[],
+  compactedCount: number,
+  afterTokens: number,
+  summary: string,
+): SessionEvent[] {
+  const at = nowIso();
+  const events: SessionEvent[] = [];
+  for (const msg of messages) {
+    if (msg.role === 'assistant') {
+      events.push({
+        kind: 'assistant',
+        at,
+        text: msg.content,
+        ...(msg.toolCalls?.length ? { toolCalls: msg.toolCalls } : {}),
+      });
+    } else if (msg.role === 'tool') {
+      events.push({
+        kind: 'tool',
+        at,
+        name: 'compacted_tool',
+        input: {},
+        observation: msg.content,
+        receiptId: 'compacted',
+        status: 'succeeded',
+        ...(msg.toolCallId ? { toolCallId: msg.toolCallId } : {}),
+      });
+    } else {
+      events.push({
+        kind: 'user',
+        at,
+        text: msg.content,
+      });
+    }
+  }
+  events.push({
+    kind: 'compaction',
+    at,
+    droppedCount: compactedCount,
+    estimatedTokens: afterTokens,
+    summary,
+  });
+  return events;
+}
+
+function formatSubagentStatus(status: string): string {
+  switch (status) {
+    case 'running':
+      return '● running';
+    case 'completed':
+      return '✓ completed';
+    case 'failed':
+      return '✗ failed';
+    case 'cancelled':
+      return '⊘ cancelled';
+    default:
+      return status;
+  }
 }
 
 function deriveApprovalScope(approval: ApprovalRequest): {
@@ -108,11 +310,88 @@ export function TuiApp({ controller, initialModelId, initialThinkingLevel }: Tui
   const [sessionId, setSessionId] = useState<string | undefined>(undefined);
   const sessionIdRef = useRef<string | undefined>(undefined);
   sessionIdRef.current = sessionId;
+  const [liveUsage, setLiveUsage] = useState<LiveUsageState>(EMPTY_USAGE);
+  const liveUsageRef = useRef<LiveUsageState>(EMPTY_USAGE);
+  liveUsageRef.current = liveUsage;
+  const [activeSubagentCount, setActiveSubagentCount] = useState<number>(
+    () => controller.listSubagentRuns().filter(r => r.status === 'running').length,
+  );
 
   const activeModel =
     models.find(m => m.id === selectedModelId)
     ?? models.find(m => m.isDefault)
     ?? models[0];
+  const activeModelName = activeModel?.model || activeModel?.id || '';
+  const activeModelNameRef = useRef(activeModelName);
+  activeModelNameRef.current = activeModelName;
+
+  const syncUsageTelemetry = useCallback(async (
+    targetSessionId?: string,
+    opts?: {
+      fallbackDelta?: LoopUsage;
+      fallbackEstimatedUsd?: number;
+      fallbackContextFill?: ContextFillResult;
+      modelOverride?: string;
+    },
+  ) => {
+    const modelName = opts?.modelOverride || activeModelNameRef.current;
+    const sid = targetSessionId ?? sessionIdRef.current;
+    const persisted = sid ? await controller.store.getSessionUsage(sid).catch(() => undefined) : undefined;
+
+    if (persisted && (persisted.inputTokens > 0 || persisted.outputTokens > 0 || persisted.cacheReadTokens > 0)) {
+      const effectiveModel = persisted.model || modelName;
+      const cost = estimateUsageCost(effectiveModel, {
+        inputTokens: persisted.inputTokens,
+        outputTokens: persisted.outputTokens,
+        cacheReadTokens: persisted.cacheReadTokens,
+        cacheCreationTokens: persisted.cacheCreationTokens,
+      });
+      const estimatedUsd = persisted.estimatedUsd > 0 ? persisted.estimatedUsd : cost.totalUsd;
+      const fallbackFill = opts?.fallbackContextFill
+        ?? liveUsageRef.current.contextFill
+        ?? computeContextFill(
+          persisted.inputTokens + persisted.outputTokens,
+          getModelContextWindow(effectiveModel),
+        );
+      setLiveUsage({
+        inputTokens: persisted.inputTokens,
+        outputTokens: persisted.outputTokens,
+        cacheReadTokens: persisted.cacheReadTokens,
+        cacheCreationTokens: persisted.cacheCreationTokens,
+        estimatedUsd,
+        contextFill: fallbackFill,
+      });
+      return;
+    }
+
+    if (opts?.fallbackDelta || opts?.fallbackContextFill) {
+      setLiveUsage(prev => {
+        const inputTokens = prev.inputTokens + (opts.fallbackDelta?.inputTokens ?? 0);
+        const outputTokens = prev.outputTokens + (opts.fallbackDelta?.outputTokens ?? 0);
+        const cacheReadTokens = prev.cacheReadTokens + (opts.fallbackDelta?.cachedTokens ?? 0);
+        const cacheCreationTokens = prev.cacheCreationTokens;
+        const cost = estimateUsageCost(modelName, {
+          inputTokens,
+          outputTokens,
+          cacheReadTokens,
+          cacheCreationTokens,
+        });
+        const deltaUsd = opts.fallbackEstimatedUsd ?? opts.fallbackDelta?.estimatedUsd ?? 0;
+        const estimatedUsd = cost.known ? cost.totalUsd : prev.estimatedUsd + deltaUsd;
+        const contextFill = opts.fallbackContextFill
+          ?? prev.contextFill
+          ?? computeContextFill(inputTokens + outputTokens, getModelContextWindow(modelName));
+        return {
+          inputTokens,
+          outputTokens,
+          cacheReadTokens,
+          cacheCreationTokens,
+          estimatedUsd,
+          contextFill,
+        };
+      });
+    }
+  }, [controller]);
 
   const refreshModels = useCallback(async (opts?: { preserveSelection?: boolean }) => {
     try {
@@ -142,6 +421,7 @@ export function TuiApp({ controller, initialModelId, initialThinkingLevel }: Tui
       setPolicyVersion(controller.grantbound.policy.version());
       setMode(controller.getMode(sessionIdRef.current));
       setReceipts(controller.listReceipts());
+      setActiveSubagentCount(controller.listSubagentRuns().filter(r => r.status === 'running').length);
     } catch {
       // ignore transient view refresh failure
     }
@@ -178,6 +458,8 @@ export function TuiApp({ controller, initialModelId, initialThinkingLevel }: Tui
         setApprovalQueue(prev => prev.filter(a => a.requestId !== ev.requestId));
       } else if (ev.type === 'view_invalidated' || ev.type === 'view_emitted') {
         void refreshView();
+      } else if (ev.type === 'subagent_run_updated') {
+        setActiveSubagentCount(controller.listSubagentRuns().filter(r => r.status === 'running').length);
       } else if (ev.type === 'run_finished') {
         setBusy(false);
         setStreamingThinking(false);
@@ -196,16 +478,62 @@ export function TuiApp({ controller, initialModelId, initialThinkingLevel }: Tui
           );
         }
         setReceipts(controller.listReceipts());
+        void syncUsageTelemetry(ev.sessionId, {
+          fallbackDelta: ev.result.usage,
+          fallbackEstimatedUsd: ev.result.estimatedUsd,
+          fallbackContextFill: ev.result.contextFill,
+          modelOverride: ev.modelLabel,
+        });
       } else if (ev.type === 'error') {
         setBusy(false);
         setStreamingThinking(false);
         streamingTextRef.current = '';
         setStreamingText('');
         setFeed(prev => appendFeed(prev, { id: `err-${Date.now()}`, kind: 'system', text: `Error: ${ev.message}` }));
+      } else {
+        // Forward-compatible handling for Wave 3 server events (`usage_updated`, `subagent_finished`)
+        const ext = ev as unknown as {
+          type?: string;
+          sessionId?: string;
+          contextFill?: ContextFillResult;
+          usage?: {
+            inputTokens?: number;
+            outputTokens?: number;
+            cacheReadTokens?: number;
+            cachedTokens?: number;
+            cacheCreationTokens?: number;
+            estimatedUsd?: number;
+          };
+        };
+        if (ext.type === 'usage_updated') {
+          if (!ext.sessionId || ext.sessionId === sessionIdRef.current) {
+            void syncUsageTelemetry(ext.sessionId, {
+              fallbackContextFill: ext.contextFill,
+            });
+          }
+        } else if (ext.type === 'subagent_finished') {
+          setActiveSubagentCount(controller.listSubagentRuns().filter(r => r.status === 'running').length);
+        }
       }
     });
     return unsub;
-  }, [controller, refreshModels, refreshView]);
+  }, [controller, refreshModels, refreshView, syncUsageTelemetry]);
+
+  const switchMode = useCallback((nextMode: ApprovalMode) => {
+    controller.setMode(nextMode, sessionIdRef.current);
+    setMode(nextMode);
+    void refreshView();
+    const roNote = isReadOnlyMode(nextMode)
+      ? ' (read-only workflow mode: mutating tools denied by Grantbound policy)'
+      : '';
+    setFeed(prev =>
+      appendFeed(prev, {
+        id: `m-${Date.now()}`,
+        kind: 'system',
+        text: `Mode switched to: ${nextMode}${roNote}`,
+      }),
+    );
+  }, [controller, refreshView]);
 
   const selectModelProfile = useCallback((target: ConfiguredModelSummary) => {
     setSelectedModelId(target.id);
@@ -263,7 +591,13 @@ export function TuiApp({ controller, initialModelId, initialThinkingLevel }: Tui
             '  /model remove <id>                  Remove a configured model profile',
             '  /model default <id>                 Set default model profile',
             '  /thinking [level]  (or /think)      Set thinking level: default|off|low|medium|high|max (Ctrl+T cycles)',
-            '  /mode <ask|allowlist|turbo|autonomous>  Switch approval mode',
+            `  /mode <${APPROVAL_MODES.join('|')}>  Switch Grantbound mode`,
+            '  /plan | /explore | /debug           Shortcuts to read-only workflow modes',
+            '  /compact [from] [to]                Compact current session history via compactMessagesRange',
+            '  /diff                               Show git status & changed files summary',
+            '  /worktrees                          List active git worktrees',
+            '  /usage                              Show session & workspace token usage, $ cost, and context fill %',
+            '  /subagents                          List active and recent subagent runs',
             '  /new                                Start a fresh session',
           ].join('\n'),
         }),
@@ -273,18 +607,398 @@ export function TuiApp({ controller, initialModelId, initialThinkingLevel }: Tui
 
     if (trimmed === '/new') {
       setSessionId(undefined);
+      sessionIdRef.current = undefined;
+      setLiveUsage(EMPTY_USAGE);
+      setMode(controller.getMode(undefined));
+      void refreshView();
       setFeed(prev => appendFeed(prev, { id: `new-${Date.now()}`, kind: 'system', text: 'Started a fresh conversation session.' }));
       return true;
     }
 
+    if (trimmed === '/plan' || trimmed === '/explore' || trimmed === '/debug') {
+      const nextMode = trimmed.slice(1) as ApprovalMode;
+      switchMode(nextMode);
+      return true;
+    }
+
+    if (trimmed === '/mode') {
+      const roTag = isReadOnlyMode(mode) ? ' [read-only]' : '';
+      setFeed(prev =>
+        appendFeed(prev, {
+          id: `m-cur-${Date.now()}`,
+          kind: 'system',
+          text: `Current mode: ${mode}${roTag}. Available modes: ${APPROVAL_MODES.join(', ')}`,
+        }),
+      );
+      return true;
+    }
+
     if (trimmed.startsWith('/mode ')) {
-      const nextMode = trimmed.slice(6).trim() as ApprovalMode;
-      if (['ask', 'allowlist', 'turbo', 'autonomous'].includes(nextMode)) {
-        controller.setMode(nextMode);
-        setMode(nextMode);
-        setFeed(prev => appendFeed(prev, { id: `m-${Date.now()}`, kind: 'system', text: `Approval mode switched to: ${nextMode}` }));
+      const nextMode = trimmed.slice(6).trim().toLowerCase() as ApprovalMode;
+      if ((APPROVAL_MODES as readonly string[]).includes(nextMode)) {
+        switchMode(nextMode);
       } else {
-        setFeed(prev => appendFeed(prev, { id: `m-err-${Date.now()}`, kind: 'system', text: 'Invalid mode. Use: ask, allowlist, turbo, or autonomous.' }));
+        setFeed(prev =>
+          appendFeed(prev, {
+            id: `m-err-${Date.now()}`,
+            kind: 'system',
+            text: `Invalid mode "${nextMode}". Use: ${APPROVAL_MODES.join(', ')}.`,
+          }),
+        );
+      }
+      return true;
+    }
+
+    if (trimmed === '/compact' || trimmed.startsWith('/compact ')) {
+      const activeSid = sessionIdRef.current;
+      if (!activeSid) {
+        setFeed(prev =>
+          appendFeed(prev, {
+            id: `cmp-none-${Date.now()}`,
+            kind: 'system',
+            text: 'No active session to compact yet. Send a message first.',
+          }),
+        );
+        return true;
+      }
+      const argTokens = trimmed.slice('/compact'.length).trim().split(/\s+/).filter(Boolean);
+      let fromIndex: number | undefined;
+      let upToIndex: number | undefined;
+      if (argTokens.length >= 1) {
+        const parsedFrom = Number(argTokens[0]);
+        if (!Number.isInteger(parsedFrom) || parsedFrom < 0) {
+          setFeed(prev =>
+            appendFeed(prev, {
+              id: `cmp-usage-${Date.now()}`,
+              kind: 'system',
+              text: 'Usage: /compact [fromIndex] [upToIndex] (non-negative integers)',
+            }),
+          );
+          return true;
+        }
+        fromIndex = parsedFrom;
+      }
+      if (argTokens.length >= 2) {
+        const parsedTo = Number(argTokens[1]);
+        if (!Number.isInteger(parsedTo) || parsedTo < 0) {
+          setFeed(prev =>
+            appendFeed(prev, {
+              id: `cmp-usage2-${Date.now()}`,
+              kind: 'system',
+              text: 'Usage: /compact [fromIndex] [upToIndex] (non-negative integers)',
+            }),
+          );
+          return true;
+        }
+        upToIndex = parsedTo;
+      }
+      try {
+        const priorEvents = await controller.store.readSessionRaw(controller.coder.id, activeSid);
+        const messages = sessionEventsToChatMessages(priorEvents);
+        if (messages.length === 0) {
+          setFeed(prev =>
+            appendFeed(prev, {
+              id: `cmp-empty-${Date.now()}`,
+              kind: 'system',
+              text: 'Current session has no messages to compact.',
+            }),
+          );
+          return true;
+        }
+        const beforeTokens = estimateTokens(messages);
+        const result = await compactMessagesRange(messages, {
+          ...(fromIndex !== undefined ? { fromIndex } : {}),
+          ...(upToIndex !== undefined ? { upToIndex } : {}),
+        });
+        if (result.compactedCount === 0) {
+          setFeed(prev =>
+            appendFeed(prev, {
+              id: `cmp-noop-${Date.now()}`,
+              kind: 'system',
+              text: `Nothing compacted (range empty or out of bounds; session has ${messages.length} message(s)).`,
+            }),
+          );
+          return true;
+        }
+        const afterTokens = estimateTokens(result.messages);
+        const nextEvents = chatMessagesToSessionEvents(
+          result.messages,
+          result.compactedCount,
+          afterTokens,
+          result.summary,
+        );
+        await controller.store.replaceSessionMessages(activeSid, nextEvents, controller.coder.id);
+        const ctxWindow = getModelContextWindow(activeModelName);
+        const nextFill = computeContextFill(afterTokens, ctxWindow);
+        setLiveUsage(prev => ({ ...prev, contextFill: nextFill }));
+        const previewLines = result.summary
+          .split('\n')
+          .map(l => l.trim())
+          .filter(Boolean)
+          .slice(0, 3)
+          .map(l => `  ${l.slice(0, 120)}`);
+        setFeed(prev =>
+          appendFeed(prev, {
+            id: `cmp-ok-${Date.now()}`,
+            kind: 'system',
+            text: [
+              `Compacted ${result.compactedCount} message(s): ~${beforeTokens.toLocaleString()} → ~${afterTokens.toLocaleString()} tokens (${nextFill.percent.toFixed(1)}% of ${formatCompactTokens(ctxWindow)} window).`,
+              ...previewLines,
+            ].join('\n'),
+          }),
+        );
+      } catch (err) {
+        setFeed(prev =>
+          appendFeed(prev, {
+            id: `cmp-err-${Date.now()}`,
+            kind: 'system',
+            text: `Compaction failed: ${err instanceof Error ? err.message : String(err)}`,
+          }),
+        );
+      }
+      return true;
+    }
+
+    if (trimmed === '/diff') {
+      try {
+        const status = await getGitStatusDetailed(controller.workspace.root);
+        const branchDisplay = status.detached
+          ? `detached@${status.headCommit?.slice(0, 8) ?? '?'}`
+          : status.branch || '(unknown)';
+        const syncParts: string[] = [];
+        if (status.upstream) syncParts.push(`→ ${status.upstream}`);
+        if (status.ahead > 0) syncParts.push(`↑${status.ahead}`);
+        if (status.behind > 0) syncParts.push(`↓${status.behind}`);
+        const header = `Git: ${branchDisplay}${syncParts.length ? ` (${syncParts.join(' ')})` : ''} · ${status.clean ? 'clean' : `${status.files.length} changed`}`;
+        if (status.clean) {
+          setFeed(prev => appendFeed(prev, { id: `diff-${Date.now()}`, kind: 'system', text: `${header}\n  Working tree clean.` }));
+          return true;
+        }
+        const counts = [
+          `Staged: ${status.staged.length}`,
+          `Unstaged: ${status.unstaged.length}`,
+          `Untracked: ${status.untracked.length}`,
+          ...(status.conflicted.length > 0 ? [`Conflicted: ${status.conflicted.length}`] : []),
+        ].join(' · ');
+        const maxFiles = 20;
+        const fileLines = status.files.slice(0, maxFiles).map(f => {
+          const code = (f.statusCode || '??').padEnd(2);
+          const displayPath = f.oldPath ? `${f.oldPath} → ${f.path}` : f.path;
+          return `  ${code} ${displayPath}`;
+        });
+        if (status.files.length > maxFiles) {
+          fileLines.push(`  … and ${status.files.length - maxFiles} more file(s)`);
+        }
+        setFeed(prev =>
+          appendFeed(prev, {
+            id: `diff-${Date.now()}`,
+            kind: 'system',
+            text: [header, counts, ...fileLines].join('\n'),
+          }),
+        );
+      } catch (err) {
+        setFeed(prev =>
+          appendFeed(prev, {
+            id: `diff-err-${Date.now()}`,
+            kind: 'system',
+            text: `Git status unavailable: ${err instanceof Error ? err.message : String(err)}`,
+          }),
+        );
+      }
+      return true;
+    }
+
+    if (trimmed === '/worktrees') {
+      try {
+        const worktrees = await listWorktrees(controller.workspace.root);
+        if (worktrees.length === 0) {
+          setFeed(prev => appendFeed(prev, { id: `wt-${Date.now()}`, kind: 'system', text: 'No git worktrees found.' }));
+          return true;
+        }
+        const lines = worktrees.map(wt => {
+          const marker = wt.isMain ? '★' : '•';
+          const branch = wt.branch ?? (wt.detached ? 'detached' : '(bare)');
+          const sha = wt.head ? wt.head.slice(0, 8) : '';
+          const flags: string[] = [];
+          if (wt.isMain) flags.push('main');
+          if (wt.bare) flags.push('bare');
+          if (wt.locked) flags.push('locked');
+          if (wt.prunable) flags.push('prunable');
+          const flagText = flags.length > 0 ? ` [${flags.join(', ')}]` : '';
+          return `  ${marker} ${branch}${sha ? ` @ ${sha}` : ''}${flagText} — ${wt.path}`;
+        });
+        setFeed(prev =>
+          appendFeed(prev, {
+            id: `wt-${Date.now()}`,
+            kind: 'system',
+            text: [`Git Worktrees (${worktrees.length}):`, ...lines].join('\n'),
+          }),
+        );
+      } catch (err) {
+        setFeed(prev =>
+          appendFeed(prev, {
+            id: `wt-err-${Date.now()}`,
+            kind: 'system',
+            text: `Worktrees unavailable: ${err instanceof Error ? err.message : String(err)}`,
+          }),
+        );
+      }
+      return true;
+    }
+
+    if (trimmed === '/usage') {
+      try {
+        const activeSid = sessionIdRef.current;
+        const [persistedSession, workspaceSummary] = await Promise.all([
+          activeSid ? controller.store.getSessionUsage(activeSid).catch(() => undefined) : Promise.resolve(undefined),
+          controller.store.getWorkspaceUsageSummary().catch(() => undefined),
+        ]);
+
+        const inputTokens = persistedSession ? persistedSession.inputTokens : liveUsageRef.current.inputTokens;
+        const outputTokens = persistedSession ? persistedSession.outputTokens : liveUsageRef.current.outputTokens;
+        const cacheReadTokens = persistedSession ? persistedSession.cacheReadTokens : liveUsageRef.current.cacheReadTokens;
+        const cacheCreationTokens = persistedSession ? persistedSession.cacheCreationTokens : liveUsageRef.current.cacheCreationTokens;
+        const totalTokens = inputTokens + outputTokens + cacheReadTokens + cacheCreationTokens;
+        const effectiveModel = persistedSession?.model || activeModelName || 'unknown';
+        const cost = estimateUsageCost(effectiveModel, {
+          inputTokens,
+          outputTokens,
+          cacheReadTokens,
+          cacheCreationTokens,
+        });
+        const totalUsd = cost.known
+          ? cost.totalUsd
+          : (persistedSession?.estimatedUsd ?? liveUsageRef.current.estimatedUsd);
+
+        let estimatedContextTokens = liveUsageRef.current.contextFill?.usedTokens ?? 0;
+        if (activeSid) {
+          const priorEvents = await controller.store.readSessionRaw(controller.coder.id, activeSid).catch(() => []);
+          const msgs = sessionEventsToChatMessages(priorEvents);
+          if (msgs.length > 0) {
+            estimatedContextTokens = Math.max(estimatedContextTokens, estimateTokens(msgs));
+          }
+        }
+        if (estimatedContextTokens === 0 && (inputTokens > 0 || outputTokens > 0)) {
+          estimatedContextTokens = inputTokens + outputTokens;
+        }
+        const ctxWindow = getModelContextWindow(effectiveModel);
+        const fill = computeContextFill(estimatedContextTokens, ctxWindow);
+
+        const lines = [
+          `Usage (${activeSid ? `session ${activeSid.slice(0, 8)}` : 'no active session'} · model=${effectiveModel}):`,
+          `  Tokens:  in=${inputTokens.toLocaleString()} · out=${outputTokens.toLocaleString()} · cache_read=${cacheReadTokens.toLocaleString()}${cacheCreationTokens > 0 ? ` · cache_write=${cacheCreationTokens.toLocaleString()}` : ''} · total=${totalTokens.toLocaleString()}`,
+          `  Cost:    ${formatUsd(totalUsd)}${cost.known ? ` (in=${formatUsd(cost.inputUsd)} · out=${formatUsd(cost.outputUsd)}${cost.cacheReadUsd + cost.cacheWriteUsd > 0 ? ` · cache=${formatUsd(cost.cacheReadUsd + cost.cacheWriteUsd)}` : ''} · rate=${cost.matchedModel})` : ' (unpriced model)'}`,
+          `  Context: ${fill.percent.toFixed(1)}% [${fill.status}] (~${fill.usedTokens.toLocaleString()} / ${fill.contextWindow.toLocaleString()} tokens)`,
+        ];
+        if (workspaceSummary && workspaceSummary.sessionCount > 0) {
+          lines.push(
+            `  Workspace total (${workspaceSummary.sessionCount} session${workspaceSummary.sessionCount === 1 ? '' : 's'}): ${workspaceSummary.totalTokens.toLocaleString()} tokens · ${formatUsd(workspaceSummary.estimatedUsd)}`,
+          );
+        }
+        setLiveUsage({
+          inputTokens,
+          outputTokens,
+          cacheReadTokens,
+          cacheCreationTokens,
+          estimatedUsd: totalUsd,
+          contextFill: fill,
+        });
+        setFeed(prev => appendFeed(prev, { id: `usage-${Date.now()}`, kind: 'system', text: lines.join('\n') }));
+      } catch (err) {
+        setFeed(prev =>
+          appendFeed(prev, {
+            id: `usage-err-${Date.now()}`,
+            kind: 'system',
+            text: `Usage query failed: ${err instanceof Error ? err.message : String(err)}`,
+          }),
+        );
+      }
+      return true;
+    }
+
+    if (trimmed === '/subagents') {
+      try {
+        const liveRuns: SubagentRunRecord[] = controller.listSubagentRuns();
+        const persistedRuns: PersistedSubagentRun[] = await controller.store.listSubagentRuns(undefined, 25).catch(() => []);
+        type UnifiedRun = {
+          runId: string;
+          name: string;
+          displayName?: string;
+          status: string;
+          goal: string;
+          turns?: number;
+          activeTool?: string;
+          model?: string;
+          worktreePath?: string;
+          updatedAt: string;
+          error?: string;
+        };
+        const byId = new Map<string, UnifiedRun>();
+        for (const p of persistedRuns) {
+          byId.set(p.id, {
+            runId: p.id,
+            name: p.subagentName,
+            status: p.status,
+            goal: p.goal,
+            worktreePath: p.worktreePath,
+            updatedAt: p.updatedAt,
+          });
+        }
+        for (const r of liveRuns) {
+          byId.set(r.runId, {
+            runId: r.runId,
+            name: r.name,
+            displayName: r.displayName,
+            status: r.status,
+            goal: r.goal,
+            turns: r.turns,
+            activeTool: r.activeTool,
+            model: r.model,
+            worktreePath: r.worktreePath,
+            updatedAt: r.updatedAt,
+            error: r.error,
+          });
+        }
+        const combined = [...byId.values()].sort((a, b) => {
+          if (a.status === 'running' && b.status !== 'running') return -1;
+          if (b.status === 'running' && a.status !== 'running') return 1;
+          return b.updatedAt.localeCompare(a.updatedAt);
+        });
+        const runningCount = combined.filter(r => r.status === 'running').length;
+        setActiveSubagentCount(runningCount);
+        if (combined.length === 0) {
+          setFeed(prev => appendFeed(prev, { id: `sub-${Date.now()}`, kind: 'system', text: 'No subagent runs found.' }));
+          return true;
+        }
+        const rows = combined.slice(0, 15).map(r => {
+          const title = r.displayName && r.displayName !== r.name ? `${r.displayName} (${r.name})` : r.name;
+          const metaParts: string[] = [formatSubagentStatus(r.status)];
+          if (typeof r.turns === 'number') metaParts.push(`${r.turns}t`);
+          if (r.activeTool && r.status === 'running') metaParts.push(`tool=${r.activeTool}`);
+          if (r.model) metaParts.push(`model=${r.model}`);
+          if (r.worktreePath) metaParts.push(`wt=${basename(r.worktreePath)}`);
+          const goalSnippet = r.goal.replace(/\s+/g, ' ').trim().slice(0, 80);
+          const errSnippet = r.error ? ` — err: ${r.error.slice(0, 60)}` : '';
+          return `  ${r.runId.slice(0, 8)} ${title} [${metaParts.join(' · ')}]: ${goalSnippet}${errSnippet}`;
+        });
+        if (combined.length > 15) {
+          rows.push(`  … and ${combined.length - 15} more run(s)`);
+        }
+        setFeed(prev =>
+          appendFeed(prev, {
+            id: `sub-${Date.now()}`,
+            kind: 'system',
+            text: [`Subagents (${runningCount} active, ${combined.length} total):`, ...rows].join('\n'),
+          }),
+        );
+      } catch (err) {
+        setFeed(prev =>
+          appendFeed(prev, {
+            id: `sub-err-${Date.now()}`,
+            kind: 'system',
+            text: `Subagents query failed: ${err instanceof Error ? err.message : String(err)}`,
+          }),
+        );
       }
       return true;
     }
@@ -442,7 +1156,7 @@ export function TuiApp({ controller, initialModelId, initialThinkingLevel }: Tui
     }
 
     return false;
-  }, [activeModel?.id, controller, models, openModelPicker, openThinkingPicker, refreshModels, selectModelProfile]);
+  }, [activeModel?.id, activeModelName, controller, mode, models, openModelPicker, openThinkingPicker, refreshModels, refreshView, selectModelProfile, switchMode]);
 
   useInput((ch, key) => {
     if (key.ctrl && ch === 'c') {
@@ -475,7 +1189,7 @@ export function TuiApp({ controller, initialModelId, initialThinkingLevel }: Tui
           ...(scope.pathPrefix ? { pathPrefix: scope.pathPrefix } : {}),
         }));
       } else if (ch === 't' || ch === 'T') {
-        controller.setMode('turbo');
+        switchMode('turbo');
         resolveSafe(controller.resolveApproval(pendingApproval.requestId, { approved: true }));
       } else if (ch === 'n' || ch === 'N' || key.escape) {
         resolveSafe(controller.resolveApproval(pendingApproval.requestId, { approved: false, reason: 'Denied in TUI' }));
@@ -623,22 +1337,65 @@ export function TuiApp({ controller, initialModelId, initialThinkingLevel }: Tui
   });
 
   const pendingScope = pendingApproval ? deriveApprovalScope(pendingApproval) : null;
+  const pendingSubagent = pendingApproval ? extractSubagentApprovalMeta(pendingApproval) : null;
   const activeModelDisplay = activeModel ? activeModel.label : 'Unconfigured';
+  const modeBadge = getModeBadge(mode);
+  const totalTokens = liveUsage.inputTokens + liveUsage.outputTokens + liveUsage.cacheReadTokens + liveUsage.cacheCreationTokens;
+  const liveCostEstimate = estimateUsageCost(activeModelName, {
+    inputTokens: liveUsage.inputTokens,
+    outputTokens: liveUsage.outputTokens,
+    cacheReadTokens: liveUsage.cacheReadTokens,
+    cacheCreationTokens: liveUsage.cacheCreationTokens,
+  });
+  const displayUsd = liveUsage.estimatedUsd > 0 ? liveUsage.estimatedUsd : liveCostEstimate.totalUsd;
+  const effectiveContextFill = liveUsage.contextFill
+    ?? computeContextFill(liveUsage.inputTokens + liveUsage.outputTokens, getModelContextWindow(activeModelName));
+  const contextFillColor =
+    effectiveContextFill.status === 'critical'
+      ? 'red'
+      : effectiveContextFill.status === 'warn'
+        ? 'yellow'
+        : effectiveContextFill.percent > 0
+          ? 'green'
+          : 'gray';
 
   return (
     <Box flexDirection="column" padding={1} gap={1}>
       {/* Status Bar */}
-      <Box borderStyle="single" borderColor="cyan" paddingX={1} justifyContent="space-between">
-        <Text bold color="cyan">Grantbound Agent Harness TUI</Text>
-        <Box gap={2}>
-          <Text color={activeModel?.configured ? 'magenta' : 'red'}>model={activeModelDisplay}</Text>
-          <Text color={thinkingLevel === 'off' ? 'gray' : thinkingLevel === 'default' ? 'cyan' : 'blue'}>
-            think={THINKING_LEVEL_LABELS[thinkingLevel]}
-          </Text>
-          <Text color={mode === 'turbo' ? 'red' : mode === 'ask' ? 'yellow' : 'green'}>mode={mode}</Text>
-          <Text dimColor>{policyVersion}</Text>
-          <Text dimColor>receipts={receipts.length}</Text>
-          <Text dimColor>[Tab: {showInspector ? 'Hide' : 'Show'} Inspector]</Text>
+      <Box flexDirection="column" borderStyle="single" borderColor={modeBadge.readOnly ? (modeBadge.backgroundColor ?? 'cyan') : 'cyan'} paddingX={1}>
+        <Box justifyContent="space-between" gap={2}>
+          <Box gap={1}>
+            <Text bold color="cyan">Grantbound Agent Harness TUI</Text>
+            <Text color={modeBadge.color} backgroundColor={modeBadge.backgroundColor} bold={modeBadge.bold}>
+              {modeBadge.label}
+            </Text>
+          </Box>
+          <Box gap={2}>
+            <Text color={activeModel?.configured ? 'magenta' : 'red'}>model={activeModelDisplay}</Text>
+            <Text color={thinkingLevel === 'off' ? 'gray' : thinkingLevel === 'default' ? 'cyan' : 'blue'}>
+              think={THINKING_LEVEL_LABELS[thinkingLevel]}
+            </Text>
+            <Text dimColor>[Tab: {showInspector ? 'Hide' : 'Show'} Inspector]</Text>
+          </Box>
+        </Box>
+        <Box justifyContent="space-between" gap={2}>
+          <Box gap={2}>
+            <Text color={totalTokens > 0 ? 'white' : 'gray'}>
+              tok={formatCompactTokens(totalTokens)}
+              {totalTokens > 0 ? ` (${formatCompactTokens(liveUsage.inputTokens)}in/${formatCompactTokens(liveUsage.outputTokens)}out${liveUsage.cacheReadTokens > 0 ? `/${formatCompactTokens(liveUsage.cacheReadTokens)}c` : ''})` : ''}
+            </Text>
+            <Text color={displayUsd > 0 ? 'green' : 'gray'}>cost={formatUsd(displayUsd)}</Text>
+            <Text color={contextFillColor} bold={effectiveContextFill.status === 'critical'}>
+              ctx={effectiveContextFill.percent.toFixed(0)}%
+            </Text>
+            {activeSubagentCount > 0 && (
+              <Text bold color="magenta">subagents={activeSubagentCount} active</Text>
+            )}
+          </Box>
+          <Box gap={2}>
+            <Text dimColor>{policyVersion}</Text>
+            <Text dimColor>receipts={receipts.length}</Text>
+          </Box>
         </Box>
       </Box>
 
@@ -669,7 +1426,7 @@ export function TuiApp({ controller, initialModelId, initialThinkingLevel }: Tui
 
         {showInspector && view && (
           <Box width={46} borderStyle="round" borderColor="gray" paddingX={1} flexDirection="column" gap={1}>
-            {inkAuthorizedViewRenderer.render(view, { compact: true }) as React.ReactNode}
+            {inkAuthorizedViewRenderer.render(view, { compact: true, mode }) as React.ReactNode}
             <Text dimColor>Press [Ctrl+U] to undo latest reversible receipt</Text>
           </Box>
         )}
@@ -717,12 +1474,26 @@ export function TuiApp({ controller, initialModelId, initialThinkingLevel }: Tui
 
       {/* Grantbound Approval Modal */}
       {pendingApproval && (
-        <Box flexDirection="column" borderStyle="double" borderColor="yellow" padding={1} gap={1}>
-          <Text bold color="yellow">
-            Grantbound Approval Required: {pendingApproval.capability.id} ({pendingApproval.preview.risk} risk)
-          </Text>
+        <Box flexDirection="column" borderStyle="double" borderColor={pendingSubagent?.subagentName ? 'magenta' : 'yellow'} padding={1} gap={1}>
+          <Box gap={1} flexWrap="wrap">
+            {pendingSubagent?.subagentName && (
+              <Text bold backgroundColor="magenta" color="white">
+                {' '}SUBAGENT: {pendingSubagent.subagentDisplayName ?? pendingSubagent.subagentName}
+                {pendingSubagent.subagentDisplayName && pendingSubagent.subagentDisplayName !== pendingSubagent.subagentName
+                  ? ` (${pendingSubagent.subagentName})`
+                  : ''}{' '}
+              </Text>
+            )}
+            <Text bold color="yellow">
+              Grantbound Approval Required: {pendingApproval.capability.id} ({pendingApproval.preview.risk} risk)
+            </Text>
+            {approvalQueue.length > 1 && (
+              <Text dimColor>(+{approvalQueue.length - 1} queued)</Text>
+            )}
+          </Box>
           <Text dimColor>
             Format: {pendingApproval.preview.uiHints?.previewFormat ?? 'json'} · Side effects: {pendingApproval.preview.sideEffects.join(', ') || 'none'}
+            {pendingSubagent?.subagentRunId ? ` · Subagent run: ${pendingSubagent.subagentRunId}` : ''}
           </Text>
           <Text>{formatApprovalPreview(pendingApproval)}</Text>
           <Text color="cyan">
@@ -742,7 +1513,7 @@ export function TuiApp({ controller, initialModelId, initialThinkingLevel }: Tui
             <Text dimColor>
               [Ctrl+O] Model: {activeModelDisplay} ({models.length})  ·  [Ctrl+T] Thinking: {THINKING_LEVEL_LABELS[thinkingLevel]}
             </Text>
-            <Text dimColor>/model · /think · /mode · /help</Text>
+            <Text dimColor>/plan · /diff · /usage · /compact · /subagents · /help</Text>
           </Box>
         </Box>
       )}

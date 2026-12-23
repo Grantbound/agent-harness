@@ -1,5 +1,13 @@
 import React, { useState } from 'react';
 import { CopyIcon } from './Icons';
+import {
+  HighlightedCode,
+  LcsDiffBlock,
+  MathBlock,
+  MermaidDiagramCard,
+  SandboxedHtmlArtifact,
+  type DiffEditItem,
+} from './RichArtifacts';
 
 /**
  * Find the matching closing parenthesis for a Markdown link URL, supporting
@@ -63,6 +71,60 @@ export function normalizeFileLinkCandidate(raw: string): string | null {
   return cleaned;
 }
 
+/**
+ * Attempt to parse an inline `$...$` LaTeX expression starting at `start` (where `text[start] === '$'`).
+ * Strictly rejects currency expressions such as `$100`, `$5.99`, `$50-$75`, `cost $5 and $10`, etc.
+ */
+function matchInlineMath(text: string, start: number): { end: number; tex: string } | null {
+  if (text[start] !== '$') return null;
+  // Ignore escaped `\$`, display `$$`, or `$` directly attached to a preceding identifier char
+  if (start > 0 && (text[start - 1] === '\\' || text[start - 1] === '$' || /[a-zA-Z0-9_]/.test(text[start - 1]!))) {
+    return null;
+  }
+  const nextChar = text[start + 1];
+  if (!nextChar || nextChar === '$' || /\s/.test(nextChar)) {
+    return null;
+  }
+
+  let close = -1;
+  for (let i = start + 1; i < text.length; i++) {
+    const ch = text[i]!;
+    if (ch === '\n') return null;
+    if (ch === '\\') {
+      i++; // skip escaped character
+      continue;
+    }
+    if (ch === '$') {
+      // Closing `$` cannot be preceded by whitespace, nor followed by a digit or `$`
+      if (/\s/.test(text[i - 1]!)) return null;
+      const after = text[i + 1];
+      if (after && (after === '$' || /[0-9]/.test(after))) return null;
+      close = i;
+      break;
+    }
+  }
+  if (close <= start + 1) return null;
+
+  const inner = text.slice(start + 1, close);
+  // Reject bare currency / numbers like `$100$`, `$1,200.50$`
+  if (/^\d[\d,]*(?:\.\d+)?[kKmMbB%]?$/.test(inner)) return null;
+  // Reject prose spans trapped between two currency amounts (e.g. `$10 to $20` without math syntax)
+  const hasMathSyntax = /[\\^_={}<>+\-*/|()[\]]/.test(inner);
+  if (!hasMathSyntax) {
+    // Allow single-variable / short identifier math like `$x$`, `$n$`, `$xy$` but reject multi-word prose
+    if (/\s/.test(inner)) return null;
+    if (/^\d/.test(inner)) return null;
+    if (inner.length > 12) return null;
+  } else {
+    // Even with punctuation, if it starts with a currency-like amount followed by English words, reject
+    if (/^\d[\d,]*(?:\.\d+)?\s+[a-zA-Z]{2,}/.test(inner) && !/[\\^_=<>]/.test(inner)) {
+      return null;
+    }
+  }
+
+  return { end: close + 1, tex: inner };
+}
+
 function renderPlainTextSegment(
   segment: string,
   keyBase: () => number,
@@ -107,7 +169,7 @@ function renderPlainTextSegment(
 
 export function renderInline(text: string, onOpenFile?: (filePath: string) => void): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
-  const tokenRegex = /(`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|\*[^*]+\*|\[([^\]]+)\]\()/g;
+  const tokenRegex = /(`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|\*[^*]+\*|\[([^\]]+)\]\(|\$)/g;
   let cursor = 0;
   let key = 0;
   const nextKey = () => key++;
@@ -123,7 +185,16 @@ export function renderInline(text: string, onOpenFile?: (filePath: string) => vo
       nodes.push(...renderPlainTextSegment(text.slice(cursor, match.index), nextKey, onOpenFile));
     }
     const token = match[0];
-    if (token.startsWith('`')) {
+    if (token === '$') {
+      const mathMatch = matchInlineMath(text, match.index);
+      if (mathMatch) {
+        nodes.push(<MathBlock key={nextKey()} tex={mathMatch.tex} inline className="md-inline-math" />);
+        cursor = mathMatch.end;
+      } else {
+        nodes.push('$');
+        cursor = match.index + 1;
+      }
+    } else if (token.startsWith('`')) {
       const inner = token.slice(1, -1);
       const fileCandidate = onOpenFile ? normalizeFileLinkCandidate(inner) : null;
       if (fileCandidate && onOpenFile) {
@@ -232,9 +303,21 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
           <CopyIcon size={12} /> {copyState === 'copied' ? 'Copied' : copyState === 'failed' ? 'Copy failed' : 'Copy'}
         </button>
       </div>
-      <pre className="code"><code>{code}</code></pre>
+      <HighlightedCode code={code} language={lang} className="code md-highlighted-code" />
     </div>
   );
+}
+
+function parseFenceInfo(rawInfo: string): { lang: string; title?: string } {
+  const trimmed = rawInfo.trim();
+  if (!trimmed) return { lang: '' };
+  const spaceIdx = trimmed.search(/\s/);
+  if (spaceIdx < 0) return { lang: trimmed };
+  const lang = trimmed.slice(0, spaceIdx);
+  const rest = trimmed.slice(spaceIdx + 1).trim();
+  const titleAttr = rest.match(/title=["']([^"']+)["']/i);
+  if (titleAttr?.[1]) return { lang, title: titleAttr[1].trim() };
+  return { lang, title: rest.replace(/^["']|["']$/g, '').trim() || undefined };
 }
 
 function parseTableRow(line: string): string[] {
@@ -252,6 +335,7 @@ function isTableSeparator(line: string): boolean {
 function isBlockStarter(line: string, nextLine?: string): boolean {
   if (!line.trim()) return true;
   if (line.trimStart().startsWith('```')) return true;
+  if (line.trimStart().startsWith('$$')) return true;
   if (/^#{1,6}\s+/.test(line)) return true;
   if (/^\s*([-*_])\1\1+\s*$/.test(line)) return true;
   if (/^\s*>\s?/.test(line)) return true;
@@ -280,9 +364,9 @@ export const MarkdownContent = React.memo(function MarkdownContent({
   while (i < lines.length) {
     const line = lines[i]!;
 
-    // Fenced code block
+    // Fenced code block (with rich Mermaid & Sandboxed HTML widget dispatch)
     if (line.trimStart().startsWith('```')) {
-      const lang = line.trimStart().slice(3).trim();
+      const { lang, title } = parseFenceInfo(line.trimStart().slice(3));
       const codeLines: string[] = [];
       i++;
       while (i < lines.length && !lines[i]!.trimStart().startsWith('```')) {
@@ -290,7 +374,64 @@ export const MarkdownContent = React.memo(function MarkdownContent({
         i++;
       }
       if (i < lines.length) i++;
-      blocks.push(<CodeBlock key={key++} lang={lang} code={codeLines.join('\n')} />);
+      const code = codeLines.join('\n');
+      const lowerLang = lang.toLowerCase();
+      if (lowerLang === 'mermaid') {
+        blocks.push(<MermaidDiagramCard key={key++} code={code} title={title} className="mermaid-card" />);
+      } else if (
+        lowerLang === 'html-widget'
+        || lowerLang === 'artifact-html'
+        || lowerLang === 'generative-ui'
+      ) {
+        blocks.push(
+          <SandboxedHtmlArtifact
+            key={key++}
+            html={code}
+            title={title || 'Interactive Widget'}
+            className="html-artifact-card"
+          />,
+        );
+      } else {
+        blocks.push(<CodeBlock key={key++} lang={lang} code={code} />);
+      }
+      continue;
+    }
+
+    // Display math block: $$...$$ (single-line or multi-line)
+    if (line.trimStart().startsWith('$$')) {
+      const trimmed = line.trim();
+      if (trimmed.length > 4 && trimmed.endsWith('$$')) {
+        const tex = trimmed.slice(2, -2).trim();
+        if (tex) {
+          blocks.push(<MathBlock key={key++} tex={tex} className="math-block" />);
+        }
+        i++;
+        continue;
+      }
+      const mathLines: string[] = [];
+      const afterOpen = trimmed.slice(2).trim();
+      if (afterOpen) mathLines.push(afterOpen);
+      i++;
+      while (i < lines.length) {
+        const cur = lines[i]!;
+        const curTrim = cur.trim();
+        if (curTrim === '$$') {
+          i++;
+          break;
+        }
+        if (curTrim.endsWith('$$')) {
+          const beforeClose = curTrim.slice(0, -2).trim();
+          if (beforeClose) mathLines.push(beforeClose);
+          i++;
+          break;
+        }
+        mathLines.push(cur);
+        i++;
+      }
+      const tex = mathLines.join('\n').trim();
+      if (tex) {
+        blocks.push(<MathBlock key={key++} tex={tex} className="math-block" />);
+      }
       continue;
     }
 
@@ -434,26 +575,24 @@ export const MarkdownContent = React.memo(function MarkdownContent({
   return <div className="md-body">{blocks}</div>;
 });
 
-export function DiffPreview({ path, oldString, newString }: { path?: string; oldString: string; newString: string }) {
-  const oldLines = oldString.split('\n');
-  const newLines = newString.split('\n');
+export function DiffPreview({
+  path,
+  oldString,
+  newString,
+  edits,
+}: {
+  path?: string;
+  oldString: string;
+  newString: string;
+  edits?: DiffEditItem[];
+}) {
   return (
-    <div className="diff-preview">
-      {path && <div className="diff-header">{path}</div>}
-      <div className="diff-body">
-        {oldLines.map((line, i) => (
-          <div key={`o-${i}`} className="diff-line del">
-            <span className="diff-sign">-</span>
-            <span>{line || ' '}</span>
-          </div>
-        ))}
-        {newLines.map((line, i) => (
-          <div key={`n-${i}`} className="diff-line add">
-            <span className="diff-sign">+</span>
-            <span>{line || ' '}</span>
-          </div>
-        ))}
-      </div>
-    </div>
+    <LcsDiffBlock
+      filePath={path}
+      oldText={oldString}
+      newText={newString}
+      edits={edits}
+      className="diff-preview"
+    />
   );
 }

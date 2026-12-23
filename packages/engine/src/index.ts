@@ -1,10 +1,16 @@
 export { runCli, parseHarnessArgv, HARNESS_COMMANDS } from './cli.js';
 export {
+  APPROVAL_MODES,
   GUARDED_CAPABILITIES,
+  EXTENDED_READONLY_CAPABILITIES,
+  EXTENDED_MUTATING_CAPABILITIES,
+  READONLY_MODE_CAPABILITIES,
   EXTERNAL_INPUT_GUARDED_CAPABILITIES,
   SAFE_SHELL_COMMAND_NO_METACHARS_REGEX,
   SAFE_SHELL_COMMAND_NO_SUBSHELL_REGEX,
   SAFE_RELATIVE_PATH_REGEX,
+  isReadOnlyMode,
+  installExternalInputGuardrailForCapability,
   safeCommandPrefixConditions,
   safePathPrefixConditions,
 } from './grants.js';
@@ -44,8 +50,15 @@ export {
   type SubagentRunStatus,
   type SubagentRunLogEntry,
   type SubagentRunRecord,
+  type SubagentJobRecord,
   type SubagentJobListener,
+  type SubagentJobManagerOptions,
+  type SubagentHierarchyNode,
 } from './subagent-jobs.js';
+export {
+  subagentMessageCapability,
+  type SubagentApprovalRequest,
+} from './subagent-tool.js';
 export {
   webCapabilities,
   validatePublicWebUrl,
@@ -58,6 +71,9 @@ export {
 } from './web-tools.js';
 export {
   runAgentLoop,
+  type RunAgentLoopOptions,
+  type LoopUsage,
+  type LoopUsageEvent,
   type LoopResult,
   type LoopCallbacks,
   type LifecycleHooks,
@@ -84,7 +100,20 @@ export {
   type AtifObservationResult,
   type AtifMetrics,
 } from './atif.js';
-export { openGrantboundStore, type GrantboundStore, type SessionMeta, type SessionSummary } from './grantbound-store.js';
+export {
+  openGrantboundStore,
+  type GrantboundStore,
+  type SessionMeta,
+  type SessionSummary,
+  type SessionUsageDelta,
+  type SessionUsageRecord,
+  type WorkspaceUsageSummary,
+  type PersistedSubagentRun,
+  type UpsertSubagentRunInput,
+  type ForkSessionAtMessageResult,
+  type RewindSessionResult,
+  type SessionSearchResult,
+} from './grantbound-store.js';
 export { SessionLog, nowIso, type SessionEvent } from './session.js';
 export { ensureHarnessLayout, loadHarnessState, skillCatalogText, type HarnessState, type SkillIndexEntry } from './harness-state.js';
 export {
@@ -92,6 +121,9 @@ export {
   resolveModelConfig,
   stripReasoning,
   createToolNameCodec,
+  serializeOpenAiMessage,
+  type ChatMessageDocument,
+  type ToolNameCodec,
   type ModelConfig,
   type ModelConfigOverrides,
   type LanguageModel,
@@ -142,7 +174,12 @@ export {
   type OsSandboxKind,
   type SandboxedCommandResult,
 } from './sandbox.js';
-export { codingCapabilities } from './tools.js';
+export {
+  codingCapabilities,
+  createWorkspaceTools,
+  type WorkspaceToolsOptions,
+  type SandboxRlimits,
+} from './tools.js';
 export { AnthropicModel, type AnthropicConfig } from './anthropic-provider.js';
 export {
   CliModel,
@@ -185,7 +222,15 @@ export {
   type VoicePrerequisites,
   type VoiceInstallerOptions,
 } from './voice-installer.js';
-export { compactMessages, estimateTokens, type CompactionOptions, type CompactionResult } from './compaction.js';
+export {
+  compactMessages,
+  compactMessagesRange,
+  estimateTokens,
+  type CompactionOptions,
+  type CompactionResult,
+  type CompactRangeOptions,
+  type CompactRangeResult,
+} from './compaction.js';
 export { createDefaultHooks, type DefaultHooksOptions } from './hooks.js';
 export { runEvaluatorSubagent, EVALUATOR_NAME } from './evaluator.js';
 export {
@@ -195,8 +240,13 @@ export {
   writeMcpConfigFile,
   mountSingleMcpServer,
   validateMcpServerUrl,
+  resolveMcpTransport,
+  testMcpConnection,
+  type McpTransportKind,
   type McpConfigFile,
   type McpServerConfig,
+  type MountedMcpServer,
+  type McpConnectionTestResult,
 } from './mcp-loader.js';
 export {
   userConfigDir,
@@ -243,3 +293,15 @@ export {
   type SecretScope,
   type SecretMetadata,
 } from './secrets.js';
+export * from './git-worktrees.js';
+export * from './browser-agent.js';
+export * from './workflow-tools.js';
+export * from './scheduler.js';
+export * from './pricing.js';
+export * from './lsp-client.js';
+export * from './bg-tasks.js';
+export * from './rules-hooks.js';
+export * from './acp.js';
+export * from './swarm-board.js';
+export * from './mcp-stdio.js';
+export * from './terminal-pty.js';

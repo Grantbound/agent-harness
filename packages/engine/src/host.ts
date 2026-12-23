@@ -1,30 +1,53 @@
 import './sqlite-warning.js';
 import { randomBytes } from 'node:crypto';
-import { denyByDefault, subject, type Grantbound, type ReceiptSink, type Subject } from '@grantbound/core';
+import { denyByDefault, subject, type Capability, type Grantbound, type ReceiptSink, type Subject } from '@grantbound/core';
 import { CheckpointManager, type CheckpointManagerOptions } from './checkpoints.js';
 import type { GrantboundStore } from './grantbound-store.js';
 import {
   allowCapabilitiesFor,
   applyApprovalMode,
   installDefaultResourcePolicies,
+  registerWorkflowModePolicyBuilder,
   type ApprovalMode,
 } from './grants.js';
+import { BackgroundTaskManager, registerBackgroundTaskCapabilities } from './bg-tasks.js';
+import { BrowserSessionManager, registerBrowserCapabilities } from './browser-agent.js';
+import { registerGitWorktreeCapabilities } from './git-worktrees.js';
+import { registerCodeIntelCapabilities, type WorkspaceCodeIntelligence } from './lsp-client.js';
+import { registerSkillResourceCapability } from './rules-hooks.js';
 import type { HarnessRuntime } from './runtime.js';
+import { AutomationScheduler, AutomationStore, registerScheduleCapabilities } from './scheduler.js';
 import { SecretManager } from './secrets.js';
 import { SubagentJobManager } from './subagent-jobs.js';
 import {
   subagentCancelCapability,
   subagentCreateCapability,
+  subagentMessageCapability,
   subagentRunCapability,
   subagentStatusCapability,
 } from './subagent-tool.js';
-import { codingCapabilities } from './tools.js';
+import { registerSwarmBoardCapabilities, SwarmBoard } from './swarm-board.js';
+import { codingCapabilities, type SandboxRlimits } from './tools.js';
 import { webCapabilities } from './web-tools.js';
+import {
+  AskUserManager,
+  buildWorkflowModePolicies,
+  registerWorkflowCapabilities,
+  WorkflowStateStore,
+  type WorkflowCapabilitiesDeps,
+} from './workflow-tools.js';
 import type { Workspace } from './workspace.js';
+
+registerWorkflowModePolicyBuilder(buildWorkflowModePolicies);
 
 export type { HarnessRuntime } from './runtime.js';
 export {
+  APPROVAL_MODES,
   GUARDED_CAPABILITIES,
+  EXTENDED_READONLY_CAPABILITIES,
+  EXTENDED_MUTATING_CAPABILITIES,
+  READONLY_MODE_CAPABILITIES,
+  isReadOnlyMode,
   allowCapabilitiesFor,
   applyApprovalMode,
   applySessionApprovalMode,
@@ -55,6 +78,26 @@ export interface CreateHarnessCupOptions {
   osSandbox?: 'auto' | 'strict' | 'off';
   checkpointOptions?: CheckpointManagerOptions;
   defaultSubagentBackground?: boolean;
+  /** When true, register all Wave 1 extended capability groups (git worktrees, browser, workflow, scheduler, code intel, bg tasks, skill resources, swarm board). */
+  enableExtendedTools?: boolean;
+  /** Optional browser session manager (passing this automatically registers browser.* capabilities). */
+  browserManager?: BrowserSessionManager;
+  /** Optional workflow dependencies (passing this automatically registers harness.plan.*, steps, ask_user, evaluator capabilities). */
+  workflowDeps?: WorkflowCapabilitiesDeps;
+  /** Optional automation scheduler (passing this automatically registers harness.schedule.* capabilities). */
+  scheduler?: AutomationScheduler;
+  /** Optional code intelligence facade (passing this automatically registers workspace.diagnostics/symbols/definition/references). */
+  codeIntel?: WorkspaceCodeIntelligence;
+  /** Optional background task manager (passing this automatically registers workspace.bg_* capabilities). */
+  bgTasks?: BackgroundTaskManager;
+  /** Optional swarm board (passing this automatically registers harness.swarm.* capabilities). */
+  swarmBoard?: SwarmBoard;
+  /** Optional user-global skills directory (passing this automatically registers harness.skill.resource). */
+  userSkillsDir?: string;
+  /** Allow outbound network inside OS-sandboxed workspace.bash / workspace.exec runs (default: false). */
+  allowNetwork?: boolean;
+  /** Optional POSIX resource limits applied to workspace.bash / workspace.exec runs. */
+  rlimits?: SandboxRlimits;
 }
 
 export function createHarnessCup(
@@ -96,19 +139,95 @@ export function createHarnessCup(
   const human = humanSubject(HUMAN_ID, workspace.root);
   runtime.grantbound = grantbound;
 
-  const capabilities = [
-    ...codingCapabilities(workspace, store, runtime),
+  const coreCapabilities: Capability[] = [
+    ...codingCapabilities(workspace, store, runtime, {
+      allowNetwork: opts.allowNetwork,
+      rlimits: opts.rlimits,
+    }),
     ...webCapabilities(workspace, runtime),
     subagentCreateCapability(workspace, runtime),
     subagentRunCapability(workspace, runtime),
     subagentStatusCapability(workspace, runtime),
     subagentCancelCapability(workspace, runtime),
   ];
-  for (const capability of capabilities) {
+  for (const capability of coreCapabilities) {
     grantbound.register(capability);
   }
 
-  allowCapabilitiesFor(grantbound, coder.id, capabilities.map(c => c.id), { allowDelegate: true });
+  const allCapabilityIds: string[] = coreCapabilities.map(c => c.id);
+  const enableExtended = opts.enableExtendedTools === true;
+
+  if (enableExtended) {
+    const subMsgCap = subagentMessageCapability(workspace, runtime);
+    grantbound.register(subMsgCap);
+    allCapabilityIds.push(subMsgCap.id);
+
+    const gitCaps = registerGitWorktreeCapabilities(grantbound, workspace, {
+      installExternalInputGuardrails: true,
+    });
+    allCapabilityIds.push(...gitCaps.map(c => c.id));
+  }
+
+  if (enableExtended || opts.browserManager) {
+    const browserManager = opts.browserManager ?? new BrowserSessionManager();
+    const browserCaps = registerBrowserCapabilities(grantbound, browserManager);
+    allCapabilityIds.push(...browserCaps.map(c => c.id));
+  }
+
+  if (enableExtended || opts.workflowDeps) {
+    const workflowDeps: WorkflowCapabilitiesDeps = opts.workflowDeps
+      ? {
+          workspace,
+          runtime,
+          store,
+          ...opts.workflowDeps,
+        }
+      : {
+          workflowStore: new WorkflowStateStore(':memory:'),
+          askUser: new AskUserManager(),
+          workspace,
+          runtime,
+          store,
+        };
+    const workflowCaps = registerWorkflowCapabilities(grantbound, workflowDeps);
+    allCapabilityIds.push(...workflowCaps.map(c => c.id));
+  }
+
+  if (enableExtended || opts.scheduler) {
+    const scheduler = opts.scheduler ?? new AutomationScheduler({
+      store: new AutomationStore(':memory:'),
+      onTrigger: async () => ({ summary: 'scheduled trigger' }),
+    });
+    const scheduleCaps = registerScheduleCapabilities(grantbound, scheduler);
+    allCapabilityIds.push(...scheduleCaps.map(c => c.id));
+  }
+
+  if (enableExtended || opts.codeIntel) {
+    const codeIntelCaps = registerCodeIntelCapabilities(grantbound, workspace, opts.codeIntel);
+    allCapabilityIds.push(...codeIntelCaps.map(c => c.id));
+  }
+
+  if (enableExtended || opts.bgTasks) {
+    const bgTasks = opts.bgTasks ?? new BackgroundTaskManager({
+      defaultCwd: workspace.root,
+      redact: secrets.createRedactor().redact,
+    });
+    const bgCaps = registerBackgroundTaskCapabilities(grantbound, bgTasks, workspace);
+    allCapabilityIds.push(...bgCaps.map(c => c.id));
+  }
+
+  if (enableExtended || opts.userSkillsDir !== undefined) {
+    const skillResCap = registerSkillResourceCapability(grantbound, workspace.root, opts.userSkillsDir);
+    allCapabilityIds.push(skillResCap.id);
+  }
+
+  if (enableExtended || opts.swarmBoard) {
+    const swarmBoard = opts.swarmBoard ?? new SwarmBoard({ dbPath: ':memory:' });
+    const swarmCaps = registerSwarmBoardCapabilities(grantbound, swarmBoard, coder.id);
+    allCapabilityIds.push(...swarmCaps.map(c => c.id));
+  }
+
+  allowCapabilitiesFor(grantbound, coder.id, allCapabilityIds, { allowDelegate: true });
   installDefaultResourcePolicies(grantbound, coder.id, human.id);
   applyApprovalMode(grantbound, approvalMode, coder.id);
   secrets.registerSecretResources(grantbound);

@@ -1,11 +1,25 @@
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { delimiter, dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { app, BrowserWindow, dialog, ipcMain, Menu, Notification, screen, session, shell, type MenuItemConstructorOptions, type WebContents } from 'electron';
-import { loadUserConfig, userConfigDir, type ApprovalMode } from '@grantbound/harness-engine';
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  Menu,
+  nativeTheme,
+  Notification,
+  screen,
+  session,
+  shell,
+  type MenuItemConstructorOptions,
+  type WebContents,
+} from 'electron';
+import { listWorktrees, loadUserConfig, userConfigDir, type ApprovalMode } from '@grantbound/harness-engine';
 import {
   HarnessSessionController,
   startHarnessServer,
@@ -170,6 +184,33 @@ function resolveAppIconPath(): string | undefined {
   return candidates.find(p => existsSync(p));
 }
 
+type StudioSystemTheme = 'dark' | 'light';
+
+type StudioShortcut =
+  | 'command-palette'
+  | 'quick-open-file'
+  | 'new-chat'
+  | 'toggle-sidebar'
+  | 'toggle-terminal'
+  | 'toggle-split-view'
+  | 'open-inbox';
+
+interface StudioNavigatePayload {
+  sessionId?: string;
+  tab?: 'chat' | 'inbox' | 'subagents' | 'automations';
+}
+
+interface NotificationSpec {
+  title: string;
+  body: string;
+  navigate: StudioNavigatePayload;
+}
+
+const ALLOWED_EDITOR_BINS = ['cursor', 'code', 'zed'] as const;
+type AllowedEditorBin = (typeof ALLOWED_EDITOR_BINS)[number];
+
+const PREVIEW_FRAME_SOURCES = "'self' http://127.0.0.1:* http://localhost:* http://[::1]:*";
+
 let activeServer: HarnessHttpServer | undefined;
 let activeAuthToken: string | undefined;
 let currentWorkspace: string | undefined;
@@ -194,6 +235,82 @@ function isTrustedStudioUrl(candidateUrl: string | undefined): boolean {
   }
 }
 
+function isLoopbackPreviewUrl(candidateUrl: string | undefined): boolean {
+  if (!candidateUrl) return false;
+  try {
+    const parsed = new URL(candidateUrl);
+    if (parsed.protocol !== 'http:') return false;
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedSubframeUrl(candidateUrl: string | undefined): boolean {
+  if (!candidateUrl) return false;
+  if (candidateUrl === 'about:blank' || candidateUrl === 'about:srcdoc') return true;
+  return isTrustedStudioUrl(candidateUrl) || isLoopbackPreviewUrl(candidateUrl);
+}
+
+function enhanceStudioCspForPreviews(csp: string): string {
+  const directives = csp
+    .split(';')
+    .map(part => part.trim())
+    .filter(Boolean);
+  let foundFrameSrc = false;
+  const updated = directives.map(dir => {
+    if (/^frame-src(?:\s|$)/i.test(dir)) {
+      foundFrameSrc = true;
+      const tokens = new Set(
+        dir
+          .split(/\s+/)
+          .slice(1)
+          .filter(tok => tok.toLowerCase() !== "'none'"),
+      );
+      for (const src of PREVIEW_FRAME_SOURCES.split(' ')) {
+        tokens.add(src);
+      }
+      return `frame-src ${[...tokens].join(' ')}`;
+    }
+    return dir;
+  });
+  if (!foundFrameSrc) {
+    updated.push(`frame-src ${PREVIEW_FRAME_SOURCES}`);
+  }
+  return updated.join('; ');
+}
+
+function allowStudioToFramePreview(
+  headers: Record<string, string[]>,
+  studioOrigin: string,
+): Record<string, string[]> {
+  const next: Record<string, string[]> = {};
+  for (const [key, values] of Object.entries(headers)) {
+    const lower = key.toLowerCase();
+    if (lower === 'x-frame-options') {
+      continue;
+    }
+    if (lower === 'content-security-policy') {
+      next[key] = values.map(csp =>
+        csp
+          .split(';')
+          .map(part => part.trim())
+          .filter(Boolean)
+          .map(dir =>
+            /^frame-ancestors(?:\s|$)/i.test(dir)
+              ? `frame-ancestors ${studioOrigin}`
+              : dir,
+          )
+          .join('; '),
+      );
+      continue;
+    }
+    next[key] = values;
+  }
+  return next;
+}
+
 function isSafeExternalUrl(candidateUrl: string): boolean {
   try {
     const parsed = new URL(candidateUrl);
@@ -203,24 +320,232 @@ function isSafeExternalUrl(candidateUrl: string): boolean {
   }
 }
 
-function attachApprovalNotifications(controller: HarnessSessionController): void {
+function currentSystemTheme(): StudioSystemTheme {
+  return nativeTheme.shouldUseDarkColors ? 'dark' : 'light';
+}
+
+function sendShortcutToFocusedWindow(shortcut: StudioShortcut): void {
+  const target = BrowserWindow.getFocusedWindow() ?? activeTargetWindow();
+  if (!target || target.isDestroyed()) return;
+  if (!isTrustedStudioUrl(target.webContents.getURL())) return;
+  target.webContents.send('studio:shortcut', shortcut);
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' ? (value as Record<string, unknown>) : undefined;
+}
+
+function asNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function truncateText(value: unknown, maxLen = 120): string {
+  const str = asNonEmptyString(value);
+  if (!str) return '';
+  const collapsed = str.replace(/\s+/g, ' ');
+  return collapsed.length > maxLen ? `${collapsed.slice(0, maxLen - 1)}…` : collapsed;
+}
+
+function buildNotificationSpec(event: unknown): NotificationSpec | null {
+  const evt = asRecord(event);
+  const type = asNonEmptyString(evt?.type);
+  if (!evt || !type) return null;
+
+  if (type === 'approval_required') {
+    const approval = asRecord(evt.approval);
+    const capId = asNonEmptyString(asRecord(approval?.capability)?.id) ?? 'Action';
+    const risk = asNonEmptyString(asRecord(approval?.preview)?.risk) ?? 'unknown';
+    const subagentName =
+      asNonEmptyString(approval?.subagentDisplayName)
+      ?? asNonEmptyString(approval?.subagentName)
+      ?? asNonEmptyString(evt.subagentDisplayName)
+      ?? asNonEmptyString(evt.subagentName)
+      ?? asNonEmptyString(asRecord(approval?.input)?.subagentName)
+      ?? asNonEmptyString(asRecord(asRecord(approval?.preview)?.input)?.subagentName);
+    const sessionId = asNonEmptyString(evt.sessionId);
+    const body = subagentName
+      ? `[${subagentName}] ${capId} (${risk} risk)`
+      : `${capId} (${risk} risk)`;
+    return {
+      title: 'Grantbound Approval Required',
+      body,
+      navigate: { sessionId, tab: sessionId ? 'chat' : 'inbox' },
+    };
+  }
+
+  if (type === 'ask_user_pending') {
+    const pending = asRecord(evt.pending) ?? asRecord(evt.question) ?? evt;
+    const sessionId = asNonEmptyString(evt.sessionId) ?? asNonEmptyString(pending?.sessionId);
+    const questions = Array.isArray(pending?.questions) ? pending.questions : [];
+    const firstQuestion = asNonEmptyString(asRecord(questions[0])?.question);
+    const promptTitle = asNonEmptyString(pending?.title);
+    const detail = truncateText(
+      promptTitle && firstQuestion && promptTitle !== firstQuestion
+        ? `${promptTitle}: ${firstQuestion}`
+        : (promptTitle ?? firstQuestion),
+    );
+    return {
+      title: 'Grantbound needs your input',
+      body: detail || 'An agent has a clarifying question for you.',
+      navigate: { sessionId, tab: sessionId ? 'chat' : 'inbox' },
+    };
+  }
+
+  if (type === 'run_finished') {
+    const result = asRecord(evt.result);
+    const stopReason = asNonEmptyString(result?.stopReason);
+    if (stopReason === 'awaiting_approval') return null;
+    const errorText = asNonEmptyString(result?.error) ?? asNonEmptyString(evt.error);
+    const failed = Boolean(errorText)
+      || (stopReason !== undefined && ['error', 'failed', 'loop_circuit_breaker', 'budget_exceeded', 'max_turns'].includes(stopReason));
+    const sessionId = asNonEmptyString(evt.sessionId) ?? asNonEmptyString(result?.sessionId);
+    const snippet = truncateText(errorText ?? result?.text);
+    return {
+      title: failed ? 'Task failed' : 'Task completed',
+      body: snippet || (failed ? `Run stopped (${stopReason ?? 'error'}).` : 'Grantbound finished your task.'),
+      navigate: { sessionId, tab: 'chat' },
+    };
+  }
+
+  if (type === 'subagent_finished') {
+    const run = asRecord(evt.run) ?? evt;
+    const name = asNonEmptyString(run?.displayName)
+      ?? asNonEmptyString(run?.name)
+      ?? asNonEmptyString(evt.subagentName)
+      ?? 'Subagent';
+    const status = asNonEmptyString(run?.status) ?? asNonEmptyString(evt.status) ?? 'completed';
+    const detail = truncateText(run?.error ?? run?.text ?? run?.goal);
+    const sessionId = asNonEmptyString(run?.parentSessionId)
+      ?? asNonEmptyString(run?.childSessionId)
+      ?? asNonEmptyString(evt.sessionId);
+    const body = status === 'failed'
+      ? `${name} failed${detail ? `: ${detail}` : ''}`
+      : `${name} (${status})${detail ? ` — ${detail}` : ''}`;
+    return {
+      title: 'Subagent finished',
+      body,
+      navigate: { sessionId, tab: 'subagents' },
+    };
+  }
+
+  if (type === 'automation_run') {
+    const run = asRecord(evt.run) ?? evt;
+    const status = asNonEmptyString(run?.status) ?? asNonEmptyString(evt.status);
+    if (status !== 'completed' && status !== 'failed' && status !== 'error') {
+      return null;
+    }
+    const failed = status === 'failed' || status === 'error';
+    const automationName = asNonEmptyString(asRecord(evt.automation)?.name)
+      ?? asNonEmptyString(evt.automationName)
+      ?? asNonEmptyString(run?.automationName)
+      ?? asNonEmptyString(run?.automationId)
+      ?? 'Automation';
+    const detail = truncateText(run?.error ?? run?.summary ?? evt.error ?? evt.summary);
+    const sessionId = asNonEmptyString(run?.sessionId) ?? asNonEmptyString(evt.sessionId);
+    return {
+      title: failed ? 'Automation failed' : 'Automation completed',
+      body: detail ? `${automationName}: ${detail}` : `${automationName} ${failed ? 'failed' : 'completed'}.`,
+      navigate: { sessionId, tab: 'automations' },
+    };
+  }
+
+  return null;
+}
+
+function attachStudioNotifications(controller: HarnessSessionController): void {
   unsubNotifications?.();
   unsubNotifications = controller.subscribe(event => {
     const anyFocused = [...openWindows].some(w => !w.isDestroyed() && w.isFocused());
-    if (event.type === 'approval_required' && !anyFocused && Notification.isSupported()) {
-      const note = new Notification({
-        title: 'Grantbound Approval Required',
-        body: `${event.approval.capability.id} (${event.approval.preview.risk} risk)`,
-      });
-      note.on('click', () => {
-        const target = activeTargetWindow();
-        if (!target) return;
-        if (target.isMinimized()) target.restore();
-        target.show();
-        target.focus();
-      });
-      note.show();
+    if (anyFocused || !Notification.isSupported()) return;
+    const spec = buildNotificationSpec(event);
+    if (!spec) return;
+    const note = new Notification({
+      title: spec.title,
+      body: spec.body,
+    });
+    note.on('click', () => {
+      const target = activeTargetWindow();
+      if (!target || target.isDestroyed()) return;
+      if (target.isMinimized()) target.restore();
+      target.show();
+      target.focus();
+      if (isTrustedStudioUrl(target.webContents.getURL())) {
+        target.webContents.send('studio:navigate', spec.navigate);
+      }
+    });
+    note.show();
+  });
+}
+
+function isPathWithinRoot(targetPath: string, rootPath: string): boolean {
+  const caseInsensitive = process.platform === 'win32' || process.platform === 'darwin';
+  const normalizedTarget = caseInsensitive ? targetPath.toLowerCase() : targetPath;
+  const normalizedRoot = caseInsensitive ? rootPath.toLowerCase() : rootPath;
+  const rel = relative(normalizedRoot, normalizedTarget);
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
+async function resolveAllowedWorkspacePath(rawPath: unknown): Promise<{ canonicalPath: string; isDirectory: boolean }> {
+  if (!currentWorkspace) {
+    throw new Error('No active workspace');
+  }
+  if (typeof rawPath !== 'string' || !rawPath.trim() || rawPath.includes('\0')) {
+    throw new Error('A valid file or folder path is required');
+  }
+  const trimmed = rawPath.trim();
+  const candidate = isAbsolute(trimmed) ? resolve(trimmed) : resolve(currentWorkspace, trimmed);
+  if (!existsSync(candidate)) {
+    throw new Error(`Path does not exist: ${trimmed}`);
+  }
+  const canonicalTarget = await realpath(candidate);
+
+  const allowedRoots: string[] = [];
+  try {
+    allowedRoots.push(await realpath(currentWorkspace));
+  } catch {
+    allowedRoots.push(resolve(currentWorkspace));
+  }
+  try {
+    const worktrees = await listWorktrees(currentWorkspace);
+    for (const wt of worktrees) {
+      if (!wt.path || !existsSync(wt.path)) continue;
+      try {
+        allowedRoots.push(await realpath(wt.path));
+      } catch {
+        // skip unreadable worktree root
+      }
     }
+  } catch {
+    // non-git workspaces simply validate against currentWorkspace
+  }
+
+  if (!allowedRoots.some(root => isPathWithinRoot(canonicalTarget, root))) {
+    throw new Error('Path is outside the active workspace and its worktrees');
+  }
+
+  const info = await stat(canonicalTarget);
+  return { canonicalPath: canonicalTarget, isDirectory: info.isDirectory() };
+}
+
+function tryLaunchEditor(bin: AllowedEditorBin, args: string[]): Promise<boolean> {
+  return new Promise(resolvePromise => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolvePromise(ok);
+    };
+    const child = execFile(bin, args, { windowsHide: true }, err => {
+      finish(!err);
+    });
+    child.on('error', () => finish(false));
+    const timer = setTimeout(() => {
+      child.unref();
+      finish(true);
+    }, 800);
   });
 }
 
@@ -263,7 +588,7 @@ async function ensureWorkspaceBackend(workspaceDir: string): Promise<string> {
     approvalMode,
     osSandbox: userCfg.osSandbox ?? 'auto',
   });
-  attachApprovalNotifications(controller);
+  attachStudioNotifications(controller);
 
   const server = await startHarnessServer(controller, {
     host: '127.0.0.1',
@@ -272,7 +597,7 @@ async function ensureWorkspaceBackend(workspaceDir: string): Promise<string> {
     staticDir: resolveGuiDir(),
     onWorkspaceSwitched: nextCtrl => {
       currentWorkspace = nextCtrl.workspace.root;
-      attachApprovalNotifications(nextCtrl);
+      attachStudioNotifications(nextCtrl);
     },
   });
 
@@ -307,7 +632,7 @@ async function createStudioWindow(initialWorkspace: string, options: { offsetFro
     minHeight: 640,
     title: 'Grantbound Studio',
     icon: iconPath,
-    backgroundColor: '#171513',
+    backgroundColor: currentSystemTheme() === 'dark' ? '#171513' : '#f8f7f4',
     webPreferences: {
       preload: resolve(here, './preload.cjs'),
       contextIsolation: true,
@@ -357,14 +682,21 @@ async function createStudioWindow(initialWorkspace: string, options: { offsetFro
     event.preventDefault();
   });
 
-  // Restrict top-level and subframe navigation strictly to the active local Studio server origin
+  // Keep main frame navigation strictly locked to the active local Studio server origin;
+  // allow embedded <iframe> subframes only for loopback dev previews and sandboxed srcdoc widgets.
   win.webContents.on('will-navigate', (event, targetUrl) => {
     if (!isTrustedStudioUrl(targetUrl)) {
       event.preventDefault();
     }
   });
   win.webContents.on('will-frame-navigate', details => {
-    if (!isTrustedStudioUrl(details.url)) {
+    if (details.isMainFrame !== false) {
+      if (!isTrustedStudioUrl(details.url)) {
+        details.preventDefault();
+      }
+      return;
+    }
+    if (!isAllowedSubframeUrl(details.url)) {
       details.preventDefault();
     }
   });
@@ -488,6 +820,75 @@ ipcMain.handle('grantbound:switch-workspace', async (event, workspaceDir: unknow
   return { workspace: target };
 });
 
+ipcMain.handle('studio:get-system-theme', event => {
+  const targetWin = activeTargetWindow(event.sender);
+  if (!targetWin || !isTrustedStudioUrl(event.senderFrame?.url)) {
+    throw new Error('Unauthorized IPC origin');
+  }
+  return currentSystemTheme();
+});
+
+ipcMain.handle('studio:open-in-editor', async (event, pathArg: unknown, optionsArg?: unknown) => {
+  const targetWin = activeTargetWindow(event.sender);
+  if (!targetWin || !isTrustedStudioUrl(event.senderFrame?.url)) {
+    throw new Error('Unauthorized IPC origin');
+  }
+
+  let rawPath: unknown = pathArg;
+  let optsRecord: Record<string, unknown> | undefined = asRecord(optionsArg);
+  if (typeof pathArg === 'object' && pathArg !== null) {
+    const obj = pathArg as Record<string, unknown>;
+    rawPath = obj.path;
+    optsRecord = optsRecord ?? obj;
+  }
+
+  const { canonicalPath, isDirectory } = await resolveAllowedWorkspacePath(rawPath);
+
+  const rawLine = optsRecord?.line;
+  const rawColumn = optsRecord?.column;
+  const line = typeof rawLine === 'number' && Number.isInteger(rawLine) && rawLine > 0 ? rawLine : undefined;
+  const column = typeof rawColumn === 'number' && Number.isInteger(rawColumn) && rawColumn > 0 ? rawColumn : undefined;
+  const preferredEditor = typeof optsRecord?.editor === 'string'
+    && (ALLOWED_EDITOR_BINS as readonly string[]).includes(optsRecord.editor)
+    ? (optsRecord.editor as AllowedEditorBin)
+    : undefined;
+
+  const candidates: AllowedEditorBin[] = preferredEditor
+    ? [preferredEditor, ...ALLOWED_EDITOR_BINS.filter(bin => bin !== preferredEditor)]
+    : [...ALLOWED_EDITOR_BINS];
+
+  for (const bin of candidates) {
+    let args: string[];
+    if (!isDirectory && line !== undefined) {
+      const targetWithPos = column !== undefined
+        ? `${canonicalPath}:${line}:${column}`
+        : `${canonicalPath}:${line}`;
+      args = bin === 'zed' ? [targetWithPos] : ['-g', targetWithPos];
+    } else {
+      args = [canonicalPath];
+    }
+    if (await tryLaunchEditor(bin, args)) {
+      return { ok: true, editor: bin, path: canonicalPath };
+    }
+  }
+
+  const fallbackErr = await shell.openPath(canonicalPath);
+  if (fallbackErr) {
+    return { ok: false, error: fallbackErr, path: canonicalPath };
+  }
+  return { ok: true, editor: 'system', path: canonicalPath };
+});
+
+ipcMain.handle('studio:reveal-path', async (event, pathArg: unknown) => {
+  const targetWin = activeTargetWindow(event.sender);
+  if (!targetWin || !isTrustedStudioUrl(event.senderFrame?.url)) {
+    throw new Error('Unauthorized IPC origin');
+  }
+  const { canonicalPath } = await resolveAllowedWorkspacePath(pathArg);
+  shell.showItemInFolder(canonicalPath);
+  return { ok: true, path: canonicalPath };
+});
+
 async function resolveInitialWorkspace(): Promise<string> {
   if (process.env.GRANTBOUND_WORKSPACE) return process.env.GRANTBOUND_WORKSPACE;
   const cwd = process.cwd();
@@ -567,6 +968,11 @@ function setupApplicationMenu(initialWorkspace: string): void {
       label: 'File',
       submenu: [
         {
+          label: 'New Chat',
+          accelerator: 'CmdOrCtrl+N',
+          click: () => { sendShortcutToFocusedWindow('new-chat'); },
+        },
+        {
           label: 'New Window',
           accelerator: 'CmdOrCtrl+Shift+N',
           click: () => {
@@ -579,6 +985,11 @@ function setupApplicationMenu(initialWorkspace: string): void {
           label: 'Open Folder…',
           accelerator: 'CmdOrCtrl+O',
           click: () => { void openFolderAction(); },
+        },
+        {
+          label: 'Quick Open File…',
+          accelerator: 'CmdOrCtrl+P',
+          click: () => { sendShortcutToFocusedWindow('quick-open-file'); },
         },
         { type: 'separator' },
         isMac ? { role: 'close' } : { role: 'quit' },
@@ -599,9 +1010,39 @@ function setupApplicationMenu(initialWorkspace: string): void {
     {
       label: 'View',
       submenu: [
+        {
+          label: 'Command Palette…',
+          accelerator: 'CmdOrCtrl+K',
+          click: () => { sendShortcutToFocusedWindow('command-palette'); },
+        },
+        {
+          label: 'Open Inbox',
+          accelerator: 'CmdOrCtrl+Shift+I',
+          click: () => { sendShortcutToFocusedWindow('open-inbox'); },
+        },
+        { type: 'separator' },
+        {
+          label: 'Toggle Sidebar',
+          accelerator: 'CmdOrCtrl+B',
+          click: () => { sendShortcutToFocusedWindow('toggle-sidebar'); },
+        },
+        {
+          label: 'Toggle Terminal',
+          accelerator: 'CmdOrCtrl+J',
+          click: () => { sendShortcutToFocusedWindow('toggle-terminal'); },
+        },
+        {
+          label: 'Toggle Split View',
+          accelerator: 'CmdOrCtrl+Shift+D',
+          click: () => { sendShortcutToFocusedWindow('toggle-split-view'); },
+        },
+        { type: 'separator' },
         { role: 'reload' },
         { role: 'forceReload' },
-        { role: 'toggleDevTools' },
+        {
+          role: 'toggleDevTools',
+          accelerator: isMac ? 'Alt+Command+I' : 'F12',
+        },
         { type: 'separator' },
         { role: 'resetZoom' },
         { role: 'zoomIn' },
@@ -635,19 +1076,83 @@ function setupApplicationMenu(initialWorkspace: string): void {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
+function setupSessionSecurityHandlers(): void {
+  // Never leak Studio's httpOnly gb_session cookie to other localhost/127.0.0.1 preview ports
+  session.defaultSession.webRequest.onBeforeSendHeaders((details, callback) => {
+    if (!isTrustedStudioUrl(details.url) && details.requestHeaders) {
+      for (const key of Object.keys(details.requestHeaders)) {
+        if (key.toLowerCase() === 'cookie') {
+          const filtered = details.requestHeaders[key]
+            .split(';')
+            .map(part => part.trim())
+            .filter(part => part && !part.startsWith('gb_session='))
+            .join('; ');
+          if (filtered) {
+            details.requestHeaders[key] = filtered;
+          } else {
+            delete details.requestHeaders[key];
+          }
+        }
+      }
+    }
+    callback({ requestHeaders: details.requestHeaders });
+  });
+
+  // Preserve strict Studio CSP while permitting embedded loopback dev previews & sandboxed srcdoc iframes
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    const headers = details.responseHeaders ?? {};
+    if (details.resourceType === 'mainFrame' && isTrustedStudioUrl(details.url)) {
+      const next: Record<string, string[]> = { ...headers };
+      const cspKey = Object.keys(next).find(k => k.toLowerCase() === 'content-security-policy');
+      if (cspKey && Array.isArray(next[cspKey]) && next[cspKey].length > 0) {
+        next[cspKey] = next[cspKey].map(enhanceStudioCspForPreviews);
+      }
+      callback({ responseHeaders: next });
+      return;
+    }
+
+    if (
+      details.resourceType === 'subFrame'
+      && isLoopbackPreviewUrl(details.url)
+      && !isTrustedStudioUrl(details.url)
+      && activeServer
+    ) {
+      const studioOrigin = new URL(activeServer.url).origin;
+      callback({ responseHeaders: allowStudioToFramePreview(headers, studioOrigin) });
+      return;
+    }
+
+    callback({ responseHeaders: headers });
+  });
+
+  // Scope media permission strictly to the trusted Studio origin (never embedded preview/artifact iframes)
+  session.defaultSession.setPermissionCheckHandler((webContents, permission, requestingOrigin) => {
+    if (!webContents) return false;
+    const originToCheck = requestingOrigin || webContents.getURL();
+    return isTrustedStudioUrl(originToCheck) && permission === 'media';
+  });
+  session.defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
+    const originToCheck = details?.requestingUrl || webContents.getURL();
+    callback(isTrustedStudioUrl(originToCheck) && permission === 'media');
+  });
+}
+
+const handleNativeThemeUpdated = (): void => {
+  const theme = currentSystemTheme();
+  for (const win of openWindows) {
+    if (win.isDestroyed()) continue;
+    if (!isTrustedStudioUrl(win.webContents.getURL())) continue;
+    win.webContents.send('studio:system-theme-changed', theme);
+  }
+};
+
 app.whenReady()
   .then(async () => {
     hydrateShellPath();
     const initialWorkspace = await resolveInitialWorkspace();
     setupApplicationMenu(initialWorkspace);
-    session.defaultSession.setPermissionCheckHandler((webContents, permission) => {
-      if (!webContents) return false;
-      return isTrustedStudioUrl(webContents.getURL()) && permission === 'media';
-    });
-    session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
-      const url = webContents.getURL();
-      callback(isTrustedStudioUrl(url) && permission === 'media');
-    });
+    setupSessionSecurityHandlers();
+    nativeTheme.on('updated', handleNativeThemeUpdated);
     await createStudioWindow(initialWorkspace);
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) {
@@ -674,6 +1179,7 @@ app.on('before-quit', event => {
   for (const win of openWindows) {
     saveWindowState(win);
   }
+  nativeTheme.removeListener('updated', handleNativeThemeUpdated);
   unsubNotifications?.();
   unsubNotifications = undefined;
   if (activeServer) {

@@ -8,6 +8,7 @@ import {
   type SessionSummaryDto,
 } from '../types';
 import {
+  ActivityIcon,
   BrainIcon,
   ChevronDownIcon,
   EditIcon,
@@ -21,6 +22,7 @@ import {
   SettingsIcon,
   SidebarIcon,
   TrashIcon,
+  ZapIcon,
 } from './Icons';
 
 interface SidebarProps {
@@ -34,11 +36,17 @@ interface SidebarProps {
   activeSessionId: string | null;
   activeNav: NavSection;
   connectorsCount: number;
+  automationsCount?: number;
   pendingApprovalCount: number;
+  pendingQuestionCount?: number;
   pendingApprovalsBySession?: Record<string, number>;
+  pendingQuestionsBySession?: Record<string, number>;
+  runningSessions?: Set<string>;
+  sessionWorktrees?: Record<string, string>;
   installEvent: BeforeInstallPromptEvent | null;
   onTriggerInstall: () => void;
   onNewChat: () => void;
+  onOpenCommandPalette?: () => void;
   onSelectSession: (sessionId: string) => void;
   onRenameSession: (sessionId: string, title: string) => Promise<void>;
   onForkSession: (sessionId: string) => Promise<void>;
@@ -49,6 +57,8 @@ interface SidebarProps {
   onSwitchWorkspace: (path: string) => void;
   onRequestDeleteProject?: (path: string) => void;
 }
+
+const EMPTY_SET: Set<string> = new Set();
 
 export const Sidebar = React.memo(function Sidebar({
   collapsed,
@@ -61,11 +71,17 @@ export const Sidebar = React.memo(function Sidebar({
   activeSessionId,
   activeNav,
   connectorsCount,
+  automationsCount = 0,
   pendingApprovalCount,
+  pendingQuestionCount = 0,
   pendingApprovalsBySession = {},
+  pendingQuestionsBySession = {},
+  runningSessions = EMPTY_SET,
+  sessionWorktrees = {},
   installEvent,
   onTriggerInstall,
   onNewChat,
+  onOpenCommandPalette,
   onSelectSession,
   onRenameSession,
   onForkSession,
@@ -83,6 +99,10 @@ export const Sidebar = React.memo(function Sidebar({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const switcherRef = useRef<HTMLDivElement | null>(null);
+
+  const needsYouCount = pendingApprovalCount + pendingQuestionCount;
+  const isMac = typeof navigator !== 'undefined' && /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent);
+  const cmdKeyLabel = isMac ? '⌘K' : 'Ctrl+K';
 
   useEffect(() => {
     if (!projectsOpen) return;
@@ -113,9 +133,10 @@ export const Sidebar = React.memo(function Sidebar({
     if (!q) return sessions;
     return sessions.filter(s =>
       (s.title ?? s.preview ?? s.runId).toLowerCase().includes(q)
-      || (s.approvalMode ?? '').toLowerCase().includes(q),
+      || (s.approvalMode ?? '').toLowerCase().includes(q)
+      || (s.worktreeBranch ?? sessionWorktrees[s.runId] ?? '').toLowerCase().includes(q),
     );
-  }, [sessions, search]);
+  }, [sessions, search, sessionWorktrees]);
 
   const groupedSessions = useMemo(() => {
     const order = ['Today', 'Yesterday', 'Previous 7 days', 'Earlier'];
@@ -149,22 +170,49 @@ export const Sidebar = React.memo(function Sidebar({
   if (collapsed && !mobileOpen) {
     return (
       <aside className="sidebar sidebar-collapsed" aria-label="Primary navigation">
-        <button type="button" className="icon-btn" title="Expand sidebar" onClick={onToggleCollapse}>
+        <button type="button" className="icon-btn" title="Expand sidebar (Cmd+B)" onClick={onToggleCollapse}>
           <SidebarIcon size={17} />
         </button>
-        <button type="button" className="icon-btn accent-icon" title="New chat" onClick={onNewChat}>
+        <button type="button" className="icon-btn accent-icon" title="New chat (Cmd+N)" onClick={onNewChat}>
           <PlusIcon size={17} />
+        </button>
+        {onOpenCommandPalette && (
+          <button
+            type="button"
+            className="icon-btn"
+            title={`Command Palette (${cmdKeyLabel})`}
+            onClick={onOpenCommandPalette}
+          >
+            <SearchIcon size={17} />
+          </button>
+        )}
+        <button
+          type="button"
+          className={`icon-btn icon-btn-badged ${activeNav === 'inbox' ? 'active' : ''}`}
+          title={needsYouCount > 0 ? `Inbox (${needsYouCount} needs you)` : 'Inbox'}
+          onClick={() => onSelectNav('inbox')}
+        >
+          <ActivityIcon size={17} />
+          {needsYouCount > 0 && <span className="rail-badge warn">{needsYouCount}</span>}
         </button>
         <button
           type="button"
           className={`icon-btn icon-btn-badged ${activeNav === 'chat' ? 'active' : ''}`}
-          title={pendingApprovalCount > 0 ? `Chat (${pendingApprovalCount} pending approval${pendingApprovalCount === 1 ? '' : 's'})` : 'Chat'}
+          title={runningSessions.size > 0 ? `Chat (${runningSessions.size} running)` : 'Chat'}
           onClick={() => onSelectNav('chat')}
         >
           <MessageIcon size={17} />
-          {pendingApprovalCount > 0 && <span className="rail-badge warn">{pendingApprovalCount}</span>}
+          {runningSessions.size > 0 && <span className="rail-badge info">{runningSessions.size}</span>}
         </button>
         <div className="sidebar-spacer" />
+        <button
+          type="button"
+          className={`icon-btn ${activeNav === 'automations' ? 'active' : ''}`}
+          title="Automations"
+          onClick={() => onSelectNav('automations')}
+        >
+          <ZapIcon size={17} />
+        </button>
         <button
           type="button"
           className={`icon-btn ${activeNav === 'connectors' ? 'active' : ''}`}
@@ -200,15 +248,30 @@ export const Sidebar = React.memo(function Sidebar({
           <GrantboundLogo size={24} />
           <span className="sidebar-brand-title">Grantbound Studio</span>
         </div>
-        {mobileOpen && onCloseMobile ? (
-          <button type="button" className="icon-btn" title="Close menu" aria-label="Close navigation menu" onClick={onCloseMobile}>
-            ×
-          </button>
-        ) : (
-          <button type="button" className="icon-btn" title="Collapse sidebar" onClick={onToggleCollapse}>
-            <SidebarIcon size={16} />
-          </button>
-        )}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+          {onOpenCommandPalette && (
+            <button
+              type="button"
+              className="icon-btn"
+              title={`Command Palette & Search (${cmdKeyLabel})`}
+              aria-label="Open command palette"
+              onClick={onOpenCommandPalette}
+              style={{ width: 'auto', padding: '0 7px', fontSize: 11, fontFamily: 'var(--mono)', gap: 4 }}
+            >
+              <SearchIcon size={13} />
+              <span>{cmdKeyLabel}</span>
+            </button>
+          )}
+          {mobileOpen && onCloseMobile ? (
+            <button type="button" className="icon-btn" title="Close menu" aria-label="Close navigation menu" onClick={onCloseMobile}>
+              ×
+            </button>
+          ) : (
+            <button type="button" className="icon-btn" title="Collapse sidebar (Cmd+B)" onClick={onToggleCollapse}>
+              <SidebarIcon size={16} />
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Project / Workspace Switcher */}
@@ -321,7 +384,7 @@ export const Sidebar = React.memo(function Sidebar({
         )}
       </div>
 
-      {/* New Chat Button */}
+      {/* New Chat & Inbox Quick Actions */}
       <div className="sidebar-actions">
         <button type="button" className="new-chat-btn" onClick={onNewChat}>
           <PlusIcon size={15} />
@@ -334,14 +397,36 @@ export const Sidebar = React.memo(function Sidebar({
         )}
       </div>
 
+      {/* Primary Top-Level Inbox Entry */}
+      <div style={{ padding: '0 10px 6px' }}>
+        <button
+          type="button"
+          className={`nav-item ${activeNav === 'inbox' ? 'active' : ''}`}
+          onClick={() => onSelectNav('inbox')}
+          style={{ width: '100%' }}
+        >
+          <ActivityIcon size={15} />
+          <span>Inbox</span>
+          {needsYouCount > 0 ? (
+            <span className="nav-badge warn" title={`${needsYouCount} item${needsYouCount === 1 ? '' : 's'} needing your attention`}>
+              {needsYouCount} Needs You
+            </span>
+          ) : runningSessions.size > 0 ? (
+            <span className="nav-badge" title={`${runningSessions.size} active chat${runningSessions.size === 1 ? '' : 's'}`}>
+              {runningSessions.size} live
+            </span>
+          ) : null}
+        </button>
+      </div>
+
       {/* Chat Search */}
       <div className="sidebar-search">
         <SearchIcon size={13} className="sidebar-search-icon" />
         <input
           value={search}
           onChange={e => setSearch(e.target.value)}
-          placeholder="Search chats…"
-          aria-label="Search chats"
+          placeholder="Filter chats…"
+          aria-label="Filter chats"
         />
       </div>
 
@@ -365,17 +450,29 @@ export const Sidebar = React.memo(function Sidebar({
                 const isConfirmingDelete = confirmDeleteId === s.runId;
                 const isDeleting = deletingId === s.runId;
                 const displayTitle = s.title || s.preview || 'New chat';
-                const pendingForThread = pendingApprovalsBySession[s.runId] ?? 0;
+                const pendingApprovals = pendingApprovalsBySession[s.runId] ?? 0;
+                const pendingQuestions = pendingQuestionsBySession[s.runId] ?? 0;
+                const pendingForThread = pendingApprovals + pendingQuestions;
+                const isRunningThread = runningSessions.has(s.runId);
+                const worktreeLabel = s.worktreeBranch || sessionWorktrees[s.runId] || (s.worktreePath ? basenamePath(s.worktreePath) : '');
 
                 return (
                   <div
                     key={s.runId}
-                    className={`thread-row ${isActive ? 'active' : ''}`}
+                    className={`thread-row ${isActive ? 'active' : ''} ${isRunningThread ? 'is-running' : ''}`}
                     onClick={() => {
                       if (!isEditing && !isConfirmingDelete) onSelectSession(s.runId);
                     }}
                   >
-                    <MessageIcon size={14} className="thread-icon" />
+                    {isRunningThread ? (
+                      <span
+                        className="tool-dot status-running pulse-dot sidebar-running-dot"
+                        title="Agent is actively running"
+                        aria-label="Running"
+                      />
+                    ) : (
+                      <MessageIcon size={14} className="thread-icon" />
+                    )}
                     <div className="thread-main">
                       {isEditing ? (
                         <input
@@ -416,8 +513,32 @@ export const Sidebar = React.memo(function Sidebar({
                           <div className="thread-sub">
                             <span className={`mode-dot tone-${modeInfo.tone}`} title={`Mode: ${modeInfo.label}`} />
                             <span>{modeInfo.shortLabel}</span>
+                            {worktreeLabel && (
+                              <>
+                                <span>·</span>
+                                <span
+                                  className="thread-worktree-badge"
+                                  title={`Worktree: ${worktreeLabel}`}
+                                  style={{
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: 3,
+                                    fontFamily: 'var(--mono)',
+                                    fontSize: 10,
+                                    color: 'var(--info)',
+                                    maxWidth: 88,
+                                    overflow: 'hidden',
+                                    textOverflow: 'ellipsis',
+                                    whiteSpace: 'nowrap',
+                                  }}
+                                >
+                                  <ForkIcon size={10} />
+                                  {worktreeLabel}
+                                </span>
+                              </>
+                            )}
                             <span>·</span>
-                            <span>{formatRelativeTime(s.lastAt)}</span>
+                            <span>{isRunningThread ? 'running' : formatRelativeTime(s.lastAt)}</span>
                           </div>
                         </>
                       )}
@@ -426,7 +547,7 @@ export const Sidebar = React.memo(function Sidebar({
                     {pendingForThread > 0 && !isEditing && !isConfirmingDelete && (
                       <span
                         className="nav-badge warn"
-                        title={`${pendingForThread} pending approval${pendingForThread === 1 ? '' : 's'} in this chat`}
+                        title={`${pendingForThread} item${pendingForThread === 1 ? '' : 's'} needing your response in this chat`}
                       >
                         {pendingForThread}
                       </span>
@@ -481,9 +602,18 @@ export const Sidebar = React.memo(function Sidebar({
           >
             <MessageIcon size={16} />
             <span>Back to Chat</span>
-            {pendingApprovalCount > 0 && <span className="nav-badge warn">{pendingApprovalCount}</span>}
+            {needsYouCount > 0 && <span className="nav-badge warn">{needsYouCount}</span>}
           </button>
         )}
+        <button
+          type="button"
+          className={`nav-item ${activeNav === 'automations' ? 'active' : ''}`}
+          onClick={() => onSelectNav('automations')}
+        >
+          <ZapIcon size={16} />
+          <span>Automations</span>
+          {automationsCount > 0 && <span className="nav-badge">{automationsCount}</span>}
+        </button>
         <button
           type="button"
           className={`nav-item ${activeNav === 'connectors' ? 'active' : ''}`}

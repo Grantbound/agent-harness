@@ -3,7 +3,6 @@ import { apiFetch, apiJson, formatCapabilityLabel, formatRelativeTime } from '..
 import { startWavRecording, type ActiveRecording } from '../audio';
 import type { AuthorizedViewDto } from '../grantbound-renderer';
 import {
-  APPROVAL_MODES,
   THINKING_LEVEL_OPTIONS,
   type AllowlistRuleDto,
   type ApprovalMode,
@@ -33,19 +32,233 @@ import {
   CheckIcon,
   ChevronDownIcon,
   ChevronRightIcon,
+  CopyIcon,
   EditIcon,
   InfoIcon,
   KeyIcon,
   MicIcon,
   MoonIcon,
   PlusIcon,
+  RefreshIcon,
   SettingsIcon,
   ShieldIcon,
   SunIcon,
   TerminalIcon,
   TrashIcon,
   UndoIcon,
+  XIcon,
 } from './Icons';
+
+export type ExtendedApprovalMode = 'ask' | 'allowlist' | 'plan' | 'explore' | 'debug' | 'turbo' | 'autonomous';
+export type ThemePreference = 'system' | 'dark' | 'light';
+export type LayoutModePreference = 'engineering' | 'knowledge';
+
+interface ExtendedModeMeta {
+  id: ExtendedApprovalMode;
+  label: string;
+  shortLabel: string;
+  roleTag: string;
+  tagline: string;
+  description: string;
+  guardrailNote: string;
+  tone: 'neutral' | 'info' | 'warn' | 'danger';
+}
+
+const ALL_APPROVAL_MODES: ExtendedModeMeta[] = [
+  {
+    id: 'ask',
+    label: 'Ask every time',
+    shortLabel: 'Ask',
+    roleTag: 'Safest',
+    tagline: 'Confirm every write, edit, command, and subagent',
+    description:
+      'Read-only tools run freely. Every file edit, file creation, shell command, and subagent call pauses for your explicit approval—even if it matches an allowlist rule.',
+    guardrailNote: 'Strictest interactive mode (Grantbound policy priority 28).',
+    tone: 'neutral',
+  },
+  {
+    id: 'allowlist',
+    label: 'Allowlist',
+    shortLabel: 'Allowlist',
+    roleTag: 'Recommended',
+    tagline: 'Auto-run trusted rules, ask for everything else',
+    description:
+      'Actions matching your Allowlist rules (such as specific tools, command prefixes like "npm test", or paths like "src/") run automatically. Everything else asks for confirmation.',
+    guardrailNote: 'Allowlist rules (priority 25–26) override default prompts (priority 22).',
+    tone: 'info',
+  },
+  {
+    id: 'plan',
+    label: 'Plan first',
+    shortLabel: 'Plan',
+    roleTag: 'Review gate',
+    tagline: 'Draft an inspectable implementation plan before mutating files',
+    description:
+      'Agent inspects the codebase and drafts a structured plan with inline comments. Mutating writes and shell commands stay gated until you approve the plan.',
+    guardrailNote: 'Plan approval gate enforced before execution (Grantbound policy).',
+    tone: 'info',
+  },
+  {
+    id: 'explore',
+    label: 'Explore (read-only)',
+    shortLabel: 'Explore',
+    roleTag: 'Read-only',
+    tagline: 'Strict read-only codebase exploration & Q&A',
+    description:
+      'Permits reading files, searching symbols, and inspecting git status/diffs while hard-blocking all file edits, writes, and shell mutations.',
+    guardrailNote: 'Mutating capabilities denied by default at policy evaluation time.',
+    tone: 'neutral',
+  },
+  {
+    id: 'debug',
+    label: 'Debug',
+    shortLabel: 'Debug',
+    roleTag: 'Diagnostics',
+    tagline: 'Fast diagnostic inspection with guarded file edits',
+    description:
+      'Optimized for reproducing bugs, inspecting logs, running tests, and analyzing stack traces while still requiring confirmation before modifying project files.',
+    guardrailNote: 'Priority-50 untrusted-input guardrails remain strictly enforced.',
+    tone: 'info',
+  },
+  {
+    id: 'turbo',
+    label: 'Turbo',
+    shortLabel: 'Turbo',
+    roleTag: 'Fast',
+    tagline: 'Fast-track workspace edits and shell commands',
+    description:
+      'Auto-approves workspace file writes, edits, shell commands, script execution, and subagents in this chat. External MCP connectors still keep their own confirmation rules.',
+    guardrailNote: 'Priority-50 untrusted-input guardrails remain strictly enforced.',
+    tone: 'warn',
+  },
+  {
+    id: 'autonomous',
+    label: 'Autonomous',
+    shortLabel: 'Autonomous',
+    roleTag: 'Full auto',
+    tagline: 'Run all granted capabilities without prompts',
+    description:
+      'Runs every capability already authorized for this agent in this chat without per-call confirmation prompts. Unauthorized capabilities remain denied by default.',
+    guardrailNote: 'Untrusted external inputs still escalate high-risk tools to human review (priority 50).',
+    tone: 'danger',
+  },
+];
+
+interface EngineKnobsDto {
+  tokenBudget?: number;
+  toolDeferralThreshold?: number;
+  maxToolCallsPerTurn?: number;
+  allowNetwork?: boolean;
+  rlimits?: { cpuSeconds?: number; maxFiles?: number };
+  blockedBashPatterns?: string[];
+}
+
+interface WorkspaceTrustDto {
+  workspace: string;
+  trusted: boolean;
+  trustedWorkspaces: string[];
+}
+
+interface DaemonStatusDto {
+  platform: string;
+  manager: 'launchd' | 'systemd' | 'unsupported';
+  supported: boolean;
+  installed: boolean;
+  running: boolean;
+  unitPath: string;
+  template: string;
+  installHint: string;
+  uninstallHint: string;
+}
+
+interface RemotePairingDto {
+  url: string;
+  host: string;
+  port: number;
+  loopbackOnly: boolean;
+  lanAddresses: string[];
+  lanUrls: string[];
+  authRequired: boolean;
+  tokenHint: { configured: boolean; hint: string | null; length: number };
+}
+
+interface WorkspaceUsageDto {
+  sessionCount: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  totalTokens: number;
+  estimatedUsd: number;
+}
+
+interface DotenvImportResultDto {
+  imported: Array<{ name: string; scope: string; hint: string; allow: string[] }>;
+  skipped: Array<{ name: string; reason: string }>;
+}
+
+async function localApiJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, {
+    ...init,
+    credentials: 'same-origin',
+    headers: {
+      ...(init?.body ? { 'content-type': 'application/json' } : {}),
+      ...(init?.headers ?? {}),
+    },
+  });
+  const text = await res.text();
+  let data: unknown = {};
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = { error: text };
+    }
+  }
+  if (!res.ok) {
+    const msg =
+      data && typeof data === 'object' && 'error' in data && typeof (data as { error?: unknown }).error === 'string'
+        ? (data as { error: string }).error
+        : `Request failed (HTTP ${res.status})`;
+    throw new Error(msg);
+  }
+  return data as T;
+}
+
+function readStoredThemePref(fallback: 'dark' | 'light' | 'system'): ThemePreference {
+  try {
+    const raw = window.localStorage.getItem('grantbound.theme');
+    if (raw === 'system' || raw === 'dark' || raw === 'light') return raw;
+  } catch {
+    // ignore storage failures
+  }
+  return fallback;
+}
+
+function readStoredLayoutMode(fallback?: LayoutModePreference): LayoutModePreference {
+  if (fallback === 'engineering' || fallback === 'knowledge') return fallback;
+  try {
+    const raw = window.localStorage.getItem('grantbound.layoutMode');
+    if (raw === 'engineering' || raw === 'knowledge') return raw;
+  } catch {
+    // ignore storage failures
+  }
+  return 'engineering';
+}
+
+function resolveSystemTheme(): 'dark' | 'light' {
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+  }
+  return 'dark';
+}
+
+function formatCompactNumber(n: number): string {
+  if (!Number.isFinite(n)) return '0';
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(Math.round(n));
+}
 
 export interface SettingsUpdatePatch {
   provider?: ProviderKind;
@@ -64,6 +277,12 @@ export interface SettingsUpdatePatch {
   osSandbox?: 'auto' | 'strict' | 'off';
   theme?: 'dark' | 'light';
   voice?: VoiceConfigDto;
+  tokenBudget?: number | null;
+  toolDeferralThreshold?: number | null;
+  maxToolCallsPerTurn?: number | null;
+  allowNetwork?: boolean;
+  rlimits?: { cpuSeconds?: number; maxFiles?: number } | null;
+  blockedBashPatterns?: string[] | null;
 }
 
 export interface ModelProfileUpsertPayload {
@@ -193,8 +412,11 @@ function inferProviderTile(provider: ProviderKind, baseUrl: string): ProviderTil
 interface SettingsPageProps {
   activeTab: SettingsTab;
   onSelectTab: (tab: SettingsTab) => void;
-  theme: 'dark' | 'light';
+  theme: 'dark' | 'light' | 'system';
   onChangeTheme: (theme: 'dark' | 'light') => void;
+  onChangeThemePreference?: (theme: ThemePreference) => void;
+  layoutMode?: LayoutModePreference;
+  onChangeLayoutMode?: (mode: LayoutModePreference) => void;
   settings: StudioSettingsDto | null;
   activeSessionId: string | null;
   coderView: AuthorizedViewDto | null;
@@ -369,6 +591,9 @@ export function SettingsPage({
   onSelectTab,
   theme,
   onChangeTheme,
+  onChangeThemePreference,
+  layoutMode,
+  onChangeLayoutMode,
   settings,
   activeSessionId,
   coderView,
@@ -417,7 +642,7 @@ export function SettingsPage({
   const [showCustomBaseUrl, setShowCustomBaseUrl] = useState(false);
   const [cliPath, setCliPath] = useState('');
   const [apiKey, setApiKey] = useState('');
-  const [defaultMode, setDefaultMode] = useState<ApprovalMode>('ask');
+  const [defaultMode, setDefaultMode] = useState<ExtendedApprovalMode>('ask');
   const [osSandbox, setOsSandbox] = useState<'auto' | 'strict' | 'off'>('auto');
   const [reasoningEffort, setReasoningEffort] = useState('');
   const [maxOutputTokens, setMaxOutputTokens] = useState('');
@@ -425,6 +650,32 @@ export function SettingsPage({
   const [maxTurns, setMaxTurns] = useState('');
   const [postEditCommand, setPostEditCommand] = useState('');
   const [verifyOnStopCommand, setVerifyOnStopCommand] = useState('');
+
+  // Wave 3 Engine & Sandbox Knobs
+  const [tokenBudget, setTokenBudget] = useState('');
+  const [toolDeferralThreshold, setToolDeferralThreshold] = useState('');
+  const [maxToolCallsPerTurn, setMaxToolCallsPerTurn] = useState('');
+  const [allowNetwork, setAllowNetwork] = useState(false);
+  const [rlimitCpuSeconds, setRlimitCpuSeconds] = useState('');
+  const [rlimitMaxFiles, setRlimitMaxFiles] = useState('');
+  const [blockedBashPatterns, setBlockedBashPatterns] = useState<string[]>([]);
+  const [newBlockedPattern, setNewBlockedPattern] = useState('');
+
+  // Appearance & Adaptive Layout preferences
+  const [themePref, setThemePref] = useState<ThemePreference>(() => readStoredThemePref(theme));
+  const [layoutModeState, setLayoutModeState] = useState<LayoutModePreference>(() => readStoredLayoutMode(layoutMode));
+
+  // Workspace Trust, Background Daemon, Remote Pairing & Usage summary
+  const [trustInfo, setTrustInfo] = useState<WorkspaceTrustDto | null>(null);
+  const [trustBusy, setTrustBusy] = useState(false);
+  const [showTrustedList, setShowTrustedList] = useState(false);
+  const [daemonStatus, setDaemonStatus] = useState<DaemonStatusDto | null>(null);
+  const [showDaemonTemplate, setShowDaemonTemplate] = useState(false);
+  const [remotePairing, setRemotePairing] = useState<RemotePairingDto | null>(null);
+  const [usageSummary, setUsageSummary] = useState<WorkspaceUsageDto | null>(null);
+  const [envPanelsLoading, setEnvPanelsLoading] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
   const [showEngineTuning, setShowEngineTuning] = useState(false);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const diagnosticsAutoExpandedRef = useRef(false);
@@ -483,13 +734,19 @@ export function SettingsPage({
 
   // Collapsible AuthorizedView inside Permissions tab
   const [showCapabilities, setShowCapabilities] = useState(false);
-  const [switchingModeId, setSwitchingModeId] = useState<ApprovalMode | null>(null);
+  const [switchingModeId, setSwitchingModeId] = useState<ExtendedApprovalMode | null>(null);
 
-  // Secrets & Vars form state
+  // Secrets & Vars form state (+ bulk .env import)
   const [secName, setSecName] = useState('');
   const [secValue, setSecValue] = useState('');
   const [secScope, setSecScope] = useState<'workspace' | 'global'>('workspace');
   const [secAllow, setSecAllow] = useState('workspace.bash');
+  const [showDotenvImport, setShowDotenvImport] = useState(false);
+  const [dotenvText, setDotenvText] = useState('');
+  const [dotenvScope, setDotenvScope] = useState<'workspace' | 'global'>('workspace');
+  const [dotenvAllow, setDotenvAllow] = useState('workspace.bash');
+  const [dotenvBusy, setDotenvBusy] = useState(false);
+  const [dotenvResult, setDotenvResult] = useState<DotenvImportResultDto | null>(null);
   const [editingSecretKey, setEditingSecretKey] = useState<string | null>(null);
   const [editingSecretAllow, setEditingSecretAllow] = useState('');
   const [confirmDeleteSecretKey, setConfirmDeleteSecretKey] = useState<string | null>(null);
@@ -609,7 +866,7 @@ export function SettingsPage({
       }
     }
     if (!defaultsDirtyRef.current) {
-      setDefaultMode(settings.defaultMode ?? settings.config.approvalMode ?? 'ask');
+      setDefaultMode((settings.defaultMode ?? settings.config.approvalMode ?? 'ask') as ExtendedApprovalMode);
       setOsSandbox(settings.effectiveOsSandbox ?? settings.config.osSandbox ?? 'auto');
       setReasoningEffort(settings.config.reasoningEffort ?? '');
       setMaxOutputTokens(settings.config.maxOutputTokens ? String(settings.config.maxOutputTokens) : '');
@@ -617,6 +874,18 @@ export function SettingsPage({
       setMaxTurns(settings.config.maxTurns !== undefined ? String(settings.config.maxTurns) : '');
       setPostEditCommand(settings.config.postEditCommand ?? '');
       setVerifyOnStopCommand(settings.config.verifyOnStopCommand ?? '');
+      const extended = settings as StudioSettingsDto & {
+        engineKnobs?: EngineKnobsDto;
+        config: StudioSettingsDto['config'] & EngineKnobsDto;
+      };
+      const knobs = extended.engineKnobs ?? extended.config;
+      setTokenBudget(knobs?.tokenBudget !== undefined ? String(knobs.tokenBudget) : '');
+      setToolDeferralThreshold(knobs?.toolDeferralThreshold !== undefined ? String(knobs.toolDeferralThreshold) : '');
+      setMaxToolCallsPerTurn(knobs?.maxToolCallsPerTurn !== undefined ? String(knobs.maxToolCallsPerTurn) : '');
+      setAllowNetwork(Boolean(knobs?.allowNetwork));
+      setRlimitCpuSeconds(knobs?.rlimits?.cpuSeconds !== undefined ? String(knobs.rlimits.cpuSeconds) : '');
+      setRlimitMaxFiles(knobs?.rlimits?.maxFiles !== undefined ? String(knobs.rlimits.maxFiles) : '');
+      setBlockedBashPatterns(Array.isArray(knobs?.blockedBashPatterns) ? knobs.blockedBashPatterns : []);
     }
 
     const v = settings.config.voice;
@@ -636,6 +905,32 @@ export function SettingsPage({
   }, [settings, editingModelId, isAddingNewModel]);
 
   useEffect(() => {
+    if (layoutMode && layoutMode !== layoutModeState) {
+      setLayoutModeState(layoutMode);
+    }
+  }, [layoutMode]);
+
+  useEffect(() => {
+    if (typeof document !== 'undefined') {
+      document.documentElement.dataset.layoutMode = layoutModeState;
+    }
+  }, [layoutModeState]);
+
+  useEffect(() => {
+    if (themePref !== 'system' || typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return;
+    }
+    const mq = window.matchMedia('(prefers-color-scheme: light)');
+    const apply = () => onChangeTheme(mq.matches ? 'light' : 'dark');
+    apply();
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', apply);
+      return () => mq.removeEventListener('change', apply);
+    }
+    return undefined;
+  }, [themePref, onChangeTheme]);
+
+  useEffect(() => {
     return () => {
       testRecorderRef.current?.cancel();
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
@@ -651,6 +946,30 @@ export function SettingsPage({
       setSavedToast(null);
     }, 2600);
   }, []);
+
+  const refreshEnvPanels = useCallback(async () => {
+    setEnvPanelsLoading(true);
+    try {
+      const [trustRes, daemonRes, pairingRes, usageRes] = await Promise.allSettled([
+        localApiJson<WorkspaceTrustDto>('/api/workspace/trust'),
+        localApiJson<DaemonStatusDto>('/api/daemon/status'),
+        localApiJson<RemotePairingDto>('/api/remote/pairing'),
+        localApiJson<WorkspaceUsageDto>('/api/usage'),
+      ]);
+      if (trustRes.status === 'fulfilled') setTrustInfo(trustRes.value);
+      if (daemonRes.status === 'fulfilled') setDaemonStatus(daemonRes.value);
+      if (pairingRes.status === 'fulfilled') setRemotePairing(pairingRes.value);
+      if (usageRes.status === 'fulfilled') setUsageSummary(usageRes.value);
+    } finally {
+      setEnvPanelsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeTab === 'general' || activeTab === 'advanced') {
+      void refreshEnvPanels();
+    }
+  }, [activeTab, settings?.workspace, refreshEnvPanels]);
 
   const refreshVoiceModels = useCallback(async () => {
     try {
@@ -853,6 +1172,108 @@ export function SettingsPage({
     }
   };
 
+  const handleCopyText = async (key: string, text: string) => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey(prev => (prev === key ? null : prev)), 1500);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  const handleSelectTheme = async (next: ThemePreference) => {
+    setThemePref(next);
+    try {
+      window.localStorage.setItem('grantbound.theme', next);
+    } catch {
+      // ignore storage errors
+    }
+    onChangeThemePreference?.(next);
+    const resolved: 'dark' | 'light' = next === 'system' ? resolveSystemTheme() : next;
+    onChangeTheme(resolved);
+    if (next !== 'system') {
+      try {
+        await onUpdateSettings({ theme: next });
+      } catch (err) {
+        setFormError(err instanceof Error ? err.message : 'Failed to save theme preference');
+      }
+    } else {
+      flash(`Theme set to System Auto (currently ${resolved}).`);
+    }
+  };
+
+  const handleSelectLayoutMode = (next: LayoutModePreference) => {
+    setLayoutModeState(next);
+    try {
+      window.localStorage.setItem('grantbound.layoutMode', next);
+    } catch {
+      // ignore storage errors
+    }
+    if (typeof document !== 'undefined') {
+      document.documentElement.dataset.layoutMode = next;
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('grantbound:layout-mode', { detail: next }));
+    }
+    onChangeLayoutMode?.(next);
+    flash(next === 'engineering' ? 'Switched to Software Engineering layout.' : 'Switched to Knowledge Work layout.');
+  };
+
+  const handleToggleTrust = async (trusted: boolean) => {
+    setFormError(null);
+    setTrustBusy(true);
+    try {
+      const updated = await localApiJson<WorkspaceTrustDto>('/api/workspace/trust', {
+        method: 'PUT',
+        body: JSON.stringify({ trusted }),
+      });
+      setTrustInfo(updated);
+      flash(trusted ? 'Workspace marked as trusted.' : 'Workspace trust revoked.');
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Failed to update workspace trust');
+    } finally {
+      setTrustBusy(false);
+    }
+  };
+
+  const handleDotenvImport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!dotenvText.trim()) return;
+    setFormError(null);
+    setDotenvBusy(true);
+    try {
+      const allow = dotenvAllow
+        .split(',')
+        .map(s => s.trim())
+        .filter(Boolean);
+      const res = await localApiJson<DotenvImportResultDto>('/api/secrets/import', {
+        method: 'POST',
+        body: JSON.stringify({ dotenv: dotenvText, scope: dotenvScope, allow }),
+      });
+      // Immediately scrub pasted secret text from component state
+      setDotenvText('');
+      setDotenvResult(res);
+      await onRefreshSettings();
+      flash(`Imported ${res.imported.length} secret(s)${res.skipped.length > 0 ? ` (${res.skipped.length} skipped)` : ''}.`);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Failed to import .env secrets');
+    } finally {
+      setDotenvBusy(false);
+    }
+  };
+
   const handleSaveWorkspaceDefaults = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
@@ -860,19 +1281,41 @@ export function SettingsPage({
     const parsedMaxOut = maxOutputTokens.trim() ? Number(maxOutputTokens.trim()) : null;
     const parsedCtx = contextWindow.trim() ? Number(contextWindow.trim()) : null;
     const parsedMaxTurns = maxTurns.trim() ? Number(maxTurns.trim()) : null;
+    const parsedTokenBudget = tokenBudget.trim() ? Number(tokenBudget.trim()) : null;
+    const parsedToolDeferral = toolDeferralThreshold.trim() ? Number(toolDeferralThreshold.trim()) : null;
+    const parsedMaxToolCalls = maxToolCallsPerTurn.trim() ? Number(maxToolCallsPerTurn.trim()) : null;
+    const parsedCpu = rlimitCpuSeconds.trim() ? Number(rlimitCpuSeconds.trim()) : undefined;
+    const parsedFiles = rlimitMaxFiles.trim() ? Number(rlimitMaxFiles.trim()) : undefined;
+    const rlimitsPayload =
+      parsedCpu !== undefined || parsedFiles !== undefined
+        ? {
+            ...(parsedCpu !== undefined ? { cpuSeconds: parsedCpu } : {}),
+            ...(parsedFiles !== undefined ? { maxFiles: parsedFiles } : {}),
+          }
+        : null;
     try {
-      await onUpdateSettings({
-        approvalMode: defaultMode,
-        osSandbox,
-        reasoningEffort: reasoningEffort.trim() || 'default',
-        maxOutputTokens: parsedMaxOut,
-        contextWindow: parsedCtx,
-        maxTurns: parsedMaxTurns,
-        postEditCommand: postEditCommand.trim(),
-        verifyOnStopCommand: verifyOnStopCommand.trim(),
+      await localApiJson('/api/config', {
+        method: 'PUT',
+        body: JSON.stringify({
+          approvalMode: defaultMode,
+          osSandbox,
+          reasoningEffort: reasoningEffort.trim() || 'default',
+          maxOutputTokens: parsedMaxOut,
+          contextWindow: parsedCtx,
+          maxTurns: parsedMaxTurns,
+          postEditCommand: postEditCommand.trim(),
+          verifyOnStopCommand: verifyOnStopCommand.trim(),
+          tokenBudget: parsedTokenBudget,
+          toolDeferralThreshold: parsedToolDeferral,
+          maxToolCallsPerTurn: parsedMaxToolCalls,
+          allowNetwork,
+          rlimits: rlimitsPayload,
+          blockedBashPatterns: blockedBashPatterns.length > 0 ? blockedBashPatterns : null,
+        }),
       });
+      await onRefreshSettings();
       defaultsDirtyRef.current = false;
-      flash('Workspace defaults & runtime settings saved.');
+      flash('Workspace defaults, engine knobs & sandbox limits saved.');
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Failed to save workspace defaults');
     } finally {
@@ -880,13 +1323,17 @@ export function SettingsPage({
     }
   };
 
-  const handleQuickSwitchDefaultMode = async (mode: ApprovalMode) => {
+  const handleQuickSwitchDefaultMode = async (mode: ExtendedApprovalMode) => {
     setFormError(null);
     setSwitchingModeId(mode);
     setDefaultMode(mode);
     try {
-      await onUpdateSettings({ approvalMode: mode });
-      flash(`Default mode for new chats set to "${APPROVAL_MODES.find(m => m.id === mode)?.label ?? mode}".`);
+      await localApiJson('/api/config', {
+        method: 'PUT',
+        body: JSON.stringify({ approvalMode: mode }),
+      });
+      await onRefreshSettings();
+      flash(`Default mode for new chats set to "${ALL_APPROVAL_MODES.find(m => m.id === mode)?.label ?? mode}".`);
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Failed to change default approval mode');
     } finally {
@@ -1727,7 +2174,7 @@ export function SettingsPage({
                   <div>
                     <strong>2. Workspace Defaults &amp; Safety</strong>
                     <div className="muted-tiny">
-                      Controls how new chats ask for permission and how shell commands are isolated on your machine.
+                      Controls how new chats ask for permission, engine budgets, and how shell commands are isolated on your machine.
                     </div>
                   </div>
                 </div>
@@ -1739,15 +2186,15 @@ export function SettingsPage({
                       value={defaultMode}
                       onChange={e => {
                         markDefaultsDirty();
-                        setDefaultMode(e.target.value as ApprovalMode);
+                        setDefaultMode(e.target.value as ExtendedApprovalMode);
                       }}
                     >
-                      {APPROVAL_MODES.map(m => (
+                      {ALL_APPROVAL_MODES.map(m => (
                         <option key={m.id} value={m.id}>{m.label}</option>
                       ))}
                     </select>
                     <span className="hint-text">
-                      {APPROVAL_MODES.find(m => m.id === defaultMode)?.tagline}.{' '}
+                      {ALL_APPROVAL_MODES.find(m => m.id === defaultMode)?.tagline}.{' '}
                       <button
                         type="button"
                         className="inline-link-btn"
@@ -1784,9 +2231,9 @@ export function SettingsPage({
                   >
                     <div className="connector-title-wrap">
                       {showEngineTuning ? <ChevronDownIcon size={14} /> : <ChevronRightIcon size={14} />}
-                      <strong>Engine Runtime &amp; Lifecycle Hooks</strong>
+                      <strong>Engine Runtime, Sandbox Knobs &amp; Lifecycle Hooks</strong>
                     </div>
-                    <span className="muted-tiny">Optional: default thinking level, turn/token limits, post-edit &amp; verify hooks</span>
+                    <span className="muted-tiny">Thinking, budgets, tool limits, network sandbox, rlimits &amp; blocked bash patterns</span>
                   </button>
                   {showEngineTuning && (
                     <div className="form-stack" style={{ marginTop: '12px' }}>
@@ -1850,6 +2297,152 @@ export function SettingsPage({
                           />
                         </label>
                       </div>
+
+                      <div className="form-row-3">
+                        <label className="field">
+                          <span>Token Budget / Run <em className="muted">(optional)</em></span>
+                          <input
+                            type="number"
+                            min={1000}
+                            max={20000000}
+                            value={tokenBudget}
+                            onChange={e => {
+                              markDefaultsDirty();
+                              setTokenBudget(e.target.value);
+                            }}
+                            placeholder="Unbounded"
+                          />
+                        </label>
+                        <label className="field">
+                          <span>Tool Deferral Threshold</span>
+                          <input
+                            type="number"
+                            min={0}
+                            max={500}
+                            value={toolDeferralThreshold}
+                            onChange={e => {
+                              markDefaultsDirty();
+                              setToolDeferralThreshold(e.target.value);
+                            }}
+                            placeholder="Default (20)"
+                          />
+                        </label>
+                        <label className="field">
+                          <span>Max Tool Calls / Turn</span>
+                          <input
+                            type="number"
+                            min={1}
+                            max={200}
+                            value={maxToolCallsPerTurn}
+                            onChange={e => {
+                              markDefaultsDirty();
+                              setMaxToolCallsPerTurn(e.target.value);
+                            }}
+                            placeholder="Default"
+                          />
+                        </label>
+                      </div>
+
+                      <div className="form-row-2">
+                        <label className="field">
+                          <span>Sandbox CPU Limit <em className="muted">(rlimits.cpuSeconds)</em></span>
+                          <input
+                            type="number"
+                            min={1}
+                            max={3600}
+                            value={rlimitCpuSeconds}
+                            onChange={e => {
+                              markDefaultsDirty();
+                              setRlimitCpuSeconds(e.target.value);
+                            }}
+                            placeholder="Optional (seconds)"
+                          />
+                        </label>
+                        <label className="field">
+                          <span>Sandbox Max Open Files <em className="muted">(rlimits.maxFiles)</em></span>
+                          <input
+                            type="number"
+                            min={16}
+                            max={65536}
+                            value={rlimitMaxFiles}
+                            onChange={e => {
+                              markDefaultsDirty();
+                              setRlimitMaxFiles(e.target.value);
+                            }}
+                            placeholder="Optional (e.g. 256)"
+                          />
+                        </label>
+                      </div>
+
+                      <label className="checkbox-row">
+                        <input
+                          type="checkbox"
+                          checked={allowNetwork}
+                          onChange={e => {
+                            markDefaultsDirty();
+                            setAllowNetwork(e.target.checked);
+                          }}
+                        />
+                        <span>Allow outbound network access inside OS-sandboxed shell commands (<code>allowNetwork</code>)</span>
+                      </label>
+
+                      <div className="field">
+                        <span>Blocked Bash Patterns <em className="muted">(regex patterns rejected before shell execution)</em></span>
+                        <div className="input-row">
+                          <input
+                            className="mono"
+                            value={newBlockedPattern}
+                            onChange={e => setNewBlockedPattern(e.target.value)}
+                            onKeyDown={e => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                const pat = newBlockedPattern.trim();
+                                if (pat && !blockedBashPatterns.includes(pat)) {
+                                  markDefaultsDirty();
+                                  setBlockedBashPatterns(prev => [...prev, pat]);
+                                  setNewBlockedPattern('');
+                                }
+                              }
+                            }}
+                            placeholder="e.g. rm\\s+-rf\\s+/ or curl.*\\|\\s*sh"
+                          />
+                          <button
+                            type="button"
+                            className="btn subtle"
+                            onClick={() => {
+                              const pat = newBlockedPattern.trim();
+                              if (pat && !blockedBashPatterns.includes(pat)) {
+                                markDefaultsDirty();
+                                setBlockedBashPatterns(prev => [...prev, pat]);
+                                setNewBlockedPattern('');
+                              }
+                            }}
+                          >
+                            <PlusIcon size={13} /> Add Pattern
+                          </button>
+                        </div>
+                        {blockedBashPatterns.length > 0 && (
+                          <div className="pattern-chip-list">
+                            {blockedBashPatterns.map(pat => (
+                              <span key={pat} className="badge mono pattern-chip">
+                                {pat}
+                                <button
+                                  type="button"
+                                  className="pattern-chip-remove"
+                                  aria-label={`Remove pattern ${pat}`}
+                                  onClick={() => {
+                                    markDefaultsDirty();
+                                    setBlockedBashPatterns(prev => prev.filter(p => p !== pat));
+                                  }}
+                                >
+                                  <XIcon size={10} />
+                                </button>
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
                       <div className="form-row-2">
                         <label className="field">
                           <span>Post-Edit Hook Command <em className="muted">(runs after file edits)</em></span>
@@ -1886,41 +2479,61 @@ export function SettingsPage({
                 </div>
               </form>
 
-              {/* Card 3: Appearance & Environment */}
+              {/* Card 3: Appearance & Adaptive Layout */}
               <div className="panel-card form-stack">
                 <div className="panel-card-header">
                   <div>
-                    <strong>3. Appearance &amp; Environment</strong>
-                    <div className="muted-tiny">Theme applies immediately across all chats and projects.</div>
+                    <strong>3. Appearance &amp; Adaptive Layout</strong>
+                    <div className="muted-tiny">Theme and layout mode apply immediately across all chats and projects.</div>
                   </div>
                   <div className="segmented-control">
                     <button
                       type="button"
-                      className={theme === 'dark' ? 'active' : ''}
-                      onClick={async () => {
-                        onChangeTheme('dark');
-                        try {
-                          await onUpdateSettings({ theme: 'dark' });
-                        } catch (err) {
-                          setFormError(err instanceof Error ? err.message : 'Failed to save theme preference');
-                        }
-                      }}
+                      className={themePref === 'system' ? 'active' : ''}
+                      onClick={() => void handleSelectTheme('system')}
+                    >
+                      System (Auto)
+                    </button>
+                    <button
+                      type="button"
+                      className={themePref === 'dark' ? 'active' : ''}
+                      onClick={() => void handleSelectTheme('dark')}
                     >
                       <MoonIcon size={13} /> Dark
                     </button>
                     <button
                       type="button"
-                      className={theme === 'light' ? 'active' : ''}
-                      onClick={async () => {
-                        onChangeTheme('light');
-                        try {
-                          await onUpdateSettings({ theme: 'light' });
-                        } catch (err) {
-                          setFormError(err instanceof Error ? err.message : 'Failed to save theme preference');
-                        }
-                      }}
+                      className={themePref === 'light' ? 'active' : ''}
+                      onClick={() => void handleSelectTheme('light')}
                     >
                       <SunIcon size={13} /> Light
+                    </button>
+                  </div>
+                </div>
+
+                <div className="panel-card-header" style={{ paddingTop: '8px', borderTop: '1px solid var(--border-soft)' }}>
+                  <div>
+                    <strong>Adaptive Studio Layout</strong>
+                    <div className="muted-tiny">
+                      {layoutModeState === 'engineering'
+                        ? 'Software Engineering: emphasizes Git Diff review, integrated terminal, code tree, and diagnostics.'
+                        : 'Knowledge Work: emphasizes clean document reading, plan review, artifacts, and distraction-free prose.'}
+                    </div>
+                  </div>
+                  <div className="segmented-control">
+                    <button
+                      type="button"
+                      className={layoutModeState === 'engineering' ? 'active' : ''}
+                      onClick={() => handleSelectLayoutMode('engineering')}
+                    >
+                      Software Engineering
+                    </button>
+                    <button
+                      type="button"
+                      className={layoutModeState === 'knowledge' ? 'active' : ''}
+                      onClick={() => handleSelectLayoutMode('knowledge')}
+                    >
+                      Knowledge Work
                     </button>
                   </div>
                 </div>
@@ -1963,6 +2576,238 @@ export function SettingsPage({
                       </div>
                     )}
                   </div>
+                )}
+              </div>
+
+              {/* Card 4: Workspace Usage & Estimated Cost */}
+              <div className="panel-card form-stack">
+                <div className="panel-card-header">
+                  <div>
+                    <strong>4. Workspace Usage &amp; Estimated Cost</strong>
+                    <div className="muted-tiny">Cumulative token usage and estimated spend across sessions in this workspace.</div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn subtle tiny"
+                    disabled={envPanelsLoading}
+                    onClick={() => void refreshEnvPanels()}
+                  >
+                    <RefreshIcon size={12} /> Refresh
+                  </button>
+                </div>
+                {usageSummary ? (
+                  <div className="usage-stat-grid">
+                    <div className="usage-stat-tile">
+                      <span className="muted-tiny">Sessions</span>
+                      <strong className="mono">{usageSummary.sessionCount}</strong>
+                    </div>
+                    <div className="usage-stat-tile">
+                      <span className="muted-tiny">Total Tokens</span>
+                      <strong className="mono">{formatCompactNumber(usageSummary.totalTokens)}</strong>
+                    </div>
+                    <div className="usage-stat-tile">
+                      <span className="muted-tiny">Input / Output</span>
+                      <strong className="mono">
+                        {formatCompactNumber(usageSummary.inputTokens)} / {formatCompactNumber(usageSummary.outputTokens)}
+                      </strong>
+                    </div>
+                    <div className="usage-stat-tile">
+                      <span className="muted-tiny">Cache Read</span>
+                      <strong className="mono">{formatCompactNumber(usageSummary.cacheReadTokens)}</strong>
+                    </div>
+                    <div className="usage-stat-tile accent">
+                      <span className="muted-tiny">Estimated Cost</span>
+                      <strong className="mono">${usageSummary.estimatedUsd.toFixed(4)}</strong>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="muted-tiny">No token usage recorded for this workspace yet.</div>
+                )}
+              </div>
+
+              {/* Card 5: Workspace Trust */}
+              <div className="panel-card form-stack">
+                <div className="panel-card-header">
+                  <div>
+                    <div className="connector-title-wrap">
+                      <strong>5. Workspace Trust</strong>
+                      <span className={`badge ${trustInfo?.trusted ? 'allow' : 'warn'}`}>
+                        {trustInfo?.trusted ? 'Trusted' : 'Untrusted'}
+                      </span>
+                    </div>
+                    <div className="muted-tiny mono">{trustInfo?.workspace ?? settings?.workspace ?? ''}</div>
+                  </div>
+                  <button
+                    type="button"
+                    className={`btn ${trustInfo?.trusted ? 'subtle' : 'primary'}`}
+                    disabled={trustBusy || !trustInfo}
+                    onClick={() => void handleToggleTrust(!trustInfo?.trusted)}
+                  >
+                    <ShieldIcon size={13} />{' '}
+                    {trustBusy ? 'Updating…' : trustInfo?.trusted ? 'Revoke Trust' : 'Trust Workspace'}
+                  </button>
+                </div>
+                <p className="card-desc">
+                  Untrusted workspaces restrict automatic lifecycle hooks and workspace-local MCP subprocess execution until you explicitly mark the folder trusted.
+                </p>
+                {trustInfo && trustInfo.trustedWorkspaces.length > 0 && (
+                  <div>
+                    <button
+                      type="button"
+                      className="link-btn"
+                      onClick={() => setShowTrustedList(v => !v)}
+                    >
+                      {showTrustedList
+                        ? 'Hide trusted workspaces'
+                        : `View all ${trustInfo.trustedWorkspaces.length} trusted workspace(s)`}
+                    </button>
+                    {showTrustedList && (
+                      <div className="stack-list" style={{ marginTop: '8px' }}>
+                        {trustInfo.trustedWorkspaces.map(w => (
+                          <div key={w} className="resource-row mono" style={{ fontSize: '11.5px' }}>
+                            <span>{w}</span>
+                            {w === trustInfo.workspace && <span className="badge allow">Current</span>}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Card 6: Background Daemon */}
+              <div className="panel-card form-stack">
+                <div className="panel-card-header">
+                  <div>
+                    <div className="connector-title-wrap">
+                      <strong>6. Background Daemon</strong>
+                      {daemonStatus && (
+                        <>
+                          <span className="badge">{daemonStatus.manager}</span>
+                          <span className={`badge ${daemonStatus.running ? 'allow' : daemonStatus.installed ? 'info' : ''}`}>
+                            {daemonStatus.running ? 'Running' : daemonStatus.installed ? 'Installed (stopped)' : 'Not installed'}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                    <div className="muted-tiny">
+                      Keep Grantbound Studio and scheduled Automations running in the background via launchd (macOS) or systemd (Linux).
+                    </div>
+                  </div>
+                </div>
+                {daemonStatus ? (
+                  <div className="form-stack">
+                    <div className="muted-tiny mono">Unit path: {daemonStatus.unitPath}</div>
+                    <div className="ide-snippet-box">
+                      <div className="code-block-header">
+                        <span>Install command ({daemonStatus.manager})</span>
+                        <button
+                          type="button"
+                          className="icon-text-btn"
+                          onClick={() => void handleCopyText('daemon-install', daemonStatus.installHint)}
+                        >
+                          <CopyIcon size={12} /> {copiedKey === 'daemon-install' ? 'Copied' : 'Copy'}
+                        </button>
+                      </div>
+                      <pre className="code"><code>{daemonStatus.installHint}</code></pre>
+                    </div>
+                    <div>
+                      <button
+                        type="button"
+                        className="link-btn"
+                        onClick={() => setShowDaemonTemplate(v => !v)}
+                      >
+                        {showDaemonTemplate ? 'Hide service unit template' : 'Show generated service unit template'}
+                      </button>
+                      {showDaemonTemplate && (
+                        <div className="ide-snippet-box" style={{ marginTop: '8px' }}>
+                          <div className="code-block-header">
+                            <span>{daemonStatus.unitPath}</span>
+                            <button
+                              type="button"
+                              className="icon-text-btn"
+                              onClick={() => void handleCopyText('daemon-tpl', daemonStatus.template)}
+                            >
+                              <CopyIcon size={12} /> {copiedKey === 'daemon-tpl' ? 'Copied' : 'Copy'}
+                            </button>
+                          </div>
+                          <pre className="code"><code>{daemonStatus.template}</code></pre>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="muted-tiny">Daemon status unavailable.</div>
+                )}
+              </div>
+
+              {/* Card 7: Remote / Mobile PWA Pairing */}
+              <div className="panel-card form-stack">
+                <div className="panel-card-header">
+                  <div>
+                    <div className="connector-title-wrap">
+                      <strong>7. Remote &amp; Mobile PWA Pairing</strong>
+                      {remotePairing && (
+                        <span className={`badge ${remotePairing.loopbackOnly ? '' : 'allow'}`}>
+                          {remotePairing.loopbackOnly ? 'Loopback only' : 'LAN reachable'}
+                        </span>
+                      )}
+                      {remotePairing && (
+                        <span className={`badge ${remotePairing.authRequired ? 'allow' : 'warn'}`}>
+                          {remotePairing.authRequired ? 'Auth token active' : 'No auth token'}
+                        </span>
+                      )}
+                    </div>
+                    <div className="muted-tiny">
+                      Connect from a phone or tablet on your local network as an installable PWA.
+                    </div>
+                  </div>
+                </div>
+                {remotePairing ? (
+                  <div className="form-stack">
+                    <div className="pairing-url-row">
+                      <span className="muted-tiny">Server URL:</span>
+                      <code className="mono">{remotePairing.url}</code>
+                      <button
+                        type="button"
+                        className="btn subtle tiny"
+                        onClick={() => void handleCopyText('pairing-primary', remotePairing.url)}
+                      >
+                        {copiedKey === 'pairing-primary' ? <CheckIcon size={12} /> : <CopyIcon size={12} />}{' '}
+                        {copiedKey === 'pairing-primary' ? 'Copied' : 'Copy Link'}
+                      </button>
+                    </div>
+                    {remotePairing.lanUrls.length > 0 && (
+                      <div className="stack-list">
+                        <span className="muted-tiny">LAN URLs:</span>
+                        {remotePairing.lanUrls.map(lanUrl => (
+                          <div key={lanUrl} className="pairing-url-row">
+                            <code className="mono">{lanUrl}</code>
+                            <button
+                              type="button"
+                              className="btn subtle tiny"
+                              onClick={() => void handleCopyText(`pairing-${lanUrl}`, lanUrl)}
+                            >
+                              {copiedKey === `pairing-${lanUrl}` ? <CheckIcon size={12} /> : <CopyIcon size={12} />}{' '}
+                              {copiedKey === `pairing-${lanUrl}` ? 'Copied' : 'Copy Link'}
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    <div className="connector-meta-row">
+                      <span className="badge mono">
+                        Token hint: {remotePairing.tokenHint.configured ? (remotePairing.tokenHint.hint ?? '****') : 'not configured'}
+                      </span>
+                      {remotePairing.loopbackOnly && (
+                        <span className="muted-tiny">
+                          Restart with <code>--host 0.0.0.0 --auth-token &lt;secret&gt;</code> to accept remote LAN devices securely.
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="muted-tiny">Pairing details unavailable.</div>
                 )}
               </div>
             </div>
@@ -2372,16 +3217,8 @@ export function SettingsPage({
                   </div>
                 </div>
                 <div className="card-grid">
-                  {APPROVAL_MODES.map(m => {
+                  {ALL_APPROVAL_MODES.map(m => {
                     const isActive = defaultMode === m.id;
-                    const roleTag =
-                      m.id === 'ask'
-                        ? 'Safest'
-                        : m.id === 'allowlist'
-                          ? 'Recommended'
-                          : m.id === 'turbo'
-                            ? 'Fast'
-                            : 'Full auto';
                     const isBusy = switchingModeId === m.id;
                     return (
                       <button
@@ -2399,7 +3236,7 @@ export function SettingsPage({
                           </div>
                           <div className="row-actions">
                             <span className={`badge ${isActive ? 'allow' : ''}`}>
-                              {isBusy ? 'Saving…' : isActive ? 'Active default' : roleTag}
+                              {isBusy ? 'Saving…' : isActive ? 'Active default' : m.roleTag}
                             </span>
                           </div>
                         </div>
@@ -2421,7 +3258,7 @@ export function SettingsPage({
                 rules={allowlistRules}
                 capabilities={coderView?.capabilities ?? []}
                 activeSessionId={activeSessionId}
-                currentDefaultMode={defaultMode}
+                currentDefaultMode={defaultMode as ApprovalMode}
                 onSwitchToAllowlistMode={() => handleQuickSwitchDefaultMode('allowlist')}
                 onCreateRule={onCreateAllowlistRule}
                 onUpdateRule={onUpdateAllowlistRule}
@@ -2480,13 +3317,99 @@ export function SettingsPage({
               <div className="panel-card form-stack">
                 <div className="panel-card-header">
                   <strong>Encrypted Secrets Vault (AES-256-GCM)</strong>
-                  <span className="badge allow">never committed to git</span>
+                  <div className="row-actions">
+                    <span className="badge allow">never committed to git</span>
+                    <button
+                      type="button"
+                      className={`btn ${showDotenvImport ? 'subtle' : 'secondary'} tiny`}
+                      onClick={() => {
+                        setShowDotenvImport(v => !v);
+                        setDotenvResult(null);
+                      }}
+                    >
+                      <PlusIcon size={12} /> {showDotenvImport ? 'Close Import' : 'Import .env'}
+                    </button>
+                  </div>
                 </div>
                 <p className="card-desc">
                   Secrets are encrypted under <code>~/.config/grantbound/</code>, injected only into explicitly allowed
                   targets (e.g. <code>workspace.bash</code>, <code>mcp:github</code>, <code>voice:transcribe</code>), and
                   automatically redacted from tool output.
                 </p>
+
+                {showDotenvImport && (
+                  <form className="policy-create-form form-stack" onSubmit={e => void handleDotenvImport(e)}>
+                    <div className="panel-card-header">
+                      <strong>Bulk Import from <code>.env</code></strong>
+                      <span className="muted-tiny">Write-only — raw values are never echoed back</span>
+                    </div>
+                    <div className="form-row-2">
+                      <label className="field">
+                        <span>Target Scope</span>
+                        <select value={dotenvScope} onChange={e => setDotenvScope(e.target.value as 'workspace' | 'global')}>
+                          <option value="workspace">This workspace</option>
+                          <option value="global">Global (all workspaces)</option>
+                        </select>
+                      </label>
+                      <label className="field">
+                        <span>Allowed Targets <em className="muted">(comma-separated)</em></span>
+                        <input
+                          value={dotenvAllow}
+                          onChange={e => setDotenvAllow(e.target.value)}
+                          placeholder="workspace.bash, mcp:github"
+                        />
+                      </label>
+                    </div>
+                    <label className="field">
+                      <span>Paste <code>.env</code> lines <em className="muted">(KEY=value; comments &amp; quotes supported)</em></span>
+                      <textarea
+                        className="mono-area"
+                        rows={6}
+                        value={dotenvText}
+                        onChange={e => setDotenvText(e.target.value)}
+                        placeholder={'# Paste .env contents\nGITHUB_TOKEN=ghp_...\nLINEAR_API_KEY=lin_api_...'}
+                        required
+                      />
+                    </label>
+                    <div className="form-footer">
+                      <span className="muted-tiny">Input is scrubbed from memory immediately upon import.</span>
+                      <button type="submit" className="btn primary" disabled={dotenvBusy || !dotenvText.trim()}>
+                        {dotenvBusy ? 'Importing…' : 'Encrypt & Import Secrets'}
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {dotenvResult && (
+                  <div className="callout-info" role="status">
+                    <KeyIcon size={15} />
+                    <div style={{ flex: 1 }}>
+                      <strong>
+                        Imported {dotenvResult.imported.length} secret{dotenvResult.imported.length === 1 ? '' : 's'}
+                        {dotenvResult.skipped.length > 0 ? ` · ${dotenvResult.skipped.length} skipped` : ''}
+                      </strong>
+                      {dotenvResult.imported.length > 0 && (
+                        <div className="chip-row" style={{ marginTop: '6px' }}>
+                          {dotenvResult.imported.map(item => (
+                            <span key={`${item.scope}:${item.name}`} className="badge allow mono">
+                              {item.name} ({item.hint})
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      {dotenvResult.skipped.length > 0 && (
+                        <div className="stack-list" style={{ marginTop: '6px' }}>
+                          {dotenvResult.skipped.map((sk, idx) => (
+                            <div key={`${sk.name}-${idx}`} className="muted-tiny mono">
+                              Skipped {sk.name}: {sk.reason}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+
                 <form className="form-stack" onSubmit={e => void handleSecretSubmit(e)}>
                   <div className="form-row-2">
                     <label className="field">

@@ -1,5 +1,5 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { dirname, isAbsolute, resolve } from 'node:path';
 import {
   MCPClient,
   mountMCPAsync,
@@ -10,12 +10,32 @@ import {
 } from '@grantbound/core';
 import { HARNESS_DIR } from './constants.js';
 import { allowCapabilitiesFor, installExternalInputGuardrailForCapability } from './grants.js';
+import {
+  mountStdioMcpServer,
+  StdioMcpClient,
+  type McpOAuthConfig,
+} from './mcp-stdio.js';
 import { SecretManager } from './secrets.js';
 import type { Workspace } from './workspace.js';
 
+export type McpTransportKind = 'http' | 'stdio';
+
 export interface McpServerConfig {
-  url: string;
+  /** Transport kind: 'http' (Streamable HTTP, default) or 'stdio' (local subprocess JSON-RPC). */
+  transport?: McpTransportKind;
+  /** Streamable HTTP endpoint URL (required when transport is 'http'). */
+  url?: string;
   headers?: Record<string, string>;
+  /** Executable command for stdio MCP servers (required when transport is 'stdio'). */
+  command?: string;
+  /** Arguments passed to the stdio MCP server command (supports `${secret:NAME}` / `${var:NAME}`). */
+  args?: string[];
+  /** Working directory for stdio MCP server (defaults to workspace root when loaded from workspace). */
+  cwd?: string;
+  /** Additional environment variables for stdio MCP server (supports `${secret:NAME}` / `${var:NAME}`). */
+  env?: Record<string, string>;
+  /** Optional OAuth 2.0 + PKCE configuration for HTTP MCP connectors. */
+  oauth?: McpOAuthConfig;
   allow?: string[];
   defaultConfirmation?: 'none' | 'explicit' | 'human_review';
   enabled?: boolean;
@@ -24,6 +44,42 @@ export interface McpServerConfig {
 
 export interface McpConfigFile {
   servers?: Record<string, McpServerConfig>;
+}
+
+export type MountedMcpServer = MountedRemote & {
+  transport?: McpTransportKind;
+  /** Async teardown helper (closes stdio child processes cleanly when transport is 'stdio'). */
+  close?: () => Promise<void>;
+};
+
+export interface McpConnectionTestResult {
+  ok: boolean;
+  transport: McpTransportKind;
+  tools: string[];
+  error?: string;
+  stderr?: string;
+}
+
+/** Determine effective transport for an MCP server entry (defaults to 'stdio' when only command is set, else 'http'). */
+export function resolveMcpTransport(cfg: McpServerConfig | undefined): McpTransportKind {
+  if (!cfg) return 'http';
+  if (cfg.transport === 'stdio') return 'stdio';
+  if (cfg.transport === 'http') return 'http';
+  if (!cfg.url?.trim() && Boolean(cfg.command?.trim())) return 'stdio';
+  return 'http';
+}
+
+function resolveStdioCwd(cwd: string | undefined, workspaceRoot?: string): string | undefined {
+  const trimmed = cwd?.trim();
+  if (trimmed) {
+    return workspaceRoot && !isAbsolute(trimmed) ? resolve(workspaceRoot, trimmed) : trimmed;
+  }
+  return workspaceRoot;
+}
+
+function normalizeStdioServerId(namespace: string): string {
+  const trimmed = namespace.trim();
+  return trimmed.startsWith('mcp.') ? trimmed.slice(4) : trimmed;
 }
 
 /** Read `.harness/mcp.json` without interpolating secrets (preserves `${secret:NAME}` placeholders). */
@@ -191,18 +247,158 @@ export function createHttpMcpClient(
   });
 }
 
-/** Mount a single external MCP server onto Grantbound, applying secret interpolation, Priority-50 guardrails, and allow-list grants. */
+/** Probe a configured MCP server (HTTP or stdio) and return discovered tool names without leaving it mounted. */
+export async function testMcpConnection(
+  namespace: string,
+  cfg: McpServerConfig,
+  secrets?: SecretManager,
+  workspaceRoot?: string,
+): Promise<McpConnectionTestResult> {
+  const transport = resolveMcpTransport(cfg);
+  if (transport === 'stdio') {
+    const command = cfg.command?.trim();
+    if (!command) {
+      return { ok: false, transport: 'stdio', tools: [], error: 'MCP_STDIO_COMMAND_REQUIRED' };
+    }
+    const serverId = normalizeStdioServerId(namespace);
+    const client = new StdioMcpClient(
+      {
+        id: serverId,
+        command,
+        args: cfg.args,
+        cwd: resolveStdioCwd(cfg.cwd, workspaceRoot),
+        env: cfg.env,
+        defaultConfirmation: cfg.defaultConfirmation,
+        description: cfg.description,
+      },
+      { serverId, secrets },
+    );
+    try {
+      await client.initialize();
+      const tools = await client.listTools();
+      const stderr = client.getStderr().trim();
+      return {
+        ok: true,
+        transport: 'stdio',
+        tools: tools.map(t => t.name),
+        ...(stderr ? { stderr } : {}),
+      };
+    } catch (err) {
+      const stderr = client.getStderr().trim();
+      return {
+        ok: false,
+        transport: 'stdio',
+        tools: [],
+        error: err instanceof Error ? err.message : String(err),
+        ...(stderr ? { stderr } : {}),
+      };
+    } finally {
+      await client.close().catch(() => {});
+    }
+  }
+
+  // HTTP transport
+  const rawUrl = cfg.url?.trim();
+  if (!rawUrl) {
+    return { ok: false, transport: 'http', tools: [], error: 'MCP_INVALID_URL: server URL is required' };
+  }
+  const target = `mcp:${namespace}`;
+  const usesSecrets = /\$\{secret:[A-Z_][A-Z0-9_]*\}/.test(rawUrl)
+    || Object.values(cfg.headers ?? {}).some(v => /\$\{secret:[A-Z_][A-Z0-9_]*\}/.test(v));
+  try {
+    const resolvedUrl = secrets ? secrets.interpolate(rawUrl, target) : rawUrl;
+    validateMcpServerUrl(resolvedUrl, usesSecrets);
+    const resolvedHeaders: Record<string, string> = {};
+    for (const [k, v] of Object.entries(cfg.headers ?? {})) {
+      resolvedHeaders[k] = secrets ? secrets.interpolate(v, target) : v;
+    }
+    const client = createHttpMcpClient(resolvedUrl, resolvedHeaders);
+    const listed = await client.listTools();
+    const rawTools = Array.isArray(listed)
+      ? listed
+      : listed && typeof listed === 'object' && Array.isArray((listed as { tools?: unknown[] }).tools)
+        ? (listed as { tools: unknown[] }).tools
+        : [];
+    const tools = rawTools
+      .map(item => (item && typeof item === 'object' ? (item as { name?: unknown }).name : undefined))
+      .filter((name): name is string => typeof name === 'string' && name.length > 0);
+    return { ok: true, transport: 'http', tools };
+  } catch (err) {
+    return {
+      ok: false,
+      transport: 'http',
+      tools: [],
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/** Mount a single external MCP server (HTTP or stdio) onto Grantbound, applying secret interpolation, Priority-50 guardrails, and allow-list grants. */
 export async function mountSingleMcpServer(
   namespace: string,
   cfg: McpServerConfig,
   grantbound: Grantbound,
   subjectId = 'agent:coder',
   secrets: SecretManager,
-): Promise<MountedRemote> {
+  workspaceRoot?: string,
+): Promise<MountedMcpServer> {
+  const transport = resolveMcpTransport(cfg);
+
+  if (transport === 'stdio') {
+    const command = cfg.command?.trim();
+    if (!command) {
+      throw new Error('MCP_STDIO_COMMAND_REQUIRED');
+    }
+    const serverId = normalizeStdioServerId(namespace);
+    const mountedStdio = await mountStdioMcpServer(
+      grantbound,
+      {
+        id: serverId,
+        command,
+        args: cfg.args,
+        cwd: resolveStdioCwd(cfg.cwd, workspaceRoot),
+        env: cfg.env,
+        allow: cfg.allow,
+        defaultConfirmation: cfg.defaultConfirmation ?? 'explicit',
+        enabled: cfg.enabled,
+        description: cfg.description,
+      },
+      {
+        serverId,
+        subjectId,
+        secrets,
+        defaultConfirmation: cfg.defaultConfirmation ?? 'explicit',
+        allow: cfg.allow,
+      },
+    );
+
+    const adapter: MountedMcpServer = {
+      namespace: mountedStdio.namespace,
+      transport: 'stdio',
+      remote: mountedStdio.client as unknown as MountedRemote['remote'],
+      capabilities: mountedStdio.capabilities,
+      resources: [],
+      async sync() {
+        return { capabilities: mountedStdio.capabilities, resources: [] };
+      },
+      unmount() {
+        void mountedStdio.unmount().catch(() => {});
+      },
+      async close() {
+        await mountedStdio.unmount();
+      },
+    };
+    return adapter;
+  }
+
+  const rawUrl = cfg.url?.trim();
+  if (!rawUrl) {
+    throw new Error('MCP_INVALID_URL: server URL must be a valid http(s) URL');
+  }
   const target = `mcp:${namespace}`;
-  const usesSecrets = /\$\{secret:[A-Z_][A-Z0-9_]*\}/.test(cfg.url)
+  const usesSecrets = /\$\{secret:[A-Z_][A-Z0-9_]*\}/.test(rawUrl)
     || Object.values(cfg.headers ?? {}).some(v => /\$\{secret:[A-Z_][A-Z0-9_]*\}/.test(v));
-  const resolvedUrl = secrets.interpolate(cfg.url, target);
+  const resolvedUrl = secrets.interpolate(rawUrl, target);
   validateMcpServerUrl(resolvedUrl, usesSecrets);
   const resolvedHeaders: Record<string, string> = {};
   for (const [k, v] of Object.entries(cfg.headers ?? {})) {
@@ -212,24 +408,32 @@ export async function mountSingleMcpServer(
   const mounted = await mountMCPAsync(grantbound, client, {
     namespace,
     defaultConfirmation: cfg.defaultConfirmation ?? 'explicit',
+    provenanceTags: ['untrusted_external'],
   });
   for (const cap of mounted.capabilities) {
     installExternalInputGuardrailForCapability(grantbound, cap.id);
   }
   if (cfg.allow && cfg.allow.length > 0) {
-    const ids = cfg.allow.map(name => (name.startsWith(`${namespace}.`) ? name : `${namespace}.${name}`));
+    const ids = cfg.allow.includes('*')
+      ? mounted.capabilities.map(c => c.id)
+      : cfg.allow.map(name => (name.startsWith(`${namespace}.`) ? name : `${namespace}.${name}`));
     allowCapabilitiesFor(grantbound, subjectId, ids);
     for (const id of ids) {
       installExternalInputGuardrailForCapability(grantbound, id);
     }
   }
-  return mounted;
+  return Object.assign(mounted, {
+    transport: 'http' as const,
+    close: async () => {
+      mounted.unmount();
+    },
+  });
 }
 
 /**
- * Load `.harness/mcp.json`, mount each external MCP server onto Grantbound via `mountMCPAsync`,
+ * Load `.harness/mcp.json`, mount each external MCP server (Streamable HTTP or stdio) onto Grantbound,
  * and grant only explicitly allow-listed tools to `subjectId` (deny-by-default otherwise).
- * Supports `${secret:NAME}` and `${var:NAME}` interpolation in server URLs and headers;
+ * Supports `${secret:NAME}` and `${var:NAME}` interpolation in server URLs, headers, stdio args, and stdio env;
  * secrets must explicitly allow `mcp:<namespace>` (or `mcp:*` / `*`) or mounting fails closed.
  */
 export async function loadAndMountWorkspaceMcp(
@@ -237,13 +441,19 @@ export async function loadAndMountWorkspaceMcp(
   grantbound: Grantbound,
   subjectId = 'agent:coder',
   secrets: SecretManager = new SecretManager(workspace.root),
-): Promise<MountedRemote[]> {
+): Promise<MountedMcpServer[]> {
   const parsed = await readMcpConfigFile(workspace);
-  const entries = Object.entries(parsed.servers ?? {}).filter(([, cfg]) => Boolean(cfg?.url) && cfg.enabled !== false);
+  const entries = Object.entries(parsed.servers ?? {}).filter(([, cfg]) => {
+    if (!cfg || cfg.enabled === false) return false;
+    const transport = resolveMcpTransport(cfg);
+    return transport === 'stdio' ? Boolean(cfg.command?.trim()) : Boolean(cfg.url?.trim());
+  });
   const settled = await Promise.allSettled(
-    entries.map(([namespace, cfg]) => mountSingleMcpServer(namespace, cfg, grantbound, subjectId, secrets)),
+    entries.map(([namespace, cfg]) =>
+      mountSingleMcpServer(namespace, cfg, grantbound, subjectId, secrets, workspace.root),
+    ),
   );
-  const mountedList: MountedRemote[] = [];
+  const mountedList: MountedMcpServer[] = [];
   for (const outcome of settled) {
     if (outcome.status === 'fulfilled') {
       mountedList.push(outcome.value);

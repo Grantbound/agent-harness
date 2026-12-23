@@ -204,7 +204,42 @@ function capabilityBase(id: string, options: {
   });
 }
 
-export function codingCapabilities(workspace: Workspace, store?: GrantboundStore, runtime?: HarnessRuntime): Capability[] {
+export interface SandboxRlimits {
+  cpuSeconds?: number;
+  maxFiles?: number;
+}
+
+export interface WorkspaceToolsOptions {
+  store?: GrantboundStore;
+  runtime?: HarnessRuntime;
+  /** Allow outbound network inside OS-sandboxed workspace.bash / workspace.exec runs (default: false). */
+  allowNetwork?: boolean;
+  /** Optional POSIX resource limits applied to shell executions (CPU seconds, max open files). */
+  rlimits?: SandboxRlimits;
+  /** Optional runner override for deterministic testing of sandbox option forwarding. */
+  runSandboxed?: typeof runSandboxedCommand;
+}
+
+export function createWorkspaceTools(
+  workspace: Workspace,
+  options: WorkspaceToolsOptions = {},
+): Capability[] {
+  return codingCapabilities(workspace, options.store, options.runtime, {
+    allowNetwork: options.allowNetwork,
+    rlimits: options.rlimits,
+    runSandboxed: options.runSandboxed,
+  });
+}
+
+export function codingCapabilities(
+  workspace: Workspace,
+  store?: GrantboundStore,
+  runtime?: HarnessRuntime,
+  options?: Pick<WorkspaceToolsOptions, 'allowNetwork' | 'rlimits' | 'runSandboxed'>,
+): Capability[] {
+  const execSandboxed = options?.runSandboxed ?? runSandboxedCommand;
+  const allowNetwork = options?.allowNetwork ?? false;
+  const rlimits = options?.rlimits;
   return [
     capabilityBase('workspace.read', {
       description: 'Read a UTF-8 text file from the workspace and return its contents. Use before editing to see exact text. Path must be relative to workspace root.',
@@ -643,7 +678,7 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
           ? { ...runtime.secrets.resolveVars(), ...runtime.secrets.resolveSecretsForTarget('workspace.bash') }
           : undefined;
         const redactor = runtime?.secrets?.createRedactor();
-        const result = await runSandboxedCommand({
+        const result = await execSandboxed({
           workspace,
           command,
           extraEnv,
@@ -652,6 +687,8 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
           signal: context.signal,
           onProgress: context.onProgress,
           osSandbox: runtime?.osSandbox ?? 'auto',
+          allowNetwork,
+          ...(rlimits ? { rlimits } : {}),
         });
         const observation = await formatBashObservation(workspace, result, `bash-${context.requestId}`);
         return { ...result, observation };
@@ -698,7 +735,7 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
           ? { ...runtime.secrets.resolveVars(), ...runtime.secrets.resolveSecretsForTarget('workspace.exec') }
           : undefined;
         const redactor = runtime?.secrets?.createRedactor();
-        const result = await runSandboxedCommand({
+        const result = await execSandboxed({
           workspace,
           argv: [runner, [abs, ...rawArgs]],
           extraEnv,
@@ -707,6 +744,8 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
           signal: context.signal,
           onProgress: context.onProgress,
           osSandbox: runtime?.osSandbox ?? 'auto',
+          allowNetwork,
+          ...(rlimits ? { rlimits } : {}),
         });
         const observation = await formatBashObservation(workspace, result, `exec-${context.requestId}`);
         return { ...result, artifactId: artifactResourceId(relPath), observation };

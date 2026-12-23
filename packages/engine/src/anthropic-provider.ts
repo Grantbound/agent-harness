@@ -54,6 +54,10 @@ export class AnthropicModel implements LanguageModel {
     this.maxTokens = options.maxTokens ?? 8192;
   }
 
+  get modelName(): string {
+    return this.model;
+  }
+
   private buildBody(messages: ChatMessage[], tools: ToolSpec[], stream: boolean) {
     const originalNames = new Set<string>();
     for (const t of tools) originalNames.add(t.name);
@@ -117,6 +121,37 @@ export class AnthropicModel implements LanguageModel {
                 data: img.base64,
               },
             });
+          }
+        }
+        for (const doc of msg.documents ?? []) {
+          if (!doc.data || !doc.mediaType) continue;
+          const mediaType = doc.mediaType.trim().toLowerCase();
+          const rawData = doc.data.startsWith('data:')
+            ? doc.data.slice(doc.data.indexOf(',') + 1)
+            : doc.data;
+          if (mediaType === 'application/pdf') {
+            blocks.push({
+              type: 'document',
+              ...(doc.name?.trim() ? { title: doc.name.trim() } : {}),
+              source: {
+                type: 'base64',
+                media_type: 'application/pdf',
+                data: rawData,
+              },
+            });
+          } else if (mediaType.startsWith('text/')) {
+            blocks.push({
+              type: 'document',
+              ...(doc.name?.trim() ? { title: doc.name.trim() } : {}),
+              source: {
+                type: 'text',
+                media_type: 'text/plain',
+                data: doc.data,
+              },
+            });
+          } else {
+            const label = doc.name?.trim() || 'attachment';
+            blocks.push({ type: 'text', text: `[Attached document: ${label} (${mediaType})]` });
           }
         }
         if (msg.content || blocks.length === 0) {

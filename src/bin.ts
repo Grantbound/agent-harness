@@ -8,6 +8,9 @@ import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import {
+  ACP_PROTOCOL_VERSION,
+  AcpServer,
+  APPROVAL_MODES,
   assertValidVarName,
   generateDaemonSpec,
   listConfiguredModels,
@@ -25,6 +28,9 @@ import {
   THINKING_LEVELS,
   upsertModelProfile,
   userConfigPath,
+  type AcpBackend,
+  type AcpContentBlock,
+  type AcpStopReason,
   type ApprovalMode,
   type ProviderKind,
   type SecretScope,
@@ -208,6 +214,7 @@ Usage:
   grantbound -p "<prompt>" [options]   Run one-shot headless coding loop
   grantbound ui [options]              Start Grantbound Studio (Web GUI + PWA) and open browser
   grantbound serve [options]           Start headless HTTP/SSE + MCP + GUI server
+  grantbound acp [options]             Start Agent Client Protocol (ACP) JSON-RPC stdio server
   grantbound tui [options]             Launch interactive Ink TUI
   grantbound run <prompt> [options]    Run one-shot coding loop as agent:coder
   grantbound models <list|add|remove|default> [options]
@@ -236,7 +243,7 @@ Secret / Var options:
 
 Common options:
   --workspace, -C <dir>   Workspace root (default: cwd)
-  --mode <mode>           Approval mode: ask | allowlist | autonomous | turbo
+  --mode <mode>           Approval mode: ask | allowlist | autonomous | turbo | plan | explore | debug
   --port <n>              Server port for ui / serve / daemon (default: 4110)
   --token <secret>        Bearer/cookie token for serve (auto-generated for ui)
   --no-auth               Disable HTTP token auth on local serve/ui
@@ -712,8 +719,8 @@ if (verb === 'config') {
         process.exit(1);
       }
       parsedValue = norm === 'default' ? '' : norm;
-    } else if (key === 'approvalMode' && !['ask', 'allowlist', 'autonomous', 'turbo'].includes(value)) {
-      process.stderr.write(`Invalid approvalMode "${value}": expected ask, allowlist, autonomous, or turbo.\n`);
+    } else if (key === 'approvalMode' && !(APPROVAL_MODES as readonly string[]).includes(value)) {
+      process.stderr.write(`Invalid approvalMode "${value}": expected ${APPROVAL_MODES.join(', ')}.\n`);
       process.exit(1);
     } else if (key === 'osSandbox' && !['auto', 'strict', 'off'].includes(value)) {
       process.stderr.write(`Invalid osSandbox "${value}": expected auto, strict, or off.\n`);
@@ -797,7 +804,274 @@ if (verb === 'daemon') {
   process.exit(1);
 }
 
-if (verb === 'serve' || verb === 'ui') {
+if (verb === 'acp') {
+  const userCfg = await loadUserConfig();
+  const defaultWorkspaceDir = resolve(flagValue('--workspace', flagValue('-C', process.cwd())));
+  const rawMode = flagValue('--mode', userCfg.approvalMode ?? 'ask');
+  const defaultMode: ApprovalMode = (APPROVAL_MODES as readonly string[]).includes(rawMode)
+    ? (rawMode as ApprovalMode)
+    : 'ask';
+  const defaultModel = optionalFlag('--model');
+
+  const { HarnessSessionController } = await import('@grantbound/harness-server');
+  type ControllerInstance = Awaited<ReturnType<typeof HarnessSessionController.create>>;
+
+  const controllersByRoot = new Map<string, ControllerInstance>();
+  const sessionControllers = new Map<string, ControllerInstance>();
+  const sessionModels = new Map<string, string>();
+
+  const modeDescriptions: Record<ApprovalMode, { name: string; description: string }> = {
+    ask: { name: 'Ask', description: 'Prompt for confirmation before writes, shell commands, and mutating tools.' },
+    allowlist: { name: 'Allowlist', description: 'Auto-allow saved allowlist rules; ask on other mutating actions.' },
+    autonomous: { name: 'Autonomous', description: 'Run granted capabilities automatically (subject to Priority-50 guardrails).' },
+    turbo: { name: 'Turbo', description: 'Auto-approve guarded mutations without prompts (subject to Priority-50 guardrails).' },
+    plan: { name: 'Plan', description: 'Read-only planning mode: explore codebase and author plans without mutating files.' },
+    explore: { name: 'Explore', description: 'Read-only codebase exploration mode without file or shell mutations.' },
+    debug: { name: 'Debug', description: 'Read-only diagnostic mode with evaluator verification enabled.' },
+  };
+
+  const getOrCreateController = async (cwd: string): Promise<ControllerInstance> => {
+    const absRoot = resolve(cwd || defaultWorkspaceDir);
+    const existing = controllersByRoot.get(absRoot);
+    if (existing) return existing;
+    const ctrl = await HarnessSessionController.create({
+      workspaceDir: absRoot,
+      approvalMode: defaultMode,
+      osSandbox: userCfg.osSandbox ?? 'auto',
+    });
+    controllersByRoot.set(absRoot, ctrl);
+    return ctrl;
+  };
+
+  const extractPromptText = (prompt: AcpContentBlock[] | string): string => {
+    if (typeof prompt === 'string') return prompt;
+    const parts: string[] = [];
+    for (const block of prompt) {
+      if (!block || typeof block !== 'object') continue;
+      if (typeof block.text === 'string' && block.text.length > 0) {
+        parts.push(block.text);
+      } else if (block.type === 'resource_link' && typeof block.uri === 'string') {
+        parts.push(`[Resource: ${block.uri}]`);
+      } else if (block.type === 'resource' && typeof block.resource === 'object' && block.resource !== null) {
+        const res = block.resource as { uri?: string; text?: string };
+        if (typeof res.text === 'string' && res.text.length > 0) {
+          parts.push(res.uri ? `[${res.uri}]\n${res.text}` : res.text);
+        }
+      }
+    }
+    return parts.join('\n').trim();
+  };
+
+  const safeParseJson = (raw: string): unknown => {
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return raw;
+    }
+  };
+
+  const mapStopReason = (reason: string, aborted: boolean): AcpStopReason => {
+    if (aborted || reason === 'aborted' || reason === 'cancelled') return 'cancelled';
+    if (reason === 'max_turns') return 'max_turn_requests';
+    if (reason === 'max_tokens') return 'max_tokens';
+    return 'end_turn';
+  };
+
+  const backend: AcpBackend = {
+    initialize: () => ({
+      protocolVersion: ACP_PROTOCOL_VERSION,
+      agentInfo: {
+        name: 'grantbound',
+        version: CLI_VERSION,
+      },
+      agentCapabilities: {
+        loadSession: false,
+        promptCapabilities: {
+          image: true,
+          audio: false,
+          embeddedContext: true,
+        },
+      },
+    }),
+
+    newSession: async params => {
+      const cwd = resolve(params.cwd || defaultWorkspaceDir);
+      const ctrl = await getOrCreateController(cwd);
+      const requestedMode = params.mode?.trim();
+      const effectiveMode: ApprovalMode = requestedMode && (APPROVAL_MODES as readonly string[]).includes(requestedMode)
+        ? (requestedMode as ApprovalMode)
+        : defaultMode;
+      const meta = await ctrl.createSession({ title: 'ACP Session' });
+      ctrl.setMode(effectiveMode, meta.runId);
+      sessionControllers.set(meta.runId, ctrl);
+
+      const configuredModels = await listConfiguredModels({ workspaceRoot: cwd }).catch(() => []);
+      const defaultConfigured = configuredModels.find(m => m.isDefault) ?? configuredModels[0];
+      const requestedModel = params.model?.trim() || defaultModel;
+      if (requestedModel) {
+        sessionModels.set(meta.runId, requestedModel);
+      }
+
+      return {
+        sessionId: meta.runId,
+        modes: {
+          currentModeId: effectiveMode,
+          availableModes: APPROVAL_MODES.map(id => ({
+            id,
+            name: modeDescriptions[id].name,
+            description: modeDescriptions[id].description,
+          })),
+        },
+        ...(configuredModels.length > 0
+          ? {
+              models: {
+                currentModelId: requestedModel ?? defaultConfigured?.id ?? 'default',
+                availableModels: configuredModels.map(m => ({
+                  modelId: m.id,
+                  name: m.label || m.model || m.id,
+                  description: `${m.provider}${m.model ? ` · ${m.model}` : ''}`,
+                })),
+              },
+            }
+          : {}),
+      };
+    },
+
+    prompt: async (params, ctx) => {
+      const ctrl = sessionControllers.get(params.sessionId) ?? (await getOrCreateController(defaultWorkspaceDir));
+      sessionControllers.set(params.sessionId, ctrl);
+      const promptText = extractPromptText(params.prompt);
+      const selectedModel = sessionModels.get(params.sessionId) ?? defaultModel;
+      let modelId: string | undefined;
+      let model: string | undefined;
+      if (selectedModel) {
+        const configured = await listConfiguredModels({ workspaceRoot: ctrl.workspace.root }).catch(() => []);
+        if (configured.some(m => m.id === selectedModel)) {
+          modelId = selectedModel;
+        } else {
+          model = selectedModel;
+        }
+      }
+
+      const unsubscribe = ctrl.subscribe(event => {
+        if (!('sessionId' in event) || event.sessionId !== params.sessionId) return;
+        if (event.type === 'text_delta' && event.text) {
+          ctx.emitUpdate({
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: event.text },
+          });
+        } else if (event.type === 'reasoning_delta' && event.text) {
+          ctx.emitUpdate({
+            sessionUpdate: 'agent_thought_chunk',
+            content: { type: 'text', text: event.text },
+          });
+        } else if (event.type === 'tool_start') {
+          ctx.emitUpdate({
+            sessionUpdate: 'tool_call',
+            toolCallId: event.callId,
+            title: event.name,
+            status: 'in_progress',
+            rawInput: safeParseJson(event.arguments),
+          });
+        } else if (event.type === 'tool_end') {
+          ctx.emitUpdate({
+            sessionUpdate: 'tool_call_update',
+            toolCallId: event.callId,
+            status: event.receipt.status === 'succeeded' ? 'completed' : 'failed',
+            content: [{ type: 'text', text: event.observation }],
+            rawOutput: event.receipt,
+          });
+        }
+      });
+
+      const onAbort = () => {
+        ctrl.cancelSession(params.sessionId);
+      };
+      ctx.signal.addEventListener('abort', onAbort, { once: true });
+
+      try {
+        const { promise } = ctrl.startMessage({
+          sessionId: params.sessionId,
+          prompt: promptText,
+          ...(modelId ? { modelId } : {}),
+          ...(model ? { model } : {}),
+        });
+        const result = await promise;
+        return {
+          stopReason: mapStopReason(result.stopReason, ctx.signal.aborted),
+          ...(result.usage
+            ? {
+                usage: {
+                  inputTokens: result.usage.inputTokens,
+                  outputTokens: result.usage.outputTokens,
+                },
+              }
+            : {}),
+        };
+      } finally {
+        ctx.signal.removeEventListener('abort', onAbort);
+        unsubscribe();
+      }
+    },
+
+    cancel: params => {
+      const ctrl = sessionControllers.get(params.sessionId);
+      if (ctrl) {
+        ctrl.cancelSession(params.sessionId);
+      }
+    },
+
+    setMode: params => {
+      const modeId = params.modeId.trim();
+      if (!(APPROVAL_MODES as readonly string[]).includes(modeId)) {
+        throw new Error(`Invalid mode "${modeId}": expected ${APPROVAL_MODES.join(', ')}`);
+      }
+      const ctrl = sessionControllers.get(params.sessionId);
+      if (ctrl) {
+        ctrl.setMode(modeId as ApprovalMode, params.sessionId);
+      }
+      return { modeId };
+    },
+
+    setModel: params => {
+      const modelId = params.modelId.trim();
+      if (modelId) {
+        sessionModels.set(params.sessionId, modelId);
+      }
+      return { modelId };
+    },
+  };
+
+  const server = new AcpServer({
+    backend,
+    input: process.stdin,
+    output: process.stdout,
+    agentName: 'grantbound',
+    agentVersion: CLI_VERSION,
+  });
+
+  let shuttingDown = false;
+  const shutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    server.stop();
+    for (const ctrl of controllersByRoot.values()) {
+      try {
+        ctrl.close();
+      } catch {
+        // ignore close errors during shutdown
+      }
+    }
+    controllersByRoot.clear();
+    sessionControllers.clear();
+    process.exit(0);
+  };
+
+  server.on('close', shutdown);
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+  server.start();
+} else if (verb === 'serve' || verb === 'ui') {
   const userCfg = await loadUserConfig();
   const workspaceDir = flagValue('--workspace', flagValue('-C', process.cwd()));
   const rawPort = Number(flagValue('--port', String(userCfg.defaultPort ?? 4110)));

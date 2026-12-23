@@ -5,8 +5,9 @@ import {
   type ExecutionContext,
 } from '@grantbound/core';
 import { DEFAULT_MAX_TURNS } from './constants.js';
+import { createWorktree } from './git-worktrees.js';
 import { CODER_SUBJECT_ID } from './grantbound-store.js';
-import { lookupActiveApprovalCallback } from './loop.js';
+import { lookupActiveApprovalCallback, type ApprovalRequest } from './loop.js';
 import { createModel } from './provider.js';
 import { registerSubagentResource } from './resources.js';
 import type { HarnessRuntime } from './runtime.js';
@@ -31,7 +32,54 @@ const FORBIDDEN_CHILD_CAPABILITIES = new Set<string>([
   'harness.subagent.run',
   'harness.subagent.status',
   'harness.subagent.cancel',
+  'harness.subagent.message',
 ]);
+
+/** Tracks ephemeral inline prompts by runId so `harness.subagent.message` can resume ephemeral subagent runs. */
+const ephemeralPromptsByRunId = new Map<string, string>();
+const MAX_CACHED_EPHEMERAL_PROMPTS = 200;
+
+function rememberEphemeralPrompt(runId: string, prompt: string): void {
+  ephemeralPromptsByRunId.set(runId, prompt);
+  if (ephemeralPromptsByRunId.size > MAX_CACHED_EPHEMERAL_PROMPTS) {
+    const oldestKey = ephemeralPromptsByRunId.keys().next().value;
+    if (oldestKey) ephemeralPromptsByRunId.delete(oldestKey);
+  }
+}
+
+export type SubagentApprovalRequest = ApprovalRequest & {
+  subagentName: string;
+  subagentRunId: string;
+  subagentDisplayName?: string;
+  preview: ApprovalRequest['preview'] & {
+    subagentName?: string;
+    subagentRunId?: string;
+    subagentDisplayName?: string;
+  };
+};
+
+function decorateSubagentApprovalRequest(
+  req: ApprovalRequest,
+  subagentName: string,
+  subagentRunId: string,
+  displayName?: string,
+): SubagentApprovalRequest {
+  const existingUiHints = req.preview?.uiHints;
+  const decoratedPreview: SubagentApprovalRequest['preview'] = {
+    ...req.preview,
+    ...(existingUiHints ? { uiHints: { ...existingUiHints } } : {}),
+    subagentName,
+    subagentRunId,
+    ...(displayName ? { subagentDisplayName: displayName } : {}),
+  };
+  return {
+    ...req,
+    preview: decoratedPreview,
+    subagentName,
+    subagentRunId,
+    ...(displayName ? { subagentDisplayName: displayName } : {}),
+  };
+}
 
 function asRecord(input: unknown): Record<string, unknown> {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return {};
@@ -117,8 +165,9 @@ async function validateAndCreateSubagent(options: {
   allowRaw: unknown;
   profileRaw?: unknown;
   displayName?: string;
-}): Promise<{ name: string; id: string; allow: string[]; displayName?: string }> {
-  const { workspace, runtime, context, name, prompt, allowRaw, profileRaw, displayName } = options;
+  model?: string;
+}): Promise<{ name: string; id: string; allow: string[]; displayName?: string; model?: string }> {
+  const { workspace, runtime, context, name, prompt, allowRaw, profileRaw, displayName, model } = options;
   const grantbound = runtime.grantbound;
   if (!grantbound) throw new Error('SUBAGENT_CREATE_NO_CUP');
 
@@ -128,6 +177,7 @@ async function validateAndCreateSubagent(options: {
     promptText: `${prompt}\n`,
     allow: allowList,
     displayName,
+    model,
   });
   registerSubagentResource(grantbound, workspace, spec, runtime.store);
   return {
@@ -135,6 +185,7 @@ async function validateAndCreateSubagent(options: {
     id: spec.id,
     allow: spec.allow,
     ...(spec.displayName ? { displayName: spec.displayName } : {}),
+    ...(spec.model ? { model: spec.model } : {}),
   };
 }
 
@@ -159,6 +210,9 @@ function summarizeRunForTool(run: SubagentRunRecord, includeLogs = false): Recor
     name: run.name,
     ...(run.displayName ? { displayName: run.displayName } : {}),
     subjectId: run.subjectId,
+    ...(run.parentRunId ? { parentRunId: run.parentRunId } : {}),
+    ...(run.worktreePath ? { worktreePath: run.worktreePath } : {}),
+    ...(run.model ? { model: run.model } : {}),
     status: run.status,
     background: run.background,
     turns: run.turns,
@@ -210,6 +264,7 @@ export function subagentCreateCapability(workspace: Workspace, runtime: HarnessR
           description: 'Optional list of capability IDs to delegate to this subagent (merged with `profile` if both given). Defaults to read-only inspection tools.',
         },
         displayName: { type: 'string', description: 'Optional human-friendly display label.' },
+        model: { type: 'string', description: 'Optional default model ID or profile override for this subagent (e.g. "claude-haiku-4-5", "gpt-4o-mini").' },
       },
     },
     handler: async (input: unknown, context: ExecutionContext) => {
@@ -217,6 +272,7 @@ export function subagentCreateCapability(workspace: Workspace, runtime: HarnessR
       const name = str(rec, 'name').trim();
       const prompt = str(rec, 'prompt').trim();
       const displayName = str(rec, 'displayName').trim() || undefined;
+      const model = str(rec, 'model').trim() || undefined;
       if (!name) throw new Error('SUBAGENT_NAME_REQUIRED');
       if (!prompt) throw new Error('SUBAGENT_PROMPT_REQUIRED');
       return validateAndCreateSubagent({
@@ -228,6 +284,7 @@ export function subagentCreateCapability(workspace: Workspace, runtime: HarnessR
         allowRaw: rec.allow,
         profileRaw: rec.profile,
         displayName,
+        model,
       });
     },
   });
@@ -244,7 +301,7 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
     confirmation: 'none',
     idempotency: 'none',
     description:
-      'Run a specialist subagent with attenuated Grantbound delegation grants (auto-revoked on completion). Pass inline `prompt` and `profile`/`allow` to run an ephemeral specialist in 1 step (set `persist: true` only to save it under .harness/agents/), or omit `prompt` to run an existing saved subagent. Supports `background: true` (the default in Studio GUI) to launch detached so the user can keep chatting without interrupting the subagent; use `harness.subagent.status` to check or await background results. Prefer fine-scoped lower-risk tools (`web.search`, `web.fetch`, `workspace.list`, `workspace.git_status`, `workspace.git_diff`, `workspace.git_log`, `workspace.read`, `workspace.grep`, `workspace.glob`) over `workspace.bash`/`workspace.exec`.',
+      'Run a specialist subagent with attenuated Grantbound delegation grants (auto-revoked on completion). Pass inline `prompt` and `profile`/`allow` to run an ephemeral specialist in 1 step (set `persist: true` only to save it under .harness/agents/), or omit `prompt` to run an existing saved subagent. Supports `background: true` (the default in Studio GUI) to launch detached so the user can keep chatting without interrupting the subagent; use `harness.subagent.status` to check or await background results, and `harness.subagent.message` to steer or resume runs. Prefer fine-scoped lower-risk tools (`web.search`, `web.fetch`, `workspace.list`, `workspace.git_status`, `workspace.git_diff`, `workspace.git_log`, `workspace.read`, `workspace.grep`, `workspace.glob`) over `workspace.bash`/`workspace.exec`.',
     risk: 'high',
     sideEffects: ['process_spawn'],
     reversibility: 'irreversible',
@@ -274,6 +331,18 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
           type: 'boolean',
           description: 'When true alongside `prompt`, saves the subagent spec under .harness/agents/<name>/ for future sessions. Defaults to false (ephemeral).',
         },
+        model: {
+          type: 'string',
+          description: 'Optional model ID or profile override for this subagent run (overrides saved spec model and parent default).',
+        },
+        worktree: {
+          type: 'boolean',
+          description: 'When true, create an isolated git worktree under .harness/worktrees/ for this subagent so edits do not collide with the main working tree (falls back gracefully if workspace is not a git repo).',
+        },
+        parentRunId: {
+          type: 'string',
+          description: 'Optional parent subagent runId for tracking hierarchical runs.',
+        },
         maxTurns: { type: 'number', description: `Optional turn budget (default ${DEFAULT_SUBAGENT_MAX_TURNS}, cap ${DEFAULT_MAX_TURNS}).` },
         reasoningEffort: {
           type: 'string',
@@ -288,6 +357,9 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
       const goal = str(rec, 'goal').trim();
       const inlinePrompt = str(rec, 'prompt').trim();
       const persistInline = rec.persist === true;
+      const requestedModel = str(rec, 'model').trim() || undefined;
+      const wantWorktree = rec.worktree === true;
+      const parentRunId = str(rec, 'parentRunId').trim() || undefined;
       const runInBackground = typeof rec.background === 'boolean'
         ? rec.background
         : Boolean(runtime.defaultSubagentBackground);
@@ -328,12 +400,14 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
             prompt: inlinePrompt,
             allowRaw: rec.allow,
             profileRaw: rec.profile,
+            model: requestedModel,
           });
           const now = new Date().toISOString();
           resolvedSpec = {
             id: created.id,
             name: created.name,
             ...(created.displayName ? { displayName: created.displayName } : {}),
+            ...(created.model ? { model: created.model } : {}),
             allow: created.allow,
             createdAt: now,
             updatedAt: now,
@@ -350,6 +424,7 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
           const ephemeralSpec: SubagentSpec = {
             id: subagentSubjectId(name),
             name,
+            ...(requestedModel ? { model: requestedModel } : {}),
             allow: allowList,
             createdAt: now,
             updatedAt: now,
@@ -361,6 +436,8 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
         const loaded = await loadSubagent(workspace, name);
         resolvedSpec = loaded.spec;
       }
+
+      const effectiveModelName = requestedModel ?? resolvedSpec.model;
 
       const subResourceId = `subagent:${name}`;
       const subResource = grantbound.getResource(subResourceId);
@@ -377,6 +454,20 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
         }
       }
 
+      // Optional git worktree isolation
+      let worktreePath: string | undefined;
+      let worktreeNote: string | undefined;
+      if (wantWorktree) {
+        try {
+          const wtSlug = `sub-${name}-${Date.now().toString(36)}`;
+          const wt = await createWorktree(workspace.root, { name: wtSlug, signal: context.signal });
+          worktreePath = wt.path;
+        } catch (err) {
+          const reason = err instanceof Error ? err.message : String(err);
+          worktreeNote = `Worktree isolation skipped (${reason}); running in main workspace root.`;
+        }
+      }
+
       const parentSessionKey = ctxSessionId ?? (typeof context.requestId === 'string' ? context.requestId : undefined);
       const jobs = getJobManager(runtime);
       const { runId, controller } = jobs.createRun({
@@ -385,16 +476,35 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
         subjectId: resolvedSpec.id,
         parentSessionId: ctxSessionId,
         parentCallId,
+        parentRunId,
+        worktreePath,
+        model: effectiveModelName,
         goal,
         allow: resolvedSpec.allow,
         background: runInBackground,
       });
 
+      if (inlineSpec) {
+        rememberEphemeralPrompt(runId, inlineSpec.prompt);
+      }
+      if (worktreePath) {
+        jobs.appendLog(runId, { kind: 'status', summary: `Isolated git worktree created at ${worktreePath}` });
+      } else if (worktreeNote) {
+        jobs.appendLog(runId, { kind: 'status', summary: worktreeNote });
+      }
+
       const parentApprovalCb = lookupActiveApprovalCallback(grantbound, ctxSessionId);
       const approvalCallback = runtime.requestApproval && ctxSessionId
-        ? (req: Parameters<NonNullable<typeof parentApprovalCb>>[0]) =>
-            runtime.requestApproval!(ctxSessionId, req, controller.signal)
-        : parentApprovalCb;
+        ? (req: ApprovalRequest) =>
+            runtime.requestApproval!(
+              ctxSessionId,
+              decorateSubagentApprovalRequest(req, resolvedSpec.name, runId, resolvedSpec.displayName),
+              controller.signal,
+            )
+        : parentApprovalCb
+          ? (req: ApprovalRequest) =>
+              parentApprovalCb(decorateSubagentApprovalRequest(req, resolvedSpec.name, runId, resolvedSpec.displayName))
+          : undefined;
 
       const emitSubProgress = (text: string, stream: 'stdout' | 'stderr' | 'status' = 'status') => {
         if (runInBackground || !context.onProgress || !text) return;
@@ -414,6 +524,8 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
             goal,
             grantbound,
             model,
+            modelName: effectiveModelName,
+            worktreePath,
             parentSubject,
             store: runtime.store,
             checkpoints: runtime.checkpoints,
@@ -423,6 +535,7 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
             reasoningEffort,
             parentSessionId: parentSessionKey,
             initialProvenance: context.provenance,
+            pollSteerMessages: () => jobs.drainSteer(runId),
             callbacks: {
               ...(approvalCallback ? { onApprovalRequired: approvalCallback } : {}),
               onTurnStart: turn => {
@@ -463,6 +576,8 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
           });
           jobs.completeRun(runId, {
             childSessionId: result.sessionId,
+            worktreePath: result.worktreePath ?? worktreePath,
+            model: result.model ?? effectiveModelName,
             turns: result.turns,
             stopReason: result.stopReason,
             text: result.text,
@@ -487,12 +602,15 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
           runId,
           name: resolvedSpec.name,
           ...(resolvedSpec.displayName ? { displayName: resolvedSpec.displayName } : {}),
+          ...(effectiveModelName ? { model: effectiveModelName } : {}),
+          ...(worktreePath ? { worktreePath } : {}),
+          ...(worktreeNote ? { worktreeNote } : {}),
           subjectId: resolvedSpec.id,
           status: 'running',
           background: true,
           allow: resolvedSpec.allow,
           parentRequestId: context.requestId,
-          message: `Subagent "${resolvedSpec.name}" started in the background (runId: ${runId}). Use harness.subagent.status to check progress or wait for completion; users can inspect live progress in the Studio Subagents sidebar.`,
+          message: `Subagent "${resolvedSpec.name}" started in the background (runId: ${runId}). Use harness.subagent.status to check progress or wait for completion, or harness.subagent.message to steer it; users can inspect live progress in the Studio Subagents sidebar.${worktreeNote ? ` Note: ${worktreeNote}` : ''}`,
         };
       }
 
@@ -513,6 +631,9 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
           runId,
           name: result.name,
           subjectId: result.subjectId,
+          ...(effectiveModelName ? { model: effectiveModelName } : {}),
+          ...(worktreePath ? { worktreePath } : {}),
+          ...(worktreeNote ? { worktreeNote } : {}),
           status: result.stopReason === 'aborted' ? 'cancelled' : 'completed',
           background: false,
           text: result.text,
@@ -523,6 +644,307 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
           provenance: result.provenance ?? [],
           ...(result.usage ? { usage: result.usage } : {}),
           parentRequestId: context.requestId,
+        };
+      } finally {
+        context.signal?.removeEventListener('abort', onParentAbort);
+      }
+    },
+  });
+}
+
+export function subagentMessageCapability(workspace: Workspace, runtime: HarnessRuntime): Capability {
+  return defineCapability({
+    id: 'harness.subagent.message',
+    operation: 'execute',
+    version: '1.0',
+    sensitivity: 'confidential',
+    schema: { type: 'object' },
+    outputSchema: { type: 'object' },
+    confirmation: 'none',
+    idempotency: 'none',
+    description:
+      'Send a message to an existing subagent run: if the subagent is still running, queues a soft-steering instruction delivered before its next model turn; if it has completed/finished, resumes its child session with the follow-up prompt.',
+    risk: 'medium',
+    sideEffects: ['process_spawn'],
+    reversibility: 'irreversible',
+    uiHints: { label: 'Message Subagent', group: 'subagents', previewFormat: 'json' },
+    inputSchema: {
+      type: 'object',
+      required: ['message'],
+      properties: {
+        runId: { type: 'string', description: 'Subagent runId to steer (if running) or resume (if completed/failed/cancelled).' },
+        name: { type: 'string', description: 'Subagent name (matches latest run for this chat when runId is omitted).' },
+        message: { type: 'string', description: 'Soft-steering instruction for a running subagent, or follow-up prompt to resume a completed subagent session.' },
+        background: { type: 'boolean', description: 'When resuming a finished subagent, run detached in the background (defaults to the original run setting or runtime.defaultSubagentBackground).' },
+        maxTurns: { type: 'number', description: `Optional turn budget when resuming (default ${DEFAULT_SUBAGENT_MAX_TURNS}, cap ${DEFAULT_MAX_TURNS}).` },
+        model: { type: 'string', description: 'Optional model ID/profile override when resuming a finished subagent.' },
+        reasoningEffort: {
+          type: 'string',
+          enum: ['low', 'medium', 'high'],
+          description: 'Optional reasoning effort override when resuming.',
+        },
+      },
+    },
+    handler: async (input: unknown, context: ExecutionContext) => {
+      const rec = asRecord(input);
+      const jobs = getJobManager(runtime);
+      const rawSessionId = (context as Record<string, unknown>).sessionId;
+      const ctxSessionId = typeof rawSessionId === 'string' && rawSessionId.length > 0 ? rawSessionId : undefined;
+      const rawToolCallId = (context as Record<string, unknown>).toolCallId;
+      const parentCallId = typeof rawToolCallId === 'string' && rawToolCallId.length > 0 ? rawToolCallId : undefined;
+      const runId = str(rec, 'runId').trim();
+      const name = str(rec, 'name').trim();
+      const message = str(rec, 'message').trim();
+
+      if (!message) throw new Error('SUBAGENT_MESSAGE_REQUIRED');
+      if (!runId && !name) throw new Error('SUBAGENT_RUN_ID_OR_NAME_REQUIRED');
+
+      const target = runId
+        ? jobs.get(runId)
+        : (jobs.findLatestByName(name, ctxSessionId) ?? jobs.findLatestByName(name));
+      if (!target) {
+        throw new Error(`SUBAGENT_RUN_NOT_FOUND:${runId || name}`);
+      }
+
+      // Case 1: Running subagent -> soft-steer via per-run steer queue
+      if (target.status === 'running') {
+        const queued = jobs.enqueueSteer(target.runId, message);
+        return {
+          mode: 'steer',
+          queued,
+          runId: target.runId,
+          name: target.name,
+          status: 'running',
+          message: queued
+            ? `Queued steering message for running subagent "${target.name}" (runId: ${target.runId}).`
+            : `Failed to queue steering message for subagent "${target.name}" (runId: ${target.runId}).`,
+        };
+      }
+
+      // Case 2: Completed/finished subagent -> resume childSessionId with follow-up prompt
+      const grantbound = runtime.grantbound;
+      if (!grantbound) throw new Error('SUBAGENT_RUN_NO_CUP');
+      const model = runtime.model ?? createModel({}, workspace.root);
+      if (!model) throw new Error('SUBAGENT_RUN_NO_MODEL');
+
+      const actorId = context.actorId ?? CODER_SUBJECT_ID;
+      const parentSubject = makeSubject(
+        actorId,
+        { role: actorId === CODER_SUBJECT_ID ? 'coder' : 'subagent', workspaceId: workspace.root },
+        true,
+      );
+
+      // Re-validate delegated capabilities through Grantbound (no privilege escalation on resume)
+      const allowList = await validateSubagentAllowList({
+        workspace,
+        runtime,
+        context,
+        allowRaw: target.allow,
+      });
+
+      const subResourceId = `subagent:${target.name}`;
+      const subResource = grantbound.getResource(subResourceId);
+      if (subResource) {
+        const subAuth = await grantbound.authorize({
+          subject: parentSubject,
+          operation: 'execute',
+          resource: subResource,
+          purpose: context.purpose ?? 'coding',
+          context: { channel: context.channel, workspace: workspace.root, provenance: context.provenance },
+        });
+        if (subAuth.effect !== 'allow') {
+          throw new Error(`GB_NOT_AUTHORIZED:${subAuth.reasonCode}:${subResourceId}`);
+        }
+      }
+
+      const requestedModel = str(rec, 'model').trim() || undefined;
+      const effectiveModelName = requestedModel ?? target.model;
+      const maxTurnsRaw = rec.maxTurns;
+      const maxTurns = typeof maxTurnsRaw === 'number' && Number.isFinite(maxTurnsRaw) ? maxTurnsRaw : DEFAULT_SUBAGENT_MAX_TURNS;
+      const runInBackground = typeof rec.background === 'boolean'
+        ? rec.background
+        : (target.background ?? Boolean(runtime.defaultSubagentBackground));
+      const rawEffort = str(rec, 'reasoningEffort').trim().toLowerCase();
+      const explicitEffort = rawEffort === 'low' || rawEffort === 'medium' || rawEffort === 'high' ? rawEffort : undefined;
+      const envEffort = (process.env.GRANTBOUND_SUBAGENT_REASONING_EFFORT ?? '').trim().toLowerCase();
+      const reasoningEffort = explicitEffort ?? (envEffort || 'low');
+
+      // Prefer saved spec if present on disk; otherwise reuse cached ephemeral prompt or reconstruct spec
+      let inlineSpec: { spec: SubagentSpec; prompt: string } | undefined;
+      let resolvedSpec: SubagentSpec;
+      try {
+        const loaded = await loadSubagent(workspace, target.name);
+        resolvedSpec = {
+          ...loaded.spec,
+          allow: allowList,
+          ...(effectiveModelName ? { model: effectiveModelName } : {}),
+        };
+      } catch {
+        const now = new Date().toISOString();
+        resolvedSpec = {
+          id: subagentSubjectId(target.name),
+          name: target.name,
+          ...(target.displayName ? { displayName: target.displayName } : {}),
+          ...(effectiveModelName ? { model: effectiveModelName } : {}),
+          allow: allowList,
+          createdAt: now,
+          updatedAt: now,
+        };
+        const cachedPrompt = ephemeralPromptsByRunId.get(target.runId)
+          ?? `You are specialist subagent "${target.name}". Continue from your prior work and address the follow-up request.\n`;
+        inlineSpec = { spec: resolvedSpec, prompt: cachedPrompt };
+      }
+
+      const parentSessionKey = ctxSessionId ?? target.parentSessionId ?? (typeof context.requestId === 'string' ? context.requestId : undefined);
+      const { runId: newRunId, controller } = jobs.createRun({
+        name: resolvedSpec.name,
+        displayName: resolvedSpec.displayName,
+        subjectId: resolvedSpec.id,
+        parentSessionId: ctxSessionId ?? target.parentSessionId,
+        parentCallId,
+        parentRunId: target.runId,
+        worktreePath: target.worktreePath,
+        model: effectiveModelName,
+        goal: message,
+        allow: resolvedSpec.allow,
+        background: runInBackground,
+      });
+
+      if (inlineSpec) {
+        rememberEphemeralPrompt(newRunId, inlineSpec.prompt);
+      }
+
+      const parentApprovalCb = lookupActiveApprovalCallback(grantbound, ctxSessionId);
+      const approvalCallback = runtime.requestApproval && (ctxSessionId ?? target.parentSessionId)
+        ? (req: ApprovalRequest) =>
+            runtime.requestApproval!(
+              (ctxSessionId ?? target.parentSessionId)!,
+              decorateSubagentApprovalRequest(req, resolvedSpec.name, newRunId, resolvedSpec.displayName),
+              controller.signal,
+            )
+        : parentApprovalCb
+          ? (req: ApprovalRequest) =>
+              parentApprovalCb(decorateSubagentApprovalRequest(req, resolvedSpec.name, newRunId, resolvedSpec.displayName))
+          : undefined;
+
+      const combinedProvenance = [...new Set([...(context.provenance ?? []), ...(target.provenance ?? [])])];
+
+      const executeResume = async () => {
+        try {
+          const result = await runNamedSubagent({
+            workspace,
+            name: resolvedSpec.name,
+            goal: message,
+            grantbound,
+            model,
+            modelName: effectiveModelName,
+            worktreePath: target.worktreePath,
+            resumeSessionId: target.childSessionId,
+            parentSubject,
+            store: runtime.store,
+            checkpoints: runtime.checkpoints,
+            secrets: runtime.secrets,
+            maxTurns,
+            inlineSpec,
+            reasoningEffort,
+            parentSessionId: parentSessionKey,
+            initialProvenance: combinedProvenance.length > 0 ? combinedProvenance : undefined,
+            pollSteerMessages: () => jobs.drainSteer(newRunId),
+            callbacks: {
+              ...(approvalCallback ? { onApprovalRequired: approvalCallback } : {}),
+              onTurnStart: turn => {
+                jobs.appendLog(newRunId, { kind: 'status', summary: `Turn ${turn}` }, { turns: turn });
+              },
+              onToolStart: call => {
+                const summary = `${call.name}${summarizeCallArg(call.arguments)}`;
+                jobs.appendLog(
+                  newRunId,
+                  { kind: 'tool_start', toolName: call.name, summary: `→ ${summary}` },
+                  { activeTool: summary },
+                );
+              },
+              onToolEnd: (call, receipt) => {
+                jobs.appendLog(
+                  newRunId,
+                  {
+                    kind: 'tool_end',
+                    toolName: call.name,
+                    status: receipt.status,
+                    summary: `${receipt.status === 'succeeded' ? '✓' : '✗'} ${call.name} (${receipt.status})`,
+                  },
+                  { activeTool: undefined },
+                );
+              },
+            },
+            signal: controller.signal,
+          });
+          jobs.completeRun(newRunId, {
+            childSessionId: result.sessionId,
+            worktreePath: result.worktreePath ?? target.worktreePath,
+            model: result.model ?? effectiveModelName,
+            turns: result.turns,
+            stopReason: result.stopReason,
+            text: result.text,
+            provenance: result.provenance ?? [],
+            delegationIds: result.delegationIds,
+            usage: result.usage,
+          });
+          return result;
+        } catch (err) {
+          jobs.failRun(newRunId, err);
+          throw err;
+        }
+      };
+
+      if (runInBackground) {
+        void executeResume().catch(() => {
+          // Recorded on SubagentJobManager via failRun
+        });
+        return {
+          mode: 'resume',
+          runId: newRunId,
+          parentRunId: target.runId,
+          resumedFromRunId: target.runId,
+          ...(target.childSessionId ? { resumedSessionId: target.childSessionId } : {}),
+          name: resolvedSpec.name,
+          ...(effectiveModelName ? { model: effectiveModelName } : {}),
+          ...(target.worktreePath ? { worktreePath: target.worktreePath } : {}),
+          subjectId: resolvedSpec.id,
+          status: 'running',
+          background: true,
+          message: `Resumed subagent "${resolvedSpec.name}" in the background (runId: ${newRunId}, from: ${target.runId}).`,
+        };
+      }
+
+      const onParentAbort = () => controller.abort();
+      if (context.signal) {
+        if (context.signal.aborted) {
+          controller.abort();
+        } else {
+          context.signal.addEventListener('abort', onParentAbort, { once: true });
+        }
+      }
+      try {
+        const result = await executeResume();
+        return {
+          mode: 'resume',
+          runId: newRunId,
+          parentRunId: target.runId,
+          resumedFromRunId: target.runId,
+          ...(target.childSessionId ? { resumedSessionId: target.childSessionId } : {}),
+          name: result.name,
+          subjectId: result.subjectId,
+          ...(effectiveModelName ? { model: effectiveModelName } : {}),
+          ...(target.worktreePath ? { worktreePath: target.worktreePath } : {}),
+          status: result.stopReason === 'aborted' ? 'cancelled' : 'completed',
+          background: false,
+          text: result.text,
+          turns: result.turns,
+          stopReason: result.stopReason,
+          sessionId: result.sessionId,
+          delegationIds: result.delegationIds,
+          provenance: result.provenance ?? [],
+          ...(result.usage ? { usage: result.usage } : {}),
         };
       } finally {
         context.signal?.removeEventListener('abort', onParentAbort);

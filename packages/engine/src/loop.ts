@@ -10,11 +10,18 @@ import type {
 } from '@grantbound/core';
 import type { AtifTrajectoryWriter } from './atif.js';
 import type { CheckpointManager } from './checkpoints.js';
-import { compactMessages } from './compaction.js';
+import { compactMessages, estimateTokens } from './compaction.js';
 import type { ChatMessage, ToolCall } from './context.js';
 import { buildSystemPrompt } from './context.js';
 import type { HarnessState } from './harness-state.js';
-import type { LanguageModel, ToolSpec } from './provider.js';
+import {
+  computeContextFill,
+  estimateUsageCost,
+  getModelContextWindow,
+  type ContextFillResult,
+  type ModelPricingRate,
+} from './pricing.js';
+import type { ChatMessageDocument, LanguageModel, TokenUsage, ToolSpec } from './provider.js';
 import type { SecretManager } from './secrets.js';
 import { nowIso, SessionLog, type SessionEvent } from './session.js';
 import type { Workspace } from './workspace.js';
@@ -25,12 +32,29 @@ export interface DeferredApprovalCall {
   inputHash: string;
 }
 
+export interface LoopUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  estimatedUsd: number;
+}
+
+export interface LoopUsageEvent {
+  turn: number;
+  turnUsage?: TokenUsage & { estimatedUsd: number; contextFill: ContextFillResult };
+  totalUsage: LoopUsage;
+  estimatedUsd: number;
+  contextFill: ContextFillResult;
+}
+
 export interface LoopResult {
   text: string;
   turns: number;
   stopReason: string;
   sessionId: string;
-  usage?: { inputTokens: number; outputTokens: number; cachedTokens: number };
+  usage?: LoopUsage;
+  estimatedUsd?: number;
+  contextFill?: ContextFillResult;
   provenance?: string[];
   deferredApprovals?: DeferredApprovalCall[];
 }
@@ -51,7 +75,13 @@ export type ApprovalResponse =
 
 export interface LoopCallbacks {
   onTurnStart?: (turn: number) => void;
-  onTurnEnd?: (turn: number, text: string, toolCallCount: number) => void;
+  onTurnEnd?: (
+    turn: number,
+    text: string,
+    toolCallCount: number,
+    meta?: { usage: LoopUsage; estimatedUsd: number; contextFill: ContextFillResult },
+  ) => void;
+  onUsage?: (event: LoopUsageEvent) => void;
   onTextDelta?: (text: string) => void;
   onReasoningDelta?: (text: string) => void;
   onToolStart?: (call: ToolCall) => void;
@@ -136,7 +166,7 @@ function decisionNeedsConfirmation(obligations: AuthorizedCapability['obligation
   );
 }
 
-export async function runAgentLoop(options: {
+export interface RunAgentLoopOptions {
   grantbound: Grantbound;
   coder: Subject;
   workspace: Workspace;
@@ -179,9 +209,17 @@ export async function runAgentLoop(options: {
   userAttachments?: import('./context.js').MessageAttachment[];
   /** Optional inline raster images sent natively to multimodal providers on this user turn. */
   userImages?: import('./context.js').ChatMessageImage[];
+  /** Optional inline documents (e.g. `application/pdf`) sent natively to multimodal providers on this user turn. */
+  userDocuments?: ChatMessageDocument[];
   /** Optional augmented prompt passed to the model (e.g. with attached file context) while keeping persisted SessionEvent.text clean. */
   userPromptForModel?: string;
-}): Promise<LoopResult & { messages?: ChatMessage[] }> {
+  /** Optional queue poller drained between tool-execution rounds to soft-steer a running turn without aborting. */
+  pollSteerMessages?: () => string[] | Promise<string[]>;
+  /** Optional user pricing overrides for USD cost estimation. */
+  pricingOverrides?: Readonly<Record<string, ModelPricingRate>>;
+}
+
+export async function runAgentLoop(options: RunAgentLoopOptions): Promise<LoopResult & { messages?: ChatMessage[] }> {
   const {
     grantbound,
     coder,
@@ -211,7 +249,10 @@ export async function runAgentLoop(options: {
     modelMeta,
     userAttachments,
     userImages,
+    userDocuments,
     userPromptForModel,
+    pollSteerMessages,
+    pricingOverrides,
   } = options;
 
   const resolveContext = (): Record<string, unknown> => {
@@ -229,7 +270,13 @@ export async function runAgentLoop(options: {
 
   const sessionProvenance = new Set<string>(options.initialProvenance ?? []);
   const provenanceKey = () => [...sessionProvenance].sort().join(',');
-  const usage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
+  const resolvedModelName = modelMeta?.modelId ?? model.modelName ?? modelMeta?.modelLabel ?? '';
+  const effectiveContextWindow = contextWindow && contextWindow > 0
+    ? contextWindow
+    : (resolvedModelName ? getModelContextWindow(resolvedModelName, pricingOverrides) : 128_000);
+  const usage: LoopUsage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0, estimatedUsd: 0 };
+  let totalCacheCreationTokens = 0;
+  let lastContextFill: ContextFillResult = computeContextFill(0, effectiveContextWindow);
   const unlockedDeferredTools = new Set<string>(options.initialActiveTools ?? []);
   const dynamicUnlockedCaps = new Set<string>();
   const recentReads = new Map<string, { turn: number; msgIndex: number; hash: string }>();
@@ -316,12 +363,18 @@ export async function runAgentLoop(options: {
     };
 
     const effectiveUserText = userPromptForModel ?? goal;
-    const hasUserTurn = Boolean(effectiveUserText || (userImages && userImages.length > 0) || (userAttachments && userAttachments.length > 0));
+    const hasUserTurn = Boolean(
+      effectiveUserText
+      || (userImages && userImages.length > 0)
+      || (userDocuments && userDocuments.length > 0)
+      || (userAttachments && userAttachments.length > 0),
+    );
     const userMessage: ChatMessage | undefined = hasUserTurn
       ? {
           role: 'user',
           content: effectiveUserText || 'Please inspect the attached file(s).',
           ...(userImages && userImages.length > 0 ? { images: userImages } : {}),
+          ...(userDocuments && userDocuments.length > 0 ? { documents: userDocuments } : {}),
         }
       : undefined;
     const messages: ChatMessage[] = options.initialMessages
@@ -364,12 +417,32 @@ export async function runAgentLoop(options: {
       if (signal?.aborted) {
         await session.append({ kind: 'stop', at: nowIso(), reason: 'aborted' });
         if (atifWriter) await atifWriter.flush().catch(() => {});
-        return { text: lastText, turns: turn - 1, stopReason: 'aborted', sessionId: session.id, usage, provenance: [...sessionProvenance], messages };
+        return {
+          text: lastText,
+          turns: turn - 1,
+          stopReason: 'aborted',
+          sessionId: session.id,
+          usage,
+          estimatedUsd: usage.estimatedUsd,
+          contextFill: lastContextFill,
+          provenance: [...sessionProvenance],
+          messages,
+        };
       }
       if (tokenBudget && usage.inputTokens + usage.outputTokens >= tokenBudget) {
         await session.append({ kind: 'stop', at: nowIso(), reason: 'budget_exceeded' });
         if (atifWriter) await atifWriter.flush().catch(() => {});
-        return { text: lastText, turns: turn - 1, stopReason: 'budget_exceeded', sessionId: session.id, usage, provenance: [...sessionProvenance], messages };
+        return {
+          text: lastText,
+          turns: turn - 1,
+          stopReason: 'budget_exceeded',
+          sessionId: session.id,
+          usage,
+          estimatedUsd: usage.estimatedUsd,
+          contextFill: lastContextFill,
+          provenance: [...sessionProvenance],
+          messages,
+        };
       }
 
       // Re-project if policy version or session provenance changed
@@ -410,18 +483,40 @@ export async function runAgentLoop(options: {
           })
         : await model.complete(masked, projectedView.tools, signal);
 
+      let turnEstimatedUsd = 0;
       if (assistant.usage) {
         usage.inputTokens += assistant.usage.inputTokens;
         usage.outputTokens += assistant.usage.outputTokens;
         usage.cachedTokens += assistant.usage.cachedTokens ?? 0;
+        totalCacheCreationTokens += assistant.usage.cacheCreationTokens ?? 0;
+        if (resolvedModelName) {
+          turnEstimatedUsd = estimateUsageCost(
+            resolvedModelName,
+            {
+              inputTokens: assistant.usage.inputTokens,
+              outputTokens: assistant.usage.outputTokens,
+              cacheReadTokens: assistant.usage.cachedTokens ?? 0,
+              cacheCreationTokens: assistant.usage.cacheCreationTokens ?? 0,
+            },
+            pricingOverrides,
+          ).totalUsd;
+          usage.estimatedUsd = estimateUsageCost(
+            resolvedModelName,
+            {
+              inputTokens: usage.inputTokens,
+              outputTokens: usage.outputTokens,
+              cacheReadTokens: usage.cachedTokens,
+              cacheCreationTokens: totalCacheCreationTokens,
+            },
+            pricingOverrides,
+          ).totalUsd;
+        }
       }
 
       const turnToolCalls =
         maxToolCallsPerTurn && assistant.toolCalls.length > maxToolCallsPerTurn
           ? assistant.toolCalls.slice(0, maxToolCallsPerTurn)
           : assistant.toolCalls;
-
-      callbacks?.onTurnEnd?.(turn, assistant.text, turnToolCalls.length);
 
       lastText = assistant.text;
       messages.push({
@@ -430,6 +525,33 @@ export async function runAgentLoop(options: {
         ...(assistant.reasoning ? { reasoningContent: assistant.reasoning } : {}),
         toolCalls: turnToolCalls.length ? turnToolCalls : undefined,
       });
+
+      const currentContextTokens = assistant.usage
+        ? Math.max(estimateTokens(messages), assistant.usage.inputTokens + (assistant.usage.outputTokens ?? 0))
+        : estimateTokens(messages);
+      lastContextFill = computeContextFill(currentContextTokens, effectiveContextWindow);
+
+      const reportedTurnUsage = assistant.usage
+        ? {
+            ...assistant.usage,
+            estimatedUsd: turnEstimatedUsd,
+            contextFill: lastContextFill,
+          }
+        : undefined;
+
+      callbacks?.onUsage?.({
+        turn,
+        ...(reportedTurnUsage ? { turnUsage: reportedTurnUsage } : {}),
+        totalUsage: { ...usage },
+        estimatedUsd: usage.estimatedUsd,
+        contextFill: lastContextFill,
+      });
+      callbacks?.onTurnEnd?.(turn, assistant.text, turnToolCalls.length, {
+        usage: { ...usage },
+        estimatedUsd: usage.estimatedUsd,
+        contextFill: lastContextFill,
+      });
+
       atifWriter?.recordAgentTurn({
         text: assistant.text,
         reasoning: assistant.reasoning,
@@ -441,7 +563,7 @@ export async function runAgentLoop(options: {
         at: nowIso(),
         text: assistant.text,
         ...(turnToolCalls.length ? { toolCalls: turnToolCalls } : {}),
-        ...(assistant.usage ? { usage: assistant.usage } : {}),
+        ...(reportedTurnUsage ? { usage: reportedTurnUsage } : {}),
         ...sessionModelFields,
       });
 
@@ -460,7 +582,17 @@ export async function runAgentLoop(options: {
         const stop: SessionEvent = { kind: 'stop', at: nowIso(), reason: 'model_halt' };
         await session.append(stop);
         if (atifWriter) await atifWriter.flush().catch(() => {});
-        return { text: lastText, turns: turn, stopReason: 'model_halt', sessionId: session.id, usage, provenance: [...sessionProvenance], messages };
+        return {
+          text: lastText,
+          turns: turn,
+          stopReason: 'model_halt',
+          sessionId: session.id,
+          usage,
+          estimatedUsd: usage.estimatedUsd,
+          contextFill: lastContextFill,
+          provenance: [...sessionProvenance],
+          messages,
+        };
       }
 
       const parsedArgsCache = new Map<string, unknown>();
@@ -739,6 +871,8 @@ export async function runAgentLoop(options: {
                 stopReason: 'loop_circuit_breaker',
                 sessionId: session.id,
                 usage,
+                estimatedUsd: usage.estimatedUsd,
+                contextFill: lastContextFill,
                 provenance: [...sessionProvenance],
                 messages,
               };
@@ -771,16 +905,50 @@ export async function runAgentLoop(options: {
           stopReason: 'awaiting_approval',
           sessionId: session.id,
           usage,
+          estimatedUsd: usage.estimatedUsd,
+          contextFill: lastContextFill,
           provenance: [...sessionProvenance],
           messages,
           deferredApprovals,
         };
       }
+
+      // Drain any soft-steer user messages queued during tool execution before the next model turn
+      if (pollSteerMessages && !signal?.aborted) {
+        const steered = await pollSteerMessages();
+        let injectedAny = false;
+        for (const rawSteer of steered ?? []) {
+          const steerText = typeof rawSteer === 'string' ? rawSteer.trim() : '';
+          if (!steerText) continue;
+          injectedAny = true;
+          messages.push({ role: 'user', content: steerText });
+          await session.append({
+            kind: 'user',
+            at: nowIso(),
+            text: steerText,
+            ...sessionModelFields,
+          });
+          atifWriter?.recordUser(steerText);
+        }
+        if (injectedAny && atifWriter) {
+          await atifWriter.flush().catch(() => {});
+        }
+      }
     }
 
     await session.append({ kind: 'stop', at: nowIso(), reason: 'max_turns' });
     if (atifWriter) await atifWriter.flush().catch(() => {});
-    return { text: lastText, turns: completedTurns, stopReason: 'max_turns', sessionId: session.id, usage, provenance: [...sessionProvenance], messages };
+    return {
+      text: lastText,
+      turns: completedTurns,
+      stopReason: 'max_turns',
+      sessionId: session.id,
+      usage,
+      estimatedUsd: usage.estimatedUsd,
+      contextFill: lastContextFill,
+      provenance: [...sessionProvenance],
+      messages,
+    };
   } finally {
     if (registeredApprovalCallback) {
       activeApprovalCallbacks.get(grantbound)?.delete(session.id);

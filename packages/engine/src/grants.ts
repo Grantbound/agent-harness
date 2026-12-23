@@ -6,9 +6,25 @@ import {
   type Grantbound,
   type DeclarativeCondition,
   type Operation,
+  type Policy,
 } from '@grantbound/core';
+import type { BuildWorkflowModePoliciesOptions, WorkflowModeName } from './workflow-tools.js';
 
-export type ApprovalMode = 'autonomous' | 'ask' | 'allowlist' | 'turbo';
+export type ApprovalMode = WorkflowModeName;
+
+export const APPROVAL_MODES: readonly ApprovalMode[] = [
+  'ask',
+  'allowlist',
+  'autonomous',
+  'turbo',
+  'plan',
+  'explore',
+  'debug',
+] as const;
+
+export function isReadOnlyMode(mode: ApprovalMode): boolean {
+  return mode === 'plan' || mode === 'explore' || mode === 'debug';
+}
 
 export const GUARDED_CAPABILITIES = [
   'workspace.write',
@@ -19,6 +35,78 @@ export const GUARDED_CAPABILITIES = [
   'harness.subagent.create',
   'harness.subagent.run',
 ] as const;
+
+export const EXTENDED_READONLY_CAPABILITIES = [
+  'workspace.git_worktree_list',
+  'workspace.diagnostics',
+  'workspace.symbols',
+  'workspace.definition',
+  'workspace.references',
+  'workspace.bg_status',
+  'workspace.bg_output',
+  'browser.screenshot',
+  'browser.eval_dom',
+  'browser.console_logs',
+  'browser.network_logs',
+  'harness.plan.write',
+  'harness.plan.read',
+  'harness.steps.update',
+  'harness.ask_user',
+  'harness.schedule.list',
+  'harness.skill.resource',
+  'harness.swarm.post',
+  'harness.swarm.read',
+  'harness.swarm.task_upsert',
+  'harness.swarm.task_list',
+] as const;
+
+export const EXTENDED_MUTATING_CAPABILITIES = [
+  'workspace.git_worktree_create',
+  'workspace.git_worktree_remove',
+  'workspace.git_worktree_merge',
+  'workspace.git_stage',
+  'workspace.git_commit',
+  'workspace.git_branch',
+  'workspace.bg_start',
+  'workspace.bg_stop',
+  'browser.navigate',
+  'browser.click',
+  'browser.type',
+  'harness.schedule.create',
+  'harness.schedule.update',
+  'harness.schedule.delete',
+  'harness.evaluator.run',
+  'harness.subagent.message',
+] as const;
+
+export const READONLY_MODE_CAPABILITIES = [
+  'workspace.read',
+  'workspace.list',
+  'workspace.glob',
+  'workspace.grep',
+  'workspace.git_status',
+  'workspace.git_diff',
+  'workspace.git_log',
+  'harness.artifact.read',
+  'harness.features.read',
+  'harness.memory.read',
+  'harness.skill.read',
+  'harness.audit.query',
+  'harness.subagent.status',
+  'harness.subagent.cancel',
+  'web.search',
+  'web.fetch',
+  ...EXTENDED_READONLY_CAPABILITIES,
+] as const;
+
+const ALL_MUTATING_CAPABILITIES: readonly string[] = [
+  ...GUARDED_CAPABILITIES,
+  ...EXTENDED_MUTATING_CAPABILITIES,
+];
+
+const DEBUG_MUTATING_CAPABILITIES: readonly string[] = ALL_MUTATING_CAPABILITIES.filter(
+  capId => capId !== 'harness.evaluator.run',
+);
 
 export const EXTERNAL_INPUT_GUARDED_CAPABILITIES = [
   'workspace.bash',
@@ -32,7 +120,106 @@ export const EXTERNAL_INPUT_GUARDED_CAPABILITIES = [
   'harness.memory.write_json',
   'harness.view.emit',
   'harness.audit.query',
+  ...EXTENDED_MUTATING_CAPABILITIES,
 ] as const;
+
+export type WorkflowModePolicyBuilder = (
+  mode: WorkflowModeName,
+  options?: BuildWorkflowModePoliciesOptions,
+) => Policy[];
+
+let workflowModePolicyBuilder: WorkflowModePolicyBuilder | undefined;
+
+/**
+ * Register the `buildWorkflowModePolicies` delegate from `./workflow-tools.js` without creating
+ * an ESM circular-initialization TDZ against `GUARDED_CAPABILITIES`.
+ */
+export function registerWorkflowModePolicyBuilder(builder: WorkflowModePolicyBuilder): void {
+  workflowModePolicyBuilder = builder;
+}
+
+function compileReadOnlyWorkflowPolicies(
+  mode: 'plan' | 'explore' | 'debug',
+  options: {
+    subjectId: string;
+    sessionId?: string;
+    allowPriority: number;
+    denyPriority: number;
+  },
+): Policy[] {
+  const { subjectId, sessionId, allowPriority, denyPriority } = options;
+  const mutatingCapabilities = mode === 'debug' ? DEBUG_MUTATING_CAPABILITIES : ALL_MUTATING_CAPABILITIES;
+  const rawPrefix = sessionId
+    ? `workflow-mode-${subjectId}-${sessionId}-`
+    : `workflow-mode-${subjectId}-`;
+  const targetPrefix = sessionId
+    ? `session-mode-${subjectId}-${sessionId}-`
+    : `mode-${subjectId}-`;
+
+  if (workflowModePolicyBuilder) {
+    const built = workflowModePolicyBuilder(mode, {
+      subjectId,
+      sessionId,
+      readOnlyCapabilities: READONLY_MODE_CAPABILITIES,
+      mutatingCapabilities,
+      allowPriority,
+      denyPriority,
+    });
+    return built.map(pol => ({
+      ...pol,
+      id: pol.id.startsWith(rawPrefix) ? `${targetPrefix}${pol.id.slice(rawPrefix.length)}` : pol.id,
+      priority: Math.max(1, Math.min(49, Math.trunc(pol.priority))),
+    }));
+  }
+
+  // Identical pure-Grantbound fallback when grants.ts is imported standalone without host.ts/workflow-tools.ts
+  const conds: DeclarativeCondition[] | undefined = sessionId
+    ? [{ field: 'context.sessionId', op: 'eq', value: sessionId }]
+    : undefined;
+  const policies: Policy[] = [];
+  const readOnlyCaps = new Set<string>(READONLY_MODE_CAPABILITIES);
+  if (mode === 'debug') {
+    readOnlyCaps.add('harness.evaluator.run');
+  }
+  const allowOps: Operation[] = ['discover', 'inspect', 'execute'];
+  for (const capId of readOnlyCaps) {
+    policies.push({
+      id: `${targetPrefix}allow-${capId}`,
+      effect: 'allow',
+      principal: { id: subjectId },
+      operation: allowOps,
+      resource: { id: capId },
+      ...(conds ? { conditions: conds } : {}),
+      obligations: [],
+      priority: Math.max(1, Math.min(49, Math.trunc(allowPriority))),
+    });
+  }
+  for (const capId of mutatingCapabilities) {
+    policies.push({
+      id: `${targetPrefix}deny-${capId}`,
+      effect: 'deny',
+      principal: { id: subjectId },
+      operation: 'execute',
+      resource: { id: capId },
+      ...(conds ? { conditions: conds } : {}),
+      priority: Math.max(1, Math.min(49, Math.trunc(denyPriority))),
+    });
+  }
+  return policies;
+}
+
+/** Collect all guarded capabilities that apply to `subjectId`: always the core 7 GUARDED_CAPABILITIES, plus any EXTENDED_MUTATING_CAPABILITIES already granted to `subjectId`. */
+function effectiveGuardedCapabilitiesFor(grantbound: Grantbound, subjectId: string): string[] {
+  const result = new Set<string>(GUARDED_CAPABILITIES);
+  const basePrefix = `${subjectId}-cap-`;
+  const extendedMutatingSet = new Set<string>(EXTENDED_MUTATING_CAPABILITIES);
+  for (const pol of grantbound.policy.list()) {
+    if (pol.id.startsWith(basePrefix) && pol.effect === 'allow' && extendedMutatingSet.has(pol.resource.id)) {
+      result.add(pol.resource.id);
+    }
+  }
+  return [...result];
+}
 
 /** Regex denying shell chaining/substitution/redirection/newline metacharacters in allowlisted commands. */
 export const SAFE_SHELL_COMMAND_NO_METACHARS_REGEX = '^[^;&|`><\\r\\n]+$';
@@ -154,15 +341,41 @@ export function installSubagentResourcePolicies(grantbound: Grantbound, subagent
 
 /** Express workspace-default approval mode purely as Grantbound policies + obligations (no ad-hoc bypasses). */
 export function applyApprovalMode(grantbound: Grantbound, mode: ApprovalMode, subjectId = 'agent:coder'): void {
-  // Clear prior mode policies
-  for (const capId of GUARDED_CAPABILITIES) {
-    grantbound.policy.remove(`mode-${subjectId}-${capId}`);
-    grantbound.policy.remove(`mode-turbo-${subjectId}-${capId}`);
+  // Clear prior workspace-level mode policies (preserving any per-session overrides)
+  const modePrefix = `mode-${subjectId}-`;
+  const turboPrefix = `mode-turbo-${subjectId}`;
+  const workflowPrefix = `workflow-mode-${subjectId}-`;
+  for (const pol of grantbound.policy.list()) {
+    if (pol.id.startsWith(modePrefix) || pol.id === turboPrefix || pol.id.startsWith(`${turboPrefix}-`)) {
+      grantbound.policy.remove(pol.id);
+      continue;
+    }
+    if (pol.id.startsWith(workflowPrefix)) {
+      const isSessionScoped = (pol.conditions ?? []).some(
+        c => typeof c === 'object' && c !== null && 'field' in c && c.field === 'context.sessionId',
+      );
+      if (!isSessionScoped) {
+        grantbound.policy.remove(pol.id);
+      }
+    }
   }
-  grantbound.policy.remove(`mode-turbo-${subjectId}`);
+
+  if (mode === 'plan' || mode === 'explore' || mode === 'debug') {
+    const policies = compileReadOnlyWorkflowPolicies(mode, {
+      subjectId,
+      allowPriority: 20,
+      denyPriority: 27,
+    });
+    for (const pol of policies) {
+      grantbound.policy.replace(pol);
+    }
+    return;
+  }
+
+  const guarded = effectiveGuardedCapabilitiesFor(grantbound, subjectId);
 
   if (mode === 'ask' || mode === 'allowlist') {
-    for (const capId of GUARDED_CAPABILITIES) {
+    for (const capId of guarded) {
       grantbound.policy.replace({
         id: `mode-${subjectId}-${capId}`,
         effect: 'allow',
@@ -176,10 +389,10 @@ export function applyApprovalMode(grantbound: Grantbound, mode: ApprovalMode, su
       });
     }
   } else if (mode === 'turbo') {
-    // Workspace-default turbo allow without confirmation obligations, strictly scoped to GUARDED_CAPABILITIES
+    // Workspace-default turbo allow without confirmation obligations, strictly scoped to guarded capabilities
     // (never `**`, so unauthorized/restricted capabilities remain denied). Priority 20 matches workspace ask/allowlist
     // so per-chat ask (28) and allowlist (22) modes always override workspace turbo, and stays below priority-50 guardrails.
-    for (const capId of GUARDED_CAPABILITIES) {
+    for (const capId of guarded) {
       grantbound.policy.replace({
         id: `mode-turbo-${subjectId}-${capId}`,
         effect: 'allow',
@@ -201,8 +414,9 @@ export function clearSessionApprovalMode(
   subjectId = 'agent:coder',
 ): void {
   const prefix = `session-mode-${subjectId}-${sessionId}-`;
+  const workflowPrefix = `workflow-mode-${subjectId}-${sessionId}-`;
   for (const pol of grantbound.policy.list()) {
-    if (pol.id.startsWith(prefix)) {
+    if (pol.id.startsWith(prefix) || pol.id.startsWith(workflowPrefix)) {
       grantbound.policy.remove(pol.id);
     }
   }
@@ -214,14 +428,16 @@ export function clearSessionApprovalMode(
  *
  * Priority hierarchy (all < 50 external-input guardrail):
  * - 10: base capability allow (and workspace `autonomous` mode)
- * - 20: workspace default mode (`ask`, `allowlist`, `turbo`)
+ * - 20: workspace default mode (`ask`, `allowlist`, `turbo`, and read-only workflow allow)
  * - 22: per-chat `allowlist` mode (asks unless matched by workspace allowlist [25] or chat allowlist [26])
  * - 25: persisted workspace allowlist rules
  * - 26: per-chat allowlist rules
- * - 28: per-chat `ask` mode (asks on every guarded capability, even if on allowlist)
- * - 32: per-chat `turbo` mode (auto-allows GUARDED_CAPABILITIES only)
+ * - 27: workspace default `plan`/`explore`/`debug` mutating deny
+ * - 28: per-chat `ask` mode (asks on every guarded capability, even if on allowlist) & per-chat read-only workflow allow
+ * - 32: per-chat `turbo` mode (auto-allows guarded capabilities only)
  * - 35: per-chat `autonomous` mode (auto-allows all already-granted capabilities for subjectId)
- * - 50: external-input guardrail (always escalates shell/exec/write/edit/revert/subagent to human_review)
+ * - 36: per-chat `plan`/`explore`/`debug` mutating deny
+ * - 50: external-input guardrail (always escalates shell/exec/write/edit/revert/subagent/mutating extended tools to human_review)
  */
 export function applySessionApprovalMode(
   grantbound: Grantbound,
@@ -232,9 +448,24 @@ export function applySessionApprovalMode(
   clearSessionApprovalMode(grantbound, sessionId, subjectId);
   const sessionCond: DeclarativeCondition = { field: 'context.sessionId', op: 'eq', value: sessionId };
 
+  if (mode === 'plan' || mode === 'explore' || mode === 'debug') {
+    const policies = compileReadOnlyWorkflowPolicies(mode, {
+      subjectId,
+      sessionId,
+      allowPriority: 28,
+      denyPriority: 36,
+    });
+    for (const pol of policies) {
+      grantbound.policy.replace(pol);
+    }
+    return;
+  }
+
+  const guarded = effectiveGuardedCapabilitiesFor(grantbound, subjectId);
+
   if (mode === 'ask' || mode === 'allowlist') {
     const priority = mode === 'ask' ? 28 : 22;
-    for (const capId of GUARDED_CAPABILITIES) {
+    for (const capId of guarded) {
       grantbound.policy.replace({
         id: `session-mode-${subjectId}-${sessionId}-${capId}`,
         effect: 'allow',
@@ -249,7 +480,7 @@ export function applySessionApprovalMode(
       });
     }
   } else if (mode === 'turbo') {
-    for (const capId of GUARDED_CAPABILITIES) {
+    for (const capId of guarded) {
       grantbound.policy.replace({
         id: `session-mode-${subjectId}-${sessionId}-${capId}`,
         effect: 'allow',
@@ -264,7 +495,7 @@ export function applySessionApprovalMode(
   } else if (mode === 'autonomous') {
     // Scope strictly to capabilities already granted to subjectId (never '**')
     const basePrefix = `${subjectId}-cap-`;
-    const grantedCaps = new Set<string>(GUARDED_CAPABILITIES);
+    const grantedCaps = new Set<string>(guarded);
     for (const pol of grantbound.policy.list()) {
       if (pol.id.startsWith(basePrefix) && pol.effect === 'allow') {
         grantedCaps.add(pol.resource.id);

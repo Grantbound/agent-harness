@@ -288,7 +288,8 @@ test('ChatView groups tool calls into collapsible block, renders subagents as si
       onOpenVoiceSettings: () => {},
     }),
   );
-  assert.match(chatHtml, /12\.4k in · 1\.8k out · 50% cache/);
+  assert.match(chatHtml, /12\.4k in · 1\.8k out/);
+  assert.match(chatHtml, /6,200 cached \(50%\)/);
   assert.match(chatHtml, /Thought process/);
   // Grouped tool block renders once with live tail for bash tool
   assert.match(chatHtml, /tool-group/);
@@ -297,8 +298,8 @@ test('ChatView groups tool calls into collapsible block, renders subagents as si
   // Subagent appears as compact link to sidebar — NOT inline log output
   assert.match(chatHtml, /subagent-link-card/);
   assert.match(chatHtml, /Subagent: reviewer/);
-  assert.match(chatHtml, /View in sidebar →/);
-  assert.match(chatHtml, /1 active/);
+  assert.match(chatHtml, /(?:View in sidebar|Inspect) →/);
+  assert.match(chatHtml, /pill-count live">1</);
   assert.doesNotMatch(chatHtml, /secret inline log should stay in sidebar/);
   assert.match(chatHtml, /Next answer chunk/);
   assert.doesNotMatch(chatHtml, /&lt;think&gt;/);
@@ -338,7 +339,7 @@ test('ChatView groups tool calls into collapsible block, renders subagents as si
       onOpenVoiceSettings: () => {},
     }),
   );
-  assert.match(drawerHtml, /subagents-drawer/);
+  assert.match(drawerHtml, /right-tabbed-panel|subagents-drawer/);
   assert.match(drawerHtml, /Audit API docs using web\.fetch/);
   assert.match(drawerHtml, /web\.search/);
   assert.match(drawerHtml, /web\.fetch/);
@@ -427,7 +428,7 @@ test('SettingsPage defaults OS sandbox to auto, exposes quick provider presets &
   assert.match(generalHtml, /Google Gemini/);
   assert.match(generalHtml, /OpenRouter/);
   assert.match(generalHtml, /Local Ollama/);
-  assert.match(generalHtml, /Engine Runtime &amp; Lifecycle Hooks/);
+  assert.match(generalHtml, /Engine Runtime(?:, Sandbox Knobs)? &amp; Lifecycle Hooks/);
   assert.match(generalHtml, /<option value="auto" selected="">/);
 
   const receiptsHtml = renderToStaticMarkup(React.createElement(SettingsPage, { ...baseProps, activeTab: 'receipts' }));
@@ -458,7 +459,7 @@ test('MemoriesPage renders delete button only for .harness/skills workspace skil
       onDeleteSkill: async () => {},
     }),
   );
-  assert.match(html, /Memories &amp; Instructions/);
+  assert.match(html, /Memories(?: &amp; Instructions|, Rules &amp; Extensions)/);
   assert.match(html, /ws-skill/);
   assert.match(html, /repo-skill/);
   assert.match(html, /title="Delete skill ws-skill"/);
@@ -927,7 +928,7 @@ test('ChatView renders message attachments, attach button, clickable file links,
   assert.match(html, /data-file-path="transcribe_diarize\.py"/);
 
   // Attach button + dual Stop + Queue buttons while running
-  assert.match(html, /aria-label="Attach files"/);
+  assert.match(html, /aria-label="Attach files(?: or PDFs)?"/);
   assert.match(html, /aria-label="Stop run"/);
   assert.match(html, /aria-label="Queue message"/);
 

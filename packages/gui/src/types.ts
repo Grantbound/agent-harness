@@ -1,9 +1,13 @@
-export type ApprovalMode = 'ask' | 'allowlist' | 'turbo' | 'autonomous';
+export type ApprovalMode = 'ask' | 'allowlist' | 'plan' | 'explore' | 'debug' | 'autonomous' | 'turbo';
 export type ProviderKind = 'openai' | 'anthropic' | 'claude-cli' | 'codex-cli';
 export type ThinkingLevel = 'default' | 'off' | 'low' | 'medium' | 'high' | 'max';
 export type VoiceEngineKind = 'local-http' | 'local-cli' | 'custom-cmd' | 'browser';
-export type NavSection = 'chat' | 'connectors' | 'memories' | 'settings';
+export type ThemePreference = 'system' | 'dark' | 'light';
+export type WorkspaceLayoutMode = 'engineering' | 'knowledge';
+export type NavSection = 'chat' | 'inbox' | 'automations' | 'connectors' | 'memories' | 'settings';
+export type TopNavSection = NavSection;
 export type SettingsTab = 'general' | 'voice' | 'permissions' | 'secrets' | 'receipts' | 'advanced';
+export type ChatRightTab = 'none' | 'review' | 'files' | 'terminal' | 'browser' | 'plan' | 'subagents' | 'activity';
 
 export interface ThinkingLevelMeta {
   id: ThinkingLevel;
@@ -158,6 +162,36 @@ export const APPROVAL_MODES: ModeMeta[] = [
     tone: 'info',
   },
   {
+    id: 'plan',
+    label: 'Plan',
+    shortLabel: 'Plan',
+    tagline: 'Research & author a reviewable plan before any writes',
+    description:
+      'Read-only inspection plus structured plan authoring and step tracking. File edits and mutating commands are blocked until you review and click Proceed & Execute.',
+    guardrailNote: 'Enforced by Grantbound workflow policy (read-only until approved).',
+    tone: 'info',
+  },
+  {
+    id: 'explore',
+    label: 'Explore',
+    shortLabel: 'Explore',
+    tagline: 'Strict read-only codebase & web discovery',
+    description:
+      'Explores files, git history, code symbols, and searches without modifying workspace files or executing mutating shell commands.',
+    guardrailNote: 'All mutating workspace capabilities remain denied by Grantbound.',
+    tone: 'info',
+  },
+  {
+    id: 'debug',
+    label: 'Debug',
+    shortLabel: 'Debug',
+    tagline: 'Investigate failures & diagnostics without editing files',
+    description:
+      'Inspects code, logs, diagnostics, and read-only checks to isolate root causes while keeping file edits gated until you switch to an execution mode.',
+    guardrailNote: 'Diagnostics and read tools run freely; file mutations remain gated.',
+    tone: 'warn',
+  },
+  {
     id: 'turbo',
     label: 'Turbo',
     shortLabel: 'Turbo',
@@ -216,6 +250,8 @@ export interface SessionSummaryDto {
   eventCount: number;
   firstAt: string;
   lastAt: string;
+  worktreePath?: string;
+  worktreeBranch?: string;
 }
 
 export interface MessageAttachmentDto {
@@ -241,9 +277,11 @@ export interface QueuedMessageDto {
 }
 
 export interface SessionEventDto {
-  kind: 'user' | 'assistant' | 'tool' | 'denied' | 'stop';
+  kind: 'user' | 'assistant' | 'tool' | 'denied' | 'stop' | 'compaction';
   at: string;
   text?: string;
+  summary?: string;
+  compactedCount?: number;
   attachments?: MessageAttachmentDto[];
   name?: string;
   input?: unknown;
@@ -263,6 +301,7 @@ export interface SessionDetailDto {
   hasCustomMode: boolean;
   events: SessionEventDto[];
   queuedMessages?: QueuedMessageDto[];
+  worktreePath?: string | null;
   createdAt?: string;
   updatedAt?: string;
 }
@@ -280,8 +319,14 @@ export interface AllowlistRuleDto {
 
 export interface ConnectorDto {
   name: string;
+  transport?: 'http' | 'stdio';
   url: string;
   headers: Record<string, string>;
+  command?: string;
+  args?: string[];
+  cwd?: string;
+  env?: Record<string, string>;
+  oauth?: Record<string, unknown>;
   allow: string[];
   defaultConfirmation: 'none' | 'explicit' | 'human_review';
   enabled: boolean;
@@ -329,6 +374,11 @@ export interface DoctorReportDto {
   warnings: string[];
 }
 
+export interface SandboxRlimitsDto {
+  cpuSeconds?: number;
+  maxFiles?: number;
+}
+
 export interface StudioSettingsDto {
   config: {
     provider?: ProviderKind;
@@ -345,8 +395,14 @@ export interface StudioSettingsDto {
     verifyOnStopCommand?: string;
     approvalMode?: ApprovalMode;
     osSandbox?: 'auto' | 'strict' | 'off';
-    theme?: 'dark' | 'light';
+    theme?: ThemePreference;
     voice?: VoiceConfigDto;
+    tokenBudget?: number;
+    toolDeferralThreshold?: number;
+    maxToolCallsPerTurn?: number;
+    allowNetwork?: boolean;
+    rlimits?: SandboxRlimitsDto;
+    blockedBashPatterns?: string[];
   };
   models?: ConfiguredModelDto[];
   defaultModelId?: string;
@@ -364,6 +420,38 @@ export interface TokenUsageDto {
   inputTokens: number;
   outputTokens: number;
   cachedTokens: number;
+  cacheCreationTokens?: number;
+}
+
+export type ContextFillStatus = 'ok' | 'warn' | 'critical';
+
+export interface ContextFillDto {
+  usedTokens: number;
+  contextWindow: number;
+  percent: number;
+  status: ContextFillStatus;
+}
+
+export interface SessionUsageRecordDto {
+  sessionId: string;
+  model?: string;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  estimatedUsd: number;
+  updatedAt: string;
+  contextFill?: ContextFillDto;
+}
+
+export interface WorkspaceUsageSummaryDto {
+  sessionCount: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  totalTokens: number;
+  estimatedUsd: number;
 }
 
 export interface SessionReverseResultDto {
@@ -404,20 +492,25 @@ export interface VarDto {
   scope: 'global' | 'workspace';
 }
 
+export interface ApprovalRequestDto {
+  requestId: string;
+  capability: { id: string; risk: string; uiHints?: { label?: string; previewFormat?: string } };
+  input: unknown;
+  preview: {
+    capability: string;
+    input: unknown;
+    sideEffects: string[];
+    risk: string;
+    uiHints?: { label?: string; previewFormat?: string };
+  };
+  subagentName?: string;
+  subagentRunId?: string;
+  subagentDisplayName?: string;
+}
+
 export interface PendingApproval {
   sessionId: string;
-  approval: {
-    requestId: string;
-    capability: { id: string; risk: string; uiHints?: { label?: string; previewFormat?: string } };
-    input: unknown;
-    preview: {
-      capability: string;
-      input: unknown;
-      sideEffects: string[];
-      risk: string;
-      uiHints?: { label?: string; previewFormat?: string };
-    };
-  };
+  approval: ApprovalRequestDto;
 }
 
 export interface PolicyDto {
@@ -486,6 +579,14 @@ export interface WorkspaceFileEntryDto {
   sizeBytes?: number;
 }
 
+export interface WorkspaceFileTreeNodeDto {
+  name: string;
+  path: string;
+  kind: 'dir' | 'file';
+  sizeBytes?: number;
+  children?: WorkspaceFileTreeNodeDto[];
+}
+
 export type WorkspaceFileKind = 'markdown' | 'csv' | 'code' | 'text' | 'image' | 'audio' | 'binary';
 
 export interface WorkspaceFileContentDto {
@@ -547,7 +648,10 @@ export interface SubagentRunDto {
   subjectId: string;
   parentSessionId?: string;
   parentCallId?: string;
+  parentRunId?: string;
   childSessionId?: string;
+  worktreePath?: string;
+  model?: string;
   goal: string;
   allow: string[];
   background: boolean;
@@ -566,10 +670,64 @@ export interface SubagentRunDto {
   logs: SubagentRunLogEntryDto[];
 }
 
+export interface SubagentHierarchyNodeDto {
+  run: SubagentRunDto;
+  children: SubagentHierarchyNodeDto[];
+}
+
+export interface SubagentTranscriptDto {
+  run: SubagentRunDto;
+  childSessionId?: string;
+  events: SessionEventDto[];
+}
+
+export interface WorkspaceTrustDto {
+  workspace: string;
+  trusted: boolean;
+  trustedWorkspaces: string[];
+}
+
+export interface SideQuestionResultDto {
+  answer: string;
+  usage?: TokenUsageDto;
+  estimatedUsd?: number;
+}
+
+export interface CompactionResultDto {
+  sessionId: string;
+  compactedCount: number;
+  summary: string;
+  remainingCount: number;
+}
+
+export interface RewindSessionResultDto {
+  sessionId: string;
+  keptCount: number;
+  removedCount: number;
+  revertedReceiptIds?: string[];
+  revertConflicts?: Array<{ receiptId: string; error: string }>;
+}
+
+export interface ForkSessionAtResultDto {
+  sessionId: string;
+  copiedCount: number;
+  title?: string;
+}
+
+export interface ConditionalRuleDto {
+  name: string;
+  path?: string;
+  content?: string;
+  activation?: 'always_on' | 'glob' | 'model_decision' | string;
+  description?: string;
+  globs?: string[];
+}
+
 export interface FeedItem {
   id: string;
   kind: 'user' | 'assistant' | 'tool' | 'error';
   text: string;
+  eventIndex?: number;
   attachments?: MessageAttachmentDto[];
   reasoning?: string;
   at?: string;
@@ -586,11 +744,34 @@ export interface FeedItem {
   subagentRunId?: string;
 }
 
+export type DesktopShortcutId =
+  | 'command-palette'
+  | 'quick-open-file'
+  | 'new-chat'
+  | 'toggle-sidebar'
+  | 'toggle-terminal'
+  | 'toggle-split-view'
+  | 'open-inbox';
+
+export interface DesktopNavigatePayload {
+  sessionId?: string;
+  tab?: 'chat' | 'inbox' | 'subagents' | 'automations';
+}
+
 export interface DesktopBridge {
   platform?: string;
   openWorkspace?: () => Promise<{ canceled?: boolean; workspace?: string } | void>;
   switchWorkspace?: (workspaceDir: string) => Promise<{ workspace?: string } | void>;
   pickDirectory?: (title?: string) => Promise<string | null>;
+  getSystemTheme?: () => Promise<'dark' | 'light'>;
+  onSystemThemeChanged?: (cb: (theme: 'dark' | 'light') => void) => () => void;
+  onShortcut?: (cb: (shortcut: DesktopShortcutId) => void) => () => void;
+  onNavigate?: (cb: (payload: DesktopNavigatePayload) => void) => () => void;
+  openInEditor?: (
+    targetPath: string,
+    options?: { line?: number; column?: number; editor?: 'cursor' | 'code' | 'zed' },
+  ) => Promise<unknown>;
+  revealPath?: (targetPath: string) => Promise<unknown>;
 }
 
 export interface BeforeInstallPromptEvent extends Event {

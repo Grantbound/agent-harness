@@ -1,4 +1,55 @@
-import type { AllowlistRuleDto, FeedItem, SessionEventDto } from './types';
+import type {
+  AllowlistRuleDto,
+  ApprovalMode,
+  CompactionResultDto,
+  ConditionalRuleDto,
+  FeedItem,
+  ForkSessionAtResultDto,
+  MessageAttachmentDto,
+  PendingApproval,
+  RewindSessionResultDto,
+  SessionEventDto,
+  SessionUsageRecordDto,
+  SideQuestionResultDto,
+  SubagentHierarchyNodeDto,
+  SubagentRunDto,
+  SubagentTranscriptDto,
+  ThinkingLevel,
+  WorkspaceFileTreeNodeDto,
+  WorkspaceTrustDto,
+  WorkspaceUsageSummaryDto,
+} from './types';
+import type { AskUserAnswers, PendingAskUser } from './components/AskUserModal';
+import type {
+  AutomationRecordDto,
+  AutomationRunRecordDto,
+  CreateAutomationPayload,
+  UpdateAutomationPayload,
+} from './components/AutomationsPage';
+import type { BrowserSessionStateDto, LocalPreviewTargetDto } from './components/BrowserPreviewPane';
+import type { SessionSearchHit } from './components/CommandPalette';
+import type { CodeDiagnostic } from './components/FileTreeEditor';
+import type {
+  PlanComment,
+  PlanStatus,
+  SessionPlan,
+  SessionStepsState,
+  SwarmMessage,
+  SwarmTask,
+  SwarmTaskStatus,
+} from './components/PlanStepsPane';
+import type {
+  GitBranchInfo,
+  GitDiffScope,
+  GitStatusDetailed,
+  GitWorktreeInfo,
+  ParsedFileDiff,
+} from './components/ReviewDiffPane';
+import type {
+  BackgroundTaskDto,
+  BackgroundTaskOutputDto,
+  TerminalSessionDto,
+} from './components/TerminalPane';
 
 export function apiFetch(input: string, init: RequestInit = {}): Promise<Response> {
   return fetch(input, { ...init, credentials: 'same-origin' });
@@ -16,6 +67,30 @@ export async function apiJson<T>(input: string, init: RequestInit = {}): Promise
   return data as T;
 }
 
+function jsonPost(body?: unknown): RequestInit {
+  return {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body ?? {}),
+  };
+}
+
+function jsonPut(body: unknown): RequestInit {
+  return {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  };
+}
+
+function jsonPatch(body: unknown): RequestInit {
+  return {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  };
+}
+
 const CAPABILITY_LABELS: Record<string, string> = {
   'workspace.read': 'Read file',
   'workspace.write': 'Write file',
@@ -29,8 +104,17 @@ const CAPABILITY_LABELS: Record<string, string> = {
   'workspace.git_log': 'Git log',
   'workspace.bash': 'Run shell command',
   'workspace.exec': 'Execute script',
+  'workspace.ask_user': 'Ask user question',
   'web.fetch': 'Fetch web page',
   'web.search': 'Search web',
+  'browser.navigate': 'Browser navigate',
+  'browser.click': 'Browser click',
+  'browser.type': 'Browser type',
+  'browser.screenshot': 'Browser screenshot',
+  'harness.plan.write': 'Write plan',
+  'harness.steps.update': 'Update steps',
+  'harness.swarm.post': 'Post to swarm board',
+  'harness.swarm.read': 'Read swarm board',
   'harness.subagent.create': 'Create subagent',
   'harness.subagent.run': 'Run subagent',
   'harness.subagent.status': 'Check subagent',
@@ -65,7 +149,6 @@ export function suggestCommandPrefix(command: string): string {
   if (!trimmed) return '';
   const tokens = trimmed.split(/\s+/);
   if (tokens.length === 1) return tokens[0]!;
-  // For common two-word CLI prefixes like `npm test`, `npm run`, `git status`, `cargo test`, `pnpm test`
   if (['npm', 'npx', 'pnpm', 'yarn', 'git', 'cargo', 'go', 'docker', 'kubectl', 'python', 'python3'].includes(tokens[0]!)) {
     return `${tokens[0]} ${tokens[1]}`;
   }
@@ -133,14 +216,12 @@ export function extractThinkBlocks(raw: string): { text: string; reasoning: stri
     if (clean) thoughts.push(clean);
     return '';
   });
-  // Handle unclosed <think> while streaming
   const openIdx = text.toLowerCase().indexOf('<think>');
   if (openIdx !== -1) {
     const trailing = text.slice(openIdx + '<think>'.length).trim();
     if (trailing) thoughts.push(trailing);
     text = text.slice(0, openIdx);
   }
-  // Handle stray closing </think> preamble
   const closeIdx = text.toLowerCase().lastIndexOf('</think>');
   if (closeIdx !== -1) {
     const preamble = text.slice(0, closeIdx).trim();
@@ -158,6 +239,14 @@ export function formatTokenCount(count: number): string {
   if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M`;
   if (count >= 1_000) return `${(count / 1_000).toFixed(1)}k`;
   return String(Math.round(count));
+}
+
+export function formatUsdCost(usd: number): string {
+  if (!Number.isFinite(usd) || usd <= 0) return '$0.00';
+  if (usd < 0.0001) return '<$0.0001';
+  if (usd < 0.01) return `$${usd.toFixed(4)}`;
+  if (usd < 1) return `$${usd.toFixed(3)}`;
+  return `$${usd.toFixed(2)}`;
 }
 
 export function formatBytes(bytes: number): string {
@@ -191,9 +280,9 @@ function readFileAsBase64(file: File): Promise<string> {
   });
 }
 
-export async function uploadAttachmentFile(file: File): Promise<import('./types').MessageAttachmentDto> {
+export async function uploadAttachmentFile(file: File): Promise<MessageAttachmentDto> {
   const dataBase64 = await readFileAsBase64(file);
-  const res = await apiJson<{ attachment: import('./types').MessageAttachmentDto }>('/api/attachments', {
+  const res = await apiJson<{ attachment: MessageAttachmentDto }>('/api/attachments', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
@@ -213,6 +302,7 @@ export function eventsToFeed(events: SessionEventDto[], reversibleReceiptIds: Se
         id: `ev-u-${idx}`,
         kind: 'user',
         text: ev.text ?? '',
+        eventIndex: idx,
         ...(ev.attachments && ev.attachments.length > 0 ? { attachments: ev.attachments } : {}),
         at: ev.at,
         ...(ev.modelId ? { modelId: ev.modelId } : {}),
@@ -226,6 +316,7 @@ export function eventsToFeed(events: SessionEventDto[], reversibleReceiptIds: Se
           id: `ev-a-${idx}`,
           kind: 'assistant',
           text: parsed.text,
+          eventIndex: idx,
           ...(parsed.reasoning ? { reasoning: parsed.reasoning } : {}),
           ...(ev.modelId ? { modelId: ev.modelId } : {}),
           ...(ev.modelLabel ? { modelLabel: ev.modelLabel } : {}),
@@ -233,6 +324,15 @@ export function eventsToFeed(events: SessionEventDto[], reversibleReceiptIds: Se
           at: ev.at,
         });
       }
+    } else if (ev.kind === 'compaction' && (ev.summary || ev.text)) {
+      const countNote = ev.compactedCount ? ` (${ev.compactedCount} earlier turns compacted)` : '';
+      out.push({
+        id: `ev-c-${idx}`,
+        kind: 'assistant',
+        text: `**Context summary${countNote}**\n\n${ev.summary ?? ev.text ?? ''}`,
+        eventIndex: idx,
+        at: ev.at,
+      });
     } else if (ev.kind === 'tool' && ev.name) {
       const argsStr = ev.input !== undefined ? JSON.stringify(ev.input, null, 2) : undefined;
       const subagentRunId = ev.name === 'harness.subagent.run' ? extractSubagentRunId(ev.observation) : undefined;
@@ -240,6 +340,7 @@ export function eventsToFeed(events: SessionEventDto[], reversibleReceiptIds: Se
         id: `ev-t-${idx}-${ev.receiptId ?? idx}`,
         kind: 'tool',
         text: summarizeToolAction(ev.name, argsStr),
+        eventIndex: idx,
         at: ev.at,
         toolName: ev.name,
         toolArgs: argsStr,
@@ -254,6 +355,7 @@ export function eventsToFeed(events: SessionEventDto[], reversibleReceiptIds: Se
         id: `ev-d-${idx}`,
         kind: 'tool',
         text: `${formatCapabilityLabel(ev.name)} denied (${ev.reason ?? 'blocked'})`,
+        eventIndex: idx,
         at: ev.at,
         toolName: ev.name,
         toolStatus: 'denied',
@@ -339,8 +441,6 @@ function isReasoningOnlyAssistant(item: FeedItem): boolean {
   return item.kind === 'assistant' && !item.text.trim() && Boolean(item.reasoning?.trim());
 }
 
-/** Group consecutive non-subagent tool calls (and adjacent reasoning-only fragments) into a single
- * collapsible action block, while extracting harness.subagent.run entries into compact sidebar links. */
 export function groupFeedItems(feed: FeedItem[]): FeedSegment[] {
   const segments: FeedSegment[] = [];
 
@@ -368,8 +468,6 @@ export function groupFeedItems(feed: FeedItem[]): FeedSegment[] {
       continue;
     }
 
-    // Fold reasoning-only assistant fragments into an adjacent tool group so a multi-step agent turn
-    // stays collapsed in one clean block instead of fragmenting into multiple tool groups.
     if (isReasoningOnlyAssistant(item)) {
       const prev = segments[segments.length - 1];
       const next = feed[i + 1];
@@ -426,7 +524,6 @@ export function summarizeToolGroup(items: FeedItem[]): {
     };
   }
 
-  // Summarize breakdown by capability label (e.g. "Read file ×3, Search code, Edit file")
   const counts = new Map<string, number>();
   for (const item of items) {
     const label = item.toolName ? formatCapabilityLabel(item.toolName) : 'Action';
@@ -458,4 +555,570 @@ export function basenamePath(fullPath: string): string {
   const cleaned = fullPath.replace(/[\\/]+$/, '');
   const parts = cleaned.split(/[\\/]/);
   return parts[parts.length - 1] || fullPath;
+}
+
+// ============================================================================
+// Wave 3 Typed API Client Functions
+// ============================================================================
+
+export interface InboxApiSummary {
+  pendingApprovals: PendingApproval[];
+  pendingQuestions: PendingAskUser[];
+  runningSessionIds: string[];
+  activeSubagents: SubagentRunDto[];
+  activeBgTasks: BackgroundTaskDto[];
+  recentAutomations: AutomationRunRecordDto[];
+  gitSummary: GitStatusDetailed | null;
+}
+
+// 1. Inbox & Workspace & Trust
+export function fetchInbox(): Promise<InboxApiSummary> {
+  return apiJson<InboxApiSummary>('/api/inbox');
+}
+
+export async function fetchWorkspaceTree(opts?: {
+  maxDepth?: number;
+  maxEntries?: number;
+}): Promise<{ workspace: string; tree: WorkspaceFileTreeNodeDto[] }> {
+  const qs = new URLSearchParams();
+  if (opts?.maxDepth !== undefined) qs.set('maxDepth', String(opts.maxDepth));
+  if (opts?.maxEntries !== undefined) qs.set('maxEntries', String(opts.maxEntries));
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return apiJson<{ workspace: string; tree: WorkspaceFileTreeNodeDto[] }>(`/api/workspace/tree${suffix}`);
+}
+
+export function saveWorkspaceFile(path: string, content: string): Promise<{ path: string; sizeBytes?: number; ok?: boolean }> {
+  return apiJson<{ path: string; sizeBytes?: number; ok?: boolean }>('/api/workspace/file', jsonPut({ path, content }));
+}
+
+export async function searchSessionsApi(query: string, limit?: number): Promise<SessionSearchHit[]> {
+  const qs = new URLSearchParams({ q: query });
+  if (limit !== undefined) qs.set('limit', String(limit));
+  const res = await apiJson<{ query: string; results: SessionSearchHit[] }>(`/api/workspace/search?${qs.toString()}`);
+  return res.results ?? [];
+}
+
+export function fetchWorkspaceTrust(): Promise<WorkspaceTrustDto> {
+  return apiJson<WorkspaceTrustDto>('/api/workspace/trust');
+}
+
+export function setWorkspaceTrustApi(trusted: boolean): Promise<WorkspaceTrustDto> {
+  return apiJson<WorkspaceTrustDto>('/api/workspace/trust', jsonPut({ trusted }));
+}
+
+export async function fetchDiagnostics(file?: string): Promise<CodeDiagnostic[]> {
+  const suffix = file ? `?file=${encodeURIComponent(file)}` : '';
+  const res = await apiJson<{ diagnostics: CodeDiagnostic[] }>(`/api/lsp/diagnostics${suffix}`);
+  return res.diagnostics ?? [];
+}
+
+export async function fetchConditionalRules(): Promise<ConditionalRuleDto[]> {
+  const res = await apiJson<{ rules: ConditionalRuleDto[] }>('/api/rules');
+  return res.rules ?? [];
+}
+
+// 2. Git & Worktrees
+export function fetchGitStatus(cwd?: string): Promise<GitStatusDetailed> {
+  const suffix = cwd ? `?cwd=${encodeURIComponent(cwd)}` : '';
+  return apiJson<GitStatusDetailed>(`/api/git/status${suffix}`);
+}
+
+export async function fetchGitDiff(opts?: {
+  scope?: GitDiffScope;
+  baseRef?: string;
+  path?: string;
+  contextLines?: number;
+  includeUntracked?: boolean;
+  cwd?: string;
+}): Promise<ParsedFileDiff[]> {
+  const qs = new URLSearchParams();
+  if (opts?.scope) qs.set('scope', opts.scope);
+  if (opts?.baseRef) qs.set('baseRef', opts.baseRef);
+  if (opts?.path) qs.set('path', opts.path);
+  if (opts?.contextLines !== undefined) qs.set('contextLines', String(opts.contextLines));
+  if (opts?.includeUntracked !== undefined) qs.set('includeUntracked', opts.includeUntracked ? '1' : '0');
+  if (opts?.cwd) qs.set('cwd', opts.cwd);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const res = await apiJson<{ files: ParsedFileDiff[] }>(`/api/git/diff${suffix}`);
+  return res.files ?? [];
+}
+
+export function gitStage(paths: string[], cwd?: string): Promise<unknown> {
+  return apiJson('/api/git/stage', jsonPost({ paths, ...(cwd ? { cwd } : {}) }));
+}
+
+export function gitUnstage(paths: string[], cwd?: string): Promise<unknown> {
+  return apiJson('/api/git/unstage', jsonPost({ paths, ...(cwd ? { cwd } : {}) }));
+}
+
+export function gitDiscard(paths: string[], cwd?: string): Promise<unknown> {
+  return apiJson('/api/git/discard', jsonPost({ paths, ...(cwd ? { cwd } : {}) }));
+}
+
+export function gitStageHunk(patch: string, cwd?: string): Promise<unknown> {
+  return apiJson('/api/git/stage-hunk', jsonPost({ patch, ...(cwd ? { cwd } : {}) }));
+}
+
+export function gitCommit(
+  message: string,
+  opts?: { amend?: boolean; allowEmpty?: boolean; cwd?: string },
+): Promise<{ commit?: string; branch?: string; summary?: string }> {
+  return apiJson('/api/git/commit', jsonPost({ message, ...opts }));
+}
+
+export async function fetchGitBranches(cwd?: string): Promise<GitBranchInfo[]> {
+  const suffix = cwd ? `?cwd=${encodeURIComponent(cwd)}` : '';
+  const res = await apiJson<{ branches: GitBranchInfo[] }>(`/api/git/branches${suffix}`);
+  return res.branches ?? [];
+}
+
+export function gitCheckoutBranch(
+  name: string,
+  opts?: { create?: boolean; baseRef?: string; cwd?: string },
+): Promise<unknown> {
+  return apiJson('/api/git/checkout', jsonPost({ name, ...opts }));
+}
+
+export function gitPush(opts?: {
+  remote?: string;
+  branch?: string;
+  setUpstream?: boolean;
+  forceWithLease?: boolean;
+  cwd?: string;
+}): Promise<unknown> {
+  return apiJson('/api/git/push', jsonPost(opts ?? {}));
+}
+
+export function gitCreatePr(opts: {
+  title: string;
+  body?: string;
+  base?: string;
+  head?: string;
+  draft?: boolean;
+  cwd?: string;
+}): Promise<{ url?: string; number?: number }> {
+  return apiJson('/api/git/pr', jsonPost(opts));
+}
+
+export async function fetchWorktrees(): Promise<GitWorktreeInfo[]> {
+  const res = await apiJson<{ worktrees: GitWorktreeInfo[] }>('/api/git/worktrees');
+  return res.worktrees ?? [];
+}
+
+export function createWorktreeApi(opts: {
+  name?: string;
+  branch?: string;
+  baseRef?: string;
+  createBranch?: boolean;
+  location?: 'sibling' | 'harness';
+  includeFiles?: boolean;
+}): Promise<{ worktree?: GitWorktreeInfo; path?: string; branch?: string }> {
+  return apiJson('/api/git/worktrees', jsonPost(opts));
+}
+
+export function removeWorktreeApi(
+  path: string,
+  opts?: { force?: boolean; deleteBranch?: boolean; forceDeleteBranch?: boolean },
+): Promise<{ removed?: boolean }> {
+  return apiJson('/api/git/worktrees', {
+    method: 'DELETE',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ path, ...opts }),
+  });
+}
+
+export function mergeWorktreeApi(
+  path: string,
+  opts?: {
+    targetBranch?: string;
+    strategy?: 'merge' | 'squash';
+    commitMessage?: string;
+    noFastForward?: boolean;
+    abortOnConflict?: boolean;
+    removeAfterMerge?: boolean;
+    deleteBranchAfterMerge?: boolean;
+  },
+): Promise<{ merged: boolean; conflicts?: string[] }> {
+  return apiJson('/api/git/worktrees/merge', jsonPost({ path, ...opts }));
+}
+
+export async function fetchSessionWorktree(sessionId: string): Promise<string | null> {
+  const res = await apiJson<{ sessionId: string; worktreePath: string | null }>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/worktree`,
+  );
+  return res.worktreePath ?? null;
+}
+
+export function setSessionWorktreeApi(
+  sessionId: string,
+  worktreePath: string | null,
+): Promise<{ sessionId: string; worktreePath: string | null }> {
+  return apiJson(
+    `/api/sessions/${encodeURIComponent(sessionId)}/worktree`,
+    jsonPut({ worktreePath }),
+  );
+}
+
+// 3. Session Ergonomics
+export function steerSessionApi(
+  sessionId: string,
+  text: string,
+): Promise<{ sessionId: string; queued: boolean; pendingCount: number }> {
+  return apiJson(`/api/sessions/${encodeURIComponent(sessionId)}/steer`, jsonPost({ text }));
+}
+
+export function askSideQuestionApi(
+  sessionId: string,
+  question: string,
+  opts?: { modelId?: string; model?: string; thinkingLevel?: ThinkingLevel },
+): Promise<SideQuestionResultDto> {
+  return apiJson(
+    `/api/sessions/${encodeURIComponent(sessionId)}/side-question`,
+    jsonPost({ question, ...opts }),
+  );
+}
+
+export function forkSessionAtApi(
+  sessionId: string,
+  upToMessageIndex: number,
+  title?: string,
+): Promise<ForkSessionAtResultDto> {
+  return apiJson(
+    `/api/sessions/${encodeURIComponent(sessionId)}/fork`,
+    jsonPost({ upToMessageIndex, ...(title ? { title } : {}) }),
+  );
+}
+
+export function rewindSessionApi(
+  sessionId: string,
+  upToMessageIndex: number,
+  opts?: { revertFiles?: boolean },
+): Promise<RewindSessionResultDto> {
+  return apiJson(
+    `/api/sessions/${encodeURIComponent(sessionId)}/rewind`,
+    jsonPost({ upToMessageIndex, revertFiles: Boolean(opts?.revertFiles) }),
+  );
+}
+
+export function editRegenerateApi(
+  sessionId: string,
+  messageIndex: number,
+  content: string,
+): Promise<{ sessionId: string }> {
+  return apiJson(
+    `/api/sessions/${encodeURIComponent(sessionId)}/edit-regenerate`,
+    jsonPost({ messageIndex, content }),
+  );
+}
+
+export function compactSessionApi(
+  sessionId: string,
+  opts?: { fromIndex?: number; upToIndex?: number },
+): Promise<CompactionResultDto> {
+  return apiJson(`/api/sessions/${encodeURIComponent(sessionId)}/compact`, jsonPost(opts ?? {}));
+}
+
+export async function fetchSessionUsage(sessionId: string): Promise<SessionUsageRecordDto | null> {
+  const res = await apiJson<{ sessionId: string; usage: SessionUsageRecordDto | null }>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/usage`,
+  );
+  return res.usage ?? null;
+}
+
+export function fetchWorkspaceUsage(): Promise<WorkspaceUsageSummaryDto> {
+  return apiJson<WorkspaceUsageSummaryDto>('/api/usage');
+}
+
+export function exportSessionAtifApi(sessionId: string, download = false): Promise<unknown> {
+  const suffix = download ? '?download=1' : '';
+  return apiJson(`/api/sessions/${encodeURIComponent(sessionId)}/atif${suffix}`);
+}
+
+// 4. Plan / Steps / AskUser
+export async function fetchSessionPlan(sessionId: string): Promise<SessionPlan | null> {
+  const res = await apiJson<{ sessionId: string; plan: SessionPlan | null }>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/plan`,
+  );
+  return res.plan ?? null;
+}
+
+export async function saveSessionPlanApi(
+  sessionId: string,
+  patch: { title?: string; markdown?: string; status?: PlanStatus; comments?: PlanComment[] },
+): Promise<SessionPlan> {
+  const res = await apiJson<{ plan: SessionPlan }>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/plan`,
+    jsonPut(patch),
+  );
+  return res.plan;
+}
+
+export async function addPlanCommentApi(
+  sessionId: string,
+  comment: { lineStart: number; lineEnd?: number; quote?: string; body: string },
+): Promise<PlanComment> {
+  const res = await apiJson<{ comment: PlanComment }>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/plan/comments`,
+    jsonPost(comment),
+  );
+  return res.comment;
+}
+
+export async function resolvePlanCommentApi(
+  sessionId: string,
+  commentId: string,
+  resolved = true,
+): Promise<PlanComment> {
+  const res = await apiJson<{ comment: PlanComment }>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/plan/comments/${encodeURIComponent(commentId)}`,
+    jsonPatch({ resolved }),
+  );
+  return res.comment;
+}
+
+export function approveSessionPlanApi(
+  sessionId: string,
+): Promise<{ plan: SessionPlan; approvalMode: ApprovalMode }> {
+  return apiJson(`/api/sessions/${encodeURIComponent(sessionId)}/plan/approve`, jsonPost());
+}
+
+export async function fetchSessionSteps(sessionId: string): Promise<SessionStepsState | null> {
+  const res = await apiJson<{ sessionId: string; steps: SessionStepsState | null }>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/steps`,
+  );
+  return res.steps ?? null;
+}
+
+export async function fetchPendingQuestions(sessionId?: string): Promise<PendingAskUser[]> {
+  const suffix = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : '';
+  const res = await apiJson<{ questions: PendingAskUser[] }>(`/api/questions${suffix}`);
+  return res.questions ?? [];
+}
+
+export function answerQuestionApi(questionId: string, answers: AskUserAnswers): Promise<{ answered: boolean }> {
+  return apiJson(`/api/questions/${encodeURIComponent(questionId)}/answer`, jsonPost({ answers }));
+}
+
+export function skipQuestionApi(questionId: string): Promise<{ skipped: boolean }> {
+  return apiJson(`/api/questions/${encodeURIComponent(questionId)}/skip`, jsonPost());
+}
+
+// 5. Subagents Extended
+export async function fetchSubagentHierarchy(sessionId?: string): Promise<SubagentHierarchyNodeDto[]> {
+  const suffix = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : '';
+  const res = await apiJson<{ hierarchy: SubagentHierarchyNodeDto[] }>(`/api/subagent-runs/hierarchy${suffix}`);
+  return res.hierarchy ?? [];
+}
+
+export function fetchSubagentTranscript(runId: string): Promise<SubagentTranscriptDto> {
+  return apiJson<SubagentTranscriptDto>(`/api/subagent-runs/${encodeURIComponent(runId)}/transcript`);
+}
+
+export function steerSubagentApi(
+  runId: string,
+  message: string,
+): Promise<{ mode: 'steered' | 'resumed'; run: SubagentRunDto }> {
+  return apiJson(`/api/subagent-runs/${encodeURIComponent(runId)}/message`, jsonPost({ message }));
+}
+
+export async function launchSubagentApi(opts: {
+  name?: string;
+  displayName?: string;
+  goal: string;
+  prompt?: string;
+  capabilities?: string[];
+  model?: string;
+  worktree?: boolean;
+  parentSessionId?: string;
+  parentRunId?: string;
+  maxTurns?: number;
+}): Promise<SubagentRunDto> {
+  const res = await apiJson<{ run: SubagentRunDto }>('/api/subagent-runs/launch', jsonPost(opts));
+  return res.run;
+}
+
+// 6. Browser & Preview
+export async function fetchBrowserState(sessionId?: string): Promise<BrowserSessionStateDto | null> {
+  const suffix = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : '';
+  const res = await apiJson<{ state: BrowserSessionStateDto | null }>(`/api/browser/state${suffix}`);
+  return res.state ?? null;
+}
+
+export function browserNavigateApi(url: string, sessionId?: string): Promise<unknown> {
+  return apiJson('/api/browser/navigate', jsonPost({ url, ...(sessionId ? { sessionId } : {}) }));
+}
+
+export function browserClickApi(
+  target: string | { x: number; y: number },
+  sessionId?: string,
+): Promise<unknown> {
+  const payload = typeof target === 'string'
+    ? { selector: target, ...(sessionId ? { sessionId } : {}) }
+    : { x: target.x, y: target.y, ...(sessionId ? { sessionId } : {}) };
+  return apiJson('/api/browser/click', jsonPost(payload));
+}
+
+export function browserTypeApi(selector: string, text: string, sessionId?: string): Promise<unknown> {
+  return apiJson('/api/browser/type', jsonPost({ selector, text, ...(sessionId ? { sessionId } : {}) }));
+}
+
+export function browserScreenshotApi(sessionId?: string): Promise<unknown> {
+  return apiJson('/api/browser/screenshot', jsonPost(sessionId ? { sessionId } : {}));
+}
+
+export async function browserSetControlApi(
+  active: boolean,
+  sessionId?: string,
+): Promise<BrowserSessionStateDto | null> {
+  const res = await apiJson<{ state: BrowserSessionStateDto | null }>(
+    '/api/browser/control',
+    jsonPost({ active, ...(sessionId ? { sessionId } : {}) }),
+  );
+  return res.state ?? null;
+}
+
+export async function fetchPreviewPorts(ports?: number[]): Promise<LocalPreviewTargetDto[]> {
+  const suffix = ports && ports.length > 0 ? `?ports=${encodeURIComponent(ports.join(','))}` : '';
+  const res = await apiJson<{ ports: LocalPreviewTargetDto[] }>(`/api/preview/ports${suffix}`);
+  return res.ports ?? [];
+}
+
+// 7. Terminals & Background Tasks
+export async function fetchTerminals(): Promise<TerminalSessionDto[]> {
+  const res = await apiJson<{ terminals: TerminalSessionDto[] }>('/api/terminals');
+  return res.terminals ?? [];
+}
+
+export async function createTerminalApi(opts?: {
+  title?: string;
+  cwd?: string;
+  cols?: number;
+  rows?: number;
+  shell?: string;
+}): Promise<TerminalSessionDto> {
+  const res = await apiJson<{ terminal: TerminalSessionDto }>('/api/terminals', jsonPost(opts ?? {}));
+  return res.terminal;
+}
+
+export async function fetchTerminalBuffer(id: string): Promise<string> {
+  const res = await apiJson<{ id: string; buffer: string }>(`/api/terminals/${encodeURIComponent(id)}/buffer`);
+  return res.buffer ?? '';
+}
+
+export function writeTerminalApi(id: string, data: string): Promise<{ ok: boolean }> {
+  return apiJson(`/api/terminals/${encodeURIComponent(id)}/input`, jsonPost({ data }));
+}
+
+export function resizeTerminalApi(id: string, cols: number, rows: number): Promise<{ ok: boolean; cols: number; rows: number }> {
+  return apiJson(`/api/terminals/${encodeURIComponent(id)}/resize`, jsonPost({ cols, rows }));
+}
+
+export function killTerminalApi(id: string): Promise<{ killed: boolean }> {
+  return apiJson(`/api/terminals/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+export async function fetchBgTasks(): Promise<BackgroundTaskDto[]> {
+  const res = await apiJson<{ tasks: BackgroundTaskDto[] }>('/api/bg-tasks');
+  return res.tasks ?? [];
+}
+
+export async function startBgTaskApi(opts: {
+  command: string;
+  cwd?: string;
+  label?: string;
+  env?: Record<string, string>;
+}): Promise<BackgroundTaskDto> {
+  const res = await apiJson<{ task: BackgroundTaskDto }>('/api/bg-tasks', jsonPost(opts));
+  return res.task;
+}
+
+export function fetchBgTaskOutput(id: string, tailLines?: number): Promise<BackgroundTaskOutputDto> {
+  const suffix = tailLines !== undefined ? `?tailLines=${encodeURIComponent(String(tailLines))}` : '';
+  return apiJson<BackgroundTaskOutputDto>(`/api/bg-tasks/${encodeURIComponent(id)}/output${suffix}`);
+}
+
+export async function stopBgTaskApi(id: string): Promise<BackgroundTaskDto> {
+  const res = await apiJson<{ task: BackgroundTaskDto }>(`/api/bg-tasks/${encodeURIComponent(id)}/stop`, jsonPost());
+  return res.task;
+}
+
+// 8. Automations
+export async function fetchAutomations(): Promise<AutomationRecordDto[]> {
+  const res = await apiJson<{ automations: AutomationRecordDto[] }>('/api/automations');
+  return res.automations ?? [];
+}
+
+export async function createAutomationApi(payload: CreateAutomationPayload): Promise<AutomationRecordDto> {
+  const res = await apiJson<{ automation: AutomationRecordDto }>('/api/automations', jsonPost(payload));
+  return res.automation;
+}
+
+export async function updateAutomationApi(
+  id: string,
+  patch: UpdateAutomationPayload,
+): Promise<AutomationRecordDto> {
+  const res = await apiJson<{ automation: AutomationRecordDto }>(
+    `/api/automations/${encodeURIComponent(id)}`,
+    jsonPatch(patch),
+  );
+  return res.automation;
+}
+
+export function deleteAutomationApi(id: string): Promise<{ deleted: boolean }> {
+  return apiJson(`/api/automations/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+export async function runAutomationNowApi(id: string): Promise<AutomationRunRecordDto> {
+  const res = await apiJson<{ run: AutomationRunRecordDto }>(`/api/automations/${encodeURIComponent(id)}/run`, jsonPost());
+  return res.run;
+}
+
+export async function fetchAutomationRuns(opts?: {
+  automationId?: string;
+  limit?: number;
+}): Promise<AutomationRunRecordDto[]> {
+  const qs = new URLSearchParams();
+  if (opts?.automationId) qs.set('automationId', opts.automationId);
+  if (opts?.limit !== undefined) qs.set('limit', String(opts.limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const res = await apiJson<{ runs: AutomationRunRecordDto[] }>(`/api/automations/runs${suffix}`);
+  return res.runs ?? [];
+}
+
+// 9. Swarm
+export async function fetchSwarmMessages(opts?: {
+  since?: number;
+  channel?: string;
+  limit?: number;
+}): Promise<SwarmMessage[]> {
+  const qs = new URLSearchParams();
+  if (opts?.since !== undefined) qs.set('since', String(opts.since));
+  if (opts?.channel) qs.set('channel', opts.channel);
+  if (opts?.limit !== undefined) qs.set('limit', String(opts.limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const res = await apiJson<{ messages: SwarmMessage[] }>(`/api/swarm/messages${suffix}`);
+  return res.messages ?? [];
+}
+
+export async function postSwarmMessageApi(
+  text: string,
+  opts?: { sender?: string; channel?: string },
+): Promise<SwarmMessage> {
+  const res = await apiJson<{ message: SwarmMessage }>(
+    '/api/swarm/messages',
+    jsonPost({ text, ...opts }),
+  );
+  return res.message;
+}
+
+export async function fetchSwarmTasks(opts?: {
+  channel?: string;
+  status?: SwarmTaskStatus;
+}): Promise<SwarmTask[]> {
+  const qs = new URLSearchParams();
+  if (opts?.channel) qs.set('channel', opts.channel);
+  if (opts?.status) qs.set('status', opts.status);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const res = await apiJson<{ tasks: SwarmTask[] }>(`/api/swarm/tasks${suffix}`);
+  return res.tasks ?? [];
 }

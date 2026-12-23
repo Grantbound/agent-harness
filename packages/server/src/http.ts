@@ -10,18 +10,23 @@ import { promisify } from 'node:util';
 import { gzip } from 'node:zlib';
 import { createMCPServer, type MCPRequest, type Policy } from '@grantbound/core';
 import {
+  APPROVAL_MODES,
   isSensitiveHostPath,
   loadUserConfig,
   normalizeThinkingLevel,
   removeRecentWorkspace,
   type ApprovalMode,
+  type McpOAuthConfig,
   type McpServerConfig,
+  type McpTransportKind,
   type ProviderKind,
+  type SandboxRlimits,
   type SecretScope,
   type ThinkingLevel,
   type VoiceConfig,
 } from '@grantbound/harness-engine';
 import { HarnessSessionController, type HarnessStreamEvent } from './controller.js';
+import { handleExtendedRoutes } from './routes-extended.js';
 
 const execFileAsync = promisify(execFile);
 const gzipAsync = promisify(gzip);
@@ -32,6 +37,7 @@ const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
 const MAX_SSE_CONNECTIONS = 32;
 const SESSION_COOKIE_NAME = 'gb_session';
 const CSP_HEADER = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+const STUDIO_CSP_HEADER = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-src 'self' http://127.0.0.1:* http://localhost:* data: blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -283,7 +289,7 @@ async function tryServeStatic(
     'x-frame-options': 'DENY',
     'x-content-type-options': 'nosniff',
     'referrer-policy': 'no-referrer',
-    'content-security-policy': CSP_HEADER,
+    'content-security-policy': STUDIO_CSP_HEADER,
   };
 
   if (req.headers['if-none-match'] === activeEtag) {
@@ -342,6 +348,7 @@ export async function startHarnessServer(
 ): Promise<HarnessHttpServer> {
   const host = options.host ?? '127.0.0.1';
   const port = options.port ?? 4110;
+  let actualPort = port;
   const authToken = options.authToken;
   const staticRoot = options.staticDir ? resolve(options.staticDir) : undefined;
   let allowedOrigins = new Set<string>();
@@ -603,6 +610,27 @@ export async function startHarnessServer(
       // Optional Bearer / HttpOnly cookie authentication on all non-health API and MCP endpoints
       if (authToken && !requestAuthorized(req, authToken)) {
         sendJson(req, res, 401, { error: 'unauthorized' }, allowedOrigins);
+        return;
+      }
+
+      // Wave 3 extended API routes (mounted strictly behind Host/Origin + auth checks)
+      if (
+        await handleExtendedRoutes({
+          req,
+          res,
+          method,
+          path,
+          urlObj,
+          controller,
+          allowedOrigins,
+          host,
+          port: actualPort,
+          authToken,
+          readJsonBody,
+          sendJson,
+          safeDecodeParam,
+        })
+      ) {
         return;
       }
 
@@ -1004,7 +1032,7 @@ export async function startHarnessServer(
       if (method === 'POST' && path === '/api/sessions/new') {
         const body = await readJsonBody(req);
         const mode = typeof body.approvalMode === 'string' ? (body.approvalMode as ApprovalMode) : undefined;
-        if (mode && !['autonomous', 'ask', 'allowlist', 'turbo'].includes(mode)) {
+        if (mode && !APPROVAL_MODES.includes(mode)) {
           sendJson(req, res, 400, { error: 'invalid approvalMode' }, allowedOrigins);
           return;
         }
@@ -1026,7 +1054,7 @@ export async function startHarnessServer(
           return;
         }
         const approvalMode = typeof body.approvalMode === 'string' ? (body.approvalMode as ApprovalMode) : undefined;
-        if (approvalMode && !['autonomous', 'ask', 'allowlist', 'turbo'].includes(approvalMode)) {
+        if (approvalMode && !APPROVAL_MODES.includes(approvalMode)) {
           sendJson(req, res, 400, { error: 'invalid approvalMode' }, allowedOrigins);
           return;
         }
@@ -1105,7 +1133,7 @@ export async function startHarnessServer(
           return;
         }
         const approvalMode = typeof body.approvalMode === 'string' ? (body.approvalMode as ApprovalMode) : undefined;
-        if (approvalMode && !['autonomous', 'ask', 'allowlist', 'turbo'].includes(approvalMode)) {
+        if (approvalMode && !APPROVAL_MODES.includes(approvalMode)) {
           sendJson(req, res, 400, { error: 'invalid approvalMode' }, allowedOrigins);
           return;
         }
@@ -1213,7 +1241,7 @@ export async function startHarnessServer(
             return;
           }
           const approvalMode = typeof body.approvalMode === 'string' ? (body.approvalMode as ApprovalMode) : undefined;
-          if (approvalMode && !['autonomous', 'ask', 'allowlist', 'turbo'].includes(approvalMode)) {
+          if (approvalMode && !APPROVAL_MODES.includes(approvalMode)) {
             sendJson(req, res, 400, { error: 'invalid approvalMode' }, allowedOrigins);
             return;
           }
@@ -1266,7 +1294,26 @@ export async function startHarnessServer(
       }
       const forkMatch = path.match(/^\/api\/sessions\/([^/]+)\/fork$/);
       if (method === 'POST' && forkMatch) {
-        sendJson(req, res, 201, await controller.forkSession(safeDecodeParam(forkMatch[1]!)), allowedOrigins);
+        const sid = safeDecodeParam(forkMatch[1]!);
+        const body = await readJsonBody(req);
+        if (body.upToMessageIndex !== undefined && body.upToMessageIndex !== null) {
+          if (
+            typeof body.upToMessageIndex !== 'number'
+            || !Number.isInteger(body.upToMessageIndex)
+            || body.upToMessageIndex < 0
+          ) {
+            sendJson(req, res, 400, { error: 'upToMessageIndex must be a non-negative integer' }, allowedOrigins);
+            return;
+          }
+          const title = typeof body.title === 'string' && body.title.trim() ? body.title.trim() : undefined;
+          try {
+            sendJson(req, res, 201, await controller.forkSessionAtMessage(sid, body.upToMessageIndex, title), allowedOrigins);
+          } catch (err) {
+            sendJson(req, res, 400, { error: err instanceof Error ? err.message : 'Failed to fork session at message' }, allowedOrigins);
+          }
+          return;
+        }
+        sendJson(req, res, 201, await controller.forkSession(sid), allowedOrigins);
         return;
       }
       const sessionItemMatch = path.match(/^\/api\/sessions\/([^/]+)$/);
@@ -1280,7 +1327,7 @@ export async function startHarnessServer(
           const body = await readJsonBody(req);
           const title = typeof body.title === 'string' ? body.title : undefined;
           const approvalMode = typeof body.approvalMode === 'string' ? (body.approvalMode as ApprovalMode) : undefined;
-          if (approvalMode && !['autonomous', 'ask', 'allowlist', 'turbo'].includes(approvalMode)) {
+          if (approvalMode && !APPROVAL_MODES.includes(approvalMode)) {
             sendJson(req, res, 400, { error: 'invalid approvalMode' }, allowedOrigins);
             return;
           }
@@ -1410,7 +1457,7 @@ export async function startHarnessServer(
         const body = await readJsonBody(req);
         const mode = String(body.mode ?? '') as ApprovalMode;
         const sessionId = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : undefined;
-        if (!['autonomous', 'ask', 'allowlist', 'turbo'].includes(mode)) {
+        if (!APPROVAL_MODES.includes(mode)) {
           sendJson(req, res, 400, { error: 'invalid mode' }, allowedOrigins);
           return;
         }
@@ -1456,11 +1503,24 @@ export async function startHarnessServer(
       if (method === 'POST' && path === '/api/connectors') {
         const body = await readJsonBody(req);
         const name = typeof body.name === 'string' ? body.name.trim() : '';
+        const transport = body.transport === 'stdio' || body.transport === 'http'
+          ? (body.transport as McpTransportKind)
+          : undefined;
         try {
           const connector = await controller.upsertConnector(name, {
-            url: String(body.url ?? ''),
+            transport,
+            url: typeof body.url === 'string' ? body.url : undefined,
             headers: body.headers && typeof body.headers === 'object' && !Array.isArray(body.headers)
               ? (body.headers as Record<string, string>)
+              : undefined,
+            command: typeof body.command === 'string' ? body.command : undefined,
+            args: Array.isArray(body.args) ? body.args.map(String) : undefined,
+            cwd: typeof body.cwd === 'string' ? body.cwd : undefined,
+            env: body.env && typeof body.env === 'object' && !Array.isArray(body.env)
+              ? (body.env as Record<string, string>)
+              : undefined,
+            oauth: body.oauth && typeof body.oauth === 'object' && !Array.isArray(body.oauth)
+              ? (body.oauth as McpOAuthConfig)
               : undefined,
             allow: Array.isArray(body.allow) ? body.allow.map(String) : undefined,
             defaultConfirmation: body.defaultConfirmation as McpServerConfig['defaultConfirmation'],
@@ -1488,11 +1548,24 @@ export async function startHarnessServer(
         const name = safeDecodeParam(connectorItemMatch[1]!);
         if (method === 'PUT') {
           const body = await readJsonBody(req);
+          const transport = body.transport === 'stdio' || body.transport === 'http'
+            ? (body.transport as McpTransportKind)
+            : undefined;
           try {
             const connector = await controller.upsertConnector(name, {
-              url: String(body.url ?? ''),
+              transport,
+              url: typeof body.url === 'string' ? body.url : undefined,
               headers: body.headers && typeof body.headers === 'object' && !Array.isArray(body.headers)
                 ? (body.headers as Record<string, string>)
+                : undefined,
+              command: typeof body.command === 'string' ? body.command : undefined,
+              args: Array.isArray(body.args) ? body.args.map(String) : undefined,
+              cwd: typeof body.cwd === 'string' ? body.cwd : undefined,
+              env: body.env && typeof body.env === 'object' && !Array.isArray(body.env)
+                ? (body.env as Record<string, string>)
+                : undefined,
+              oauth: body.oauth && typeof body.oauth === 'object' && !Array.isArray(body.oauth)
+                ? (body.oauth as McpOAuthConfig)
                 : undefined,
               allow: Array.isArray(body.allow) ? body.allow.map(String) : undefined,
               defaultConfirmation: body.defaultConfirmation as McpServerConfig['defaultConfirmation'],
@@ -1644,15 +1717,14 @@ export async function startHarnessServer(
       if (method === 'PUT' && path === '/api/config') {
         const body = await readJsonBody(req);
         const validProviders: ProviderKind[] = ['openai', 'anthropic', 'claude-cli', 'codex-cli'];
-        const validModes: ApprovalMode[] = ['autonomous', 'ask', 'allowlist', 'turbo'];
         const validSandboxes = ['auto', 'strict', 'off'] as const;
         const validThemes = ['dark', 'light'] as const;
         if (body.provider !== undefined && (typeof body.provider !== 'string' || !validProviders.includes(body.provider as ProviderKind))) {
           sendJson(req, res, 400, { error: 'Invalid provider (expected openai, anthropic, claude-cli, or codex-cli)' }, allowedOrigins);
           return;
         }
-        if (body.approvalMode !== undefined && (typeof body.approvalMode !== 'string' || !validModes.includes(body.approvalMode as ApprovalMode))) {
-          sendJson(req, res, 400, { error: 'Invalid approvalMode (expected autonomous, ask, allowlist, or turbo)' }, allowedOrigins);
+        if (body.approvalMode !== undefined && (typeof body.approvalMode !== 'string' || !APPROVAL_MODES.includes(body.approvalMode as ApprovalMode))) {
+          sendJson(req, res, 400, { error: `Invalid approvalMode (expected ${APPROVAL_MODES.join(', ')})` }, allowedOrigins);
           return;
         }
         if (body.osSandbox !== undefined && (typeof body.osSandbox !== 'string' || !validSandboxes.includes(body.osSandbox as 'auto' | 'strict' | 'off'))) {
@@ -1667,6 +1739,16 @@ export async function startHarnessServer(
         const voice = body.voice && typeof body.voice === 'object' && !Array.isArray(body.voice)
           ? (body.voice as VoiceConfig)
           : undefined;
+        const rlimits = body.rlimits === null
+          ? null
+          : body.rlimits && typeof body.rlimits === 'object' && !Array.isArray(body.rlimits)
+            ? (body.rlimits as SandboxRlimits)
+            : undefined;
+        const blockedBashPatterns = body.blockedBashPatterns === null
+          ? null
+          : Array.isArray(body.blockedBashPatterns)
+            ? body.blockedBashPatterns.filter((x): x is string => typeof x === 'string')
+            : undefined;
         const parseOptionalNumberOrNull = (val: unknown): number | null | undefined => {
           if (val === undefined) return undefined;
           if (val === null || val === '') return null;
@@ -1691,6 +1773,12 @@ export async function startHarnessServer(
             osSandbox: body.osSandbox as 'auto' | 'strict' | 'off' | undefined,
             theme: body.theme as 'dark' | 'light' | undefined,
             voice,
+            tokenBudget: parseOptionalNumberOrNull(body.tokenBudget),
+            toolDeferralThreshold: parseOptionalNumberOrNull(body.toolDeferralThreshold),
+            maxToolCallsPerTurn: parseOptionalNumberOrNull(body.maxToolCallsPerTurn),
+            allowNetwork: typeof body.allowNetwork === 'boolean' ? body.allowNetwork : undefined,
+            rlimits,
+            blockedBashPatterns,
           });
           sendJson(req, res, 200, settings, allowedOrigins);
         } catch (err) {
@@ -2275,7 +2363,7 @@ export async function startHarnessServer(
     });
   });
   const addr = server.address();
-  const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+  actualPort = typeof addr === 'object' && addr ? addr.port : port;
   const sets = buildAllowedSets(host, actualPort, options.allowedOrigins);
   allowedOrigins = sets.origins;
   allowedHosts = sets.hosts;

@@ -1,5 +1,6 @@
 import type { ChatMessage } from './context.js';
 import { maskObservations } from './context.js';
+import type { ChatMessageDocument } from './provider.js';
 
 /** Fast heuristic token estimate (~4 chars per token). */
 export function estimateTokens(messages: ChatMessage[]): number {
@@ -7,6 +8,8 @@ export function estimateTokens(messages: ChatMessage[]): number {
   for (const m of messages) {
     chars += m.content.length;
     if (m.images?.length) chars += m.images.length * 4000;
+    const docs = (m as ChatMessage & { documents?: ChatMessageDocument[] }).documents;
+    if (docs?.length) chars += docs.length * 8000;
     if (m.reasoningContent) chars += m.reasoningContent.length;
     if (m.toolCalls) {
       for (const tc of m.toolCalls) {
@@ -31,6 +34,21 @@ export interface CompactionResult {
   compacted: boolean;
   estimatedTokens: number;
   droppedCount: number;
+}
+
+export interface CompactRangeOptions {
+  /** Inclusive start index to compact (defaults to first non-system message). */
+  fromIndex?: number;
+  /** Inclusive end index to compact (defaults to last message). */
+  upToIndex?: number;
+  /** Optional custom summarizer (sync or async); falls back to deterministic extractive fold. */
+  summarize?: (chunk: ChatMessage[]) => Promise<string> | string;
+}
+
+export interface CompactRangeResult {
+  messages: ChatMessage[];
+  compactedCount: number;
+  summary: string;
 }
 
 /**
@@ -133,6 +151,69 @@ export async function compactMessages(
     compacted: true,
     estimatedTokens: estimateTokens(folded),
     droppedCount: middle.length,
+  };
+}
+
+/**
+ * Selective partial compaction ("summarize from here" / "summarize up to here") and
+ * manual full compaction across an arbitrary inclusive `[fromIndex..upToIndex]` slice.
+ * Preserves leading system messages by default and keeps tool-call/tool-result pairs intact.
+ */
+export async function compactMessagesRange(
+  messages: ChatMessage[],
+  options: CompactRangeOptions = {},
+): Promise<CompactRangeResult> {
+  if (messages.length === 0) {
+    return { messages: [], compactedCount: 0, summary: '' };
+  }
+
+  let defaultStart = 0;
+  while (defaultStart < messages.length && messages[defaultStart]?.role === 'system') {
+    defaultStart++;
+  }
+
+  let start = options.fromIndex !== undefined
+    ? Math.max(0, Math.floor(options.fromIndex))
+    : defaultStart;
+  let end = options.upToIndex !== undefined
+    ? Math.min(messages.length - 1, Math.floor(options.upToIndex))
+    : messages.length - 1;
+
+  if (start >= messages.length || end < start) {
+    return { messages: [...messages], compactedCount: 0, summary: '' };
+  }
+
+  // Keep assistant toolCalls and their following tool messages in the same partition
+  while (start > 0 && messages[start]?.role === 'tool') {
+    start--;
+  }
+  while (end + 1 < messages.length && messages[end + 1]?.role === 'tool') {
+    end++;
+  }
+
+  const prefix = messages.slice(0, start);
+  const chunk = messages.slice(start, end + 1);
+  const suffix = messages.slice(end + 1);
+
+  if (chunk.length === 0) {
+    return { messages: [...messages], compactedCount: 0, summary: '' };
+  }
+
+  const rawSummary = options.summarize
+    ? await options.summarize(chunk)
+    : deterministicFold(chunk);
+  const summary = String(rawSummary ?? '').trim() || '(no significant prior turns)';
+  const prevRole = prefix[prefix.length - 1]?.role;
+  const summaryRole: ChatMessage['role'] = prevRole === 'user' ? 'assistant' : 'user';
+  const summaryMessage: ChatMessage = {
+    role: summaryRole,
+    content: `[Compacted history: ${chunk.length} messages summarized]\n${summary}`,
+  };
+
+  return {
+    messages: [...prefix, summaryMessage, ...suffix],
+    compactedCount: chunk.length,
+    summary,
   };
 }
 

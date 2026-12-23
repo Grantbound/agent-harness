@@ -1,7 +1,8 @@
 import './sqlite-warning.js';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import {
   GRANTBOUND_SQLITE_SCHEMA,
   PersistentReceiptSink,
@@ -16,6 +17,7 @@ import {
 } from '@grantbound/core';
 import { EXPIRED_CHECKPOINT_CONTENT, type CheckpointSnapshotStatus, type FileCheckpoint } from './checkpoints.js';
 import type { ApprovalMode } from './grants.js';
+import { estimateUsageCost } from './pricing.js';
 import { memoryResourceId, registerMemoryResource, registerSessionResource, sessionResourceId, type AgentGeneratedView } from './resources.js';
 import { userConfigDir } from './user-config.js';
 import type { Workspace } from './workspace.js';
@@ -71,6 +73,31 @@ create table if not exists harness_views (
   payload text not null,
   created_at text not null
 );
+create table if not exists session_usage (
+  session_id text primary key,
+  model text,
+  input_tokens integer not null default 0,
+  output_tokens integer not null default 0,
+  cache_read_tokens integer not null default 0,
+  cache_creation_tokens integer not null default 0,
+  estimated_usd real not null default 0,
+  updated_at text not null
+);
+create table if not exists subagent_runs (
+  id text primary key,
+  session_id text,
+  parent_run_id text,
+  subagent_name text not null,
+  goal text not null,
+  status text not null,
+  worktree_path text,
+  child_session_id text,
+  payload_json text,
+  created_at text not null,
+  updated_at text not null
+);
+create index if not exists subagent_runs_session_idx on subagent_runs(session_id, created_at desc);
+create index if not exists subagent_runs_parent_idx on subagent_runs(parent_run_id, created_at desc);
 `;
 
 export interface SessionMeta {
@@ -94,11 +121,92 @@ export interface SessionSummary {
   lastAt: string;
 }
 
+export interface SessionUsageDelta {
+  model?: string;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens?: number;
+  cacheCreationTokens?: number;
+  estimatedUsd?: number;
+}
+
+export interface SessionUsageRecord {
+  sessionId: string;
+  model?: string;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  estimatedUsd: number;
+  updatedAt: string;
+}
+
+export interface WorkspaceUsageSummary {
+  sessionCount: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  totalTokens: number;
+  estimatedUsd: number;
+}
+
+export interface PersistedSubagentRun {
+  id: string;
+  sessionId?: string;
+  parentRunId?: string;
+  subagentName: string;
+  goal: string;
+  status: string;
+  worktreePath?: string;
+  childSessionId?: string;
+  payloadJson?: string;
+  payload?: unknown;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface UpsertSubagentRunInput {
+  id: string;
+  sessionId?: string | null;
+  parentRunId?: string | null;
+  subagentName: string;
+  goal: string;
+  status: string;
+  worktreePath?: string | null;
+  childSessionId?: string | null;
+  payloadJson?: string | null;
+  payload?: unknown;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface ForkSessionAtMessageResult {
+  sessionId: string;
+  copiedCount: number;
+  title?: string;
+}
+
+export interface RewindSessionResult {
+  sessionId: string;
+  keptCount: number;
+  removedCount: number;
+}
+
+export interface SessionSearchResult {
+  sessionId: string;
+  title?: string;
+  snippet: string;
+  matchedAt: string;
+}
+
 export interface GrantboundStore {
   readonly client: SqlClient;
   readonly persistence: GrantboundPersistence;
   readonly receiptSink: ReceiptSink;
   readonly ready: Promise<void>;
+  /** Expose a shared node:sqlite DatabaseSync connected to `.harness/grantbound.db`. */
+  getDatabase(): DatabaseSync;
   getOrCreateConfirmationKey?(): string;
   attachCup(grantbound: Grantbound): void;
   /** Raw storage reads used internally by Grantbound resource `read` handlers. */
@@ -119,6 +227,21 @@ export interface GrantboundStore {
   deleteSession(owner: string, runId: string): Promise<boolean>;
   listSessions(subject?: string): Promise<SessionSummary[]>;
   forkSession(owner: string, sourceRunId: string, newRunId: string): Promise<number>;
+  forkSessionAtMessage(
+    sourceSessionId: string,
+    upToMessageIndex: number,
+    title?: string,
+    options?: { owner?: string; newSessionId?: string },
+  ): Promise<ForkSessionAtMessageResult>;
+  rewindSessionToMessage(sessionId: string, upToMessageIndex: number, owner?: string): Promise<RewindSessionResult>;
+  replaceSessionMessages(sessionId: string, messages: unknown[], owner?: string): Promise<number>;
+  searchSessionsFullText(query: string, limit?: number): Promise<SessionSearchResult[]>;
+  recordSessionUsage(sessionId: string, delta: SessionUsageDelta): Promise<SessionUsageRecord>;
+  getSessionUsage(sessionId: string): Promise<SessionUsageRecord | undefined>;
+  getWorkspaceUsageSummary(): Promise<WorkspaceUsageSummary>;
+  upsertSubagentRun(record: UpsertSubagentRunInput): Promise<PersistedSubagentRun>;
+  listSubagentRuns(sessionId?: string, limit?: number): Promise<PersistedSubagentRun[]>;
+  getSubagentRun(id: string): Promise<PersistedSubagentRun | undefined>;
   saveCheckpoint(cp: FileCheckpoint): Promise<void>;
   updateCheckpointAfterHash?(requestId: string, afterHash: string): Promise<void>;
   deleteCheckpoint(requestId: string): Promise<void>;
@@ -288,6 +411,68 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
     .catch(() => {});
   let attachedCup: Grantbound | undefined;
   let cachedConfirmationKey: string | undefined;
+  let sharedDb: DatabaseSync | undefined;
+
+  const roundUsd = (val: number): number => Math.round(val * 1_000_000) / 1_000_000;
+  const safeNonNegativeInt = (val: number | undefined): number =>
+    typeof val === 'number' && Number.isFinite(val) && val > 0 ? Math.floor(val) : 0;
+  const escapeSqlLike = (raw: string): string => raw.replace(/[\\%_]/g, ch => `\\${ch}`);
+
+  function extractAutoTitle(event: unknown): string | null {
+    if (!event || typeof event !== 'object') return null;
+    const rec = event as { kind?: unknown; role?: unknown; text?: unknown; content?: unknown };
+    if (rec.kind === 'user' && typeof rec.text === 'string' && rec.text.trim()) {
+      return rec.text.trim().replace(/\s+/g, ' ').slice(0, 72);
+    }
+    if (rec.role === 'user' && typeof rec.content === 'string' && rec.content.trim()) {
+      return rec.content.trim().replace(/\s+/g, ' ').slice(0, 72);
+    }
+    return null;
+  }
+
+  function extractSearchableTexts(rawJson: string): string[] {
+    try {
+      const parsed = JSON.parse(rawJson) as Record<string, unknown> | null;
+      if (!parsed || typeof parsed !== 'object') return [];
+      const texts: string[] = [];
+      for (const field of ['text', 'content', 'summary', 'observation', 'reason']) {
+        const val = parsed[field];
+        if (typeof val === 'string' && val.trim()) {
+          texts.push(val);
+        }
+      }
+      return texts;
+    } catch {
+      return [];
+    }
+  }
+
+  function buildSearchSnippet(text: string, queryLower: string, maxLen = 160): string {
+    const normalized = text.replace(/\s+/g, ' ').trim();
+    if (normalized.length <= maxLen) return normalized;
+    const idx = normalized.toLowerCase().indexOf(queryLower);
+    if (idx < 0) return `${normalized.slice(0, maxLen - 3)}...`;
+    const half = Math.floor((maxLen - queryLower.length) / 2);
+    const start = Math.max(0, idx - half);
+    const end = Math.min(normalized.length, start + maxLen);
+    const prefix = start > 0 ? '...' : '';
+    const suffix = end < normalized.length ? '...' : '';
+    return `${prefix}${normalized.slice(start, end).trim()}${suffix}`;
+  }
+
+  async function resolveSessionOwner(sessionId: string, explicitOwner?: string): Promise<string> {
+    if (explicitOwner) return explicitOwner;
+    const { rows: sRows } = await client.query<{ subject: string }>(
+      'select subject from harness_sessions where run_id = ? limit 1',
+      [sessionId],
+    );
+    if (sRows[0]?.subject) return sRows[0].subject;
+    const { rows: mRows } = await client.query<{ subject: string }>(
+      'select subject from harness_session_meta where run_id = ? limit 1',
+      [sessionId],
+    );
+    return mRows[0]?.subject ?? CODER_SUBJECT_ID;
+  }
 
   async function readMemoryRow(subject: string, kind: string): Promise<string | undefined> {
     const { rows } = await client.query<{ content: string }>(
@@ -310,6 +495,18 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
     persistence,
     receiptSink: sink,
     ready,
+
+    getDatabase(): DatabaseSync {
+      if (!sharedDb) {
+        sharedDb = new DatabaseSync(dbPath);
+        try {
+          sharedDb.exec(
+            'PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL;',
+          );
+        } catch { /* ignore */ }
+      }
+      return sharedDb;
+    },
 
     getOrCreateConfirmationKey(): string {
       if (!cachedConfirmationKey) {
@@ -672,6 +869,442 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
       return copiedCount;
     },
 
+    async forkSessionAtMessage(
+      sourceSessionId: string,
+      upToMessageIndex: number,
+      title?: string,
+      options?: { owner?: string; newSessionId?: string },
+    ): Promise<ForkSessionAtMessageResult> {
+      const owner = await resolveSessionOwner(sourceSessionId, options?.owner);
+      const newSessionId = options?.newSessionId ?? randomUUID();
+      const sourceMeta = await store.getSessionMeta(owner, sourceSessionId);
+      const now = nowIso();
+      const { rows } = await client.query<{ seq: number | bigint; event: string; at: string }>(
+        'select seq, event, at from harness_sessions where subject = ? and run_id = ? order by seq asc',
+        [owner, sourceSessionId],
+      );
+      const cutEnd = Number.isFinite(upToMessageIndex) ? Math.floor(upToMessageIndex) : -1;
+      const sliced = cutEnd < 0 ? [] : rows.slice(0, cutEnd + 1);
+
+      let derivedTitle = title?.trim() || (sourceMeta?.title ? `${sourceMeta.title} (Fork)` : undefined);
+      if (!derivedTitle) {
+        for (const row of sliced) {
+          try {
+            const auto = extractAutoTitle(JSON.parse(row.event));
+            if (auto) {
+              derivedTitle = `${auto} (Fork)`;
+              break;
+            }
+          } catch { /* ignore */ }
+        }
+      }
+      const provenanceJson = sourceMeta?.provenance && sourceMeta.provenance.length > 0
+        ? JSON.stringify(sourceMeta.provenance)
+        : null;
+
+      await withTransaction(async tx => {
+        for (let idx = 0; idx < sliced.length; idx++) {
+          const row = sliced[idx]!;
+          await tx.query(
+            'insert into harness_sessions(subject, run_id, seq, event, at) values(?, ?, ?, ?, ?)',
+            [owner, newSessionId, idx + 1, row.event, row.at],
+          );
+        }
+        await tx.query(
+          `insert into harness_session_meta(subject, run_id, title, approval_mode, provenance, created_at, updated_at)
+           values(?, ?, ?, ?, ?, ?, ?)
+           on conflict(subject, run_id) do update set
+             title = coalesce(excluded.title, harness_session_meta.title),
+             approval_mode = coalesce(excluded.approval_mode, harness_session_meta.approval_mode),
+             provenance = coalesce(excluded.provenance, harness_session_meta.provenance),
+             updated_at = excluded.updated_at`,
+          [owner, newSessionId, derivedTitle ?? null, sourceMeta?.approvalMode ?? null, provenanceJson, now, now],
+        );
+      });
+
+      if (attachedCup && !attachedCup.getResource(sessionResourceId(owner, newSessionId))) {
+        registerSessionResource(attachedCup, store, owner, newSessionId);
+      }
+      return {
+        sessionId: newSessionId,
+        copiedCount: sliced.length,
+        ...(derivedTitle ? { title: derivedTitle } : {}),
+      };
+    },
+
+    async rewindSessionToMessage(
+      sessionId: string,
+      upToMessageIndex: number,
+      explicitOwner?: string,
+    ): Promise<RewindSessionResult> {
+      const owner = await resolveSessionOwner(sessionId, explicitOwner);
+      const now = nowIso();
+      return withTransaction(async tx => {
+        const { rows } = await tx.query<{ seq: number | bigint }>(
+          'select seq from harness_sessions where subject = ? and run_id = ? order by seq asc',
+          [owner, sessionId],
+        );
+        const cutEnd = Number.isFinite(upToMessageIndex) ? Math.floor(upToMessageIndex) : -1;
+        const kept = cutEnd < 0 ? [] : rows.slice(0, cutEnd + 1);
+        const removedCount = rows.length - kept.length;
+        if (kept.length === 0) {
+          await tx.query('delete from harness_sessions where subject = ? and run_id = ?', [owner, sessionId]);
+        } else {
+          const lastKeptSeq = Number(kept[kept.length - 1]!.seq);
+          await tx.query(
+            'delete from harness_sessions where subject = ? and run_id = ? and seq > ?',
+            [owner, sessionId, lastKeptSeq],
+          );
+        }
+        await tx.query(
+          `update harness_session_meta set updated_at = ? where subject = ? and run_id = ?`,
+          [now, owner, sessionId],
+        );
+        return {
+          sessionId,
+          keptCount: kept.length,
+          removedCount,
+        };
+      });
+    },
+
+    async replaceSessionMessages(
+      sessionId: string,
+      messages: unknown[],
+      explicitOwner?: string,
+    ): Promise<number> {
+      const owner = await resolveSessionOwner(sessionId, explicitOwner);
+      const now = nowIso();
+      let autoTitle: string | null = null;
+      for (const msg of messages) {
+        autoTitle = extractAutoTitle(msg);
+        if (autoTitle) break;
+      }
+      await withTransaction(async tx => {
+        await tx.query('delete from harness_sessions where subject = ? and run_id = ?', [owner, sessionId]);
+        for (let idx = 0; idx < messages.length; idx++) {
+          const msg = messages[idx];
+          const at =
+            msg && typeof msg === 'object' && typeof (msg as { at?: unknown }).at === 'string'
+              ? (msg as { at: string }).at
+              : now;
+          await tx.query(
+            'insert into harness_sessions(subject, run_id, seq, event, at) values(?, ?, ?, ?, ?)',
+            [owner, sessionId, idx + 1, JSON.stringify(msg), at],
+          );
+        }
+        await tx.query(
+          `insert into harness_session_meta(subject, run_id, title, approval_mode, created_at, updated_at)
+           values(?, ?, ?, null, ?, ?)
+           on conflict(subject, run_id) do update set
+             title = coalesce(harness_session_meta.title, excluded.title),
+             updated_at = excluded.updated_at`,
+          [owner, sessionId, autoTitle, now, now],
+        );
+      });
+      if (attachedCup && !attachedCup.getResource(sessionResourceId(owner, sessionId))) {
+        registerSessionResource(attachedCup, store, owner, sessionId);
+      }
+      return messages.length;
+    },
+
+    async searchSessionsFullText(query: string, limit = 20): Promise<SessionSearchResult[]> {
+      const trimmed = query.trim();
+      if (!trimmed) return [];
+      const cappedLimit = Math.max(1, Math.min(Math.floor(limit), 100));
+      const queryLower = trimmed.toLowerCase();
+      const likePattern = `%${escapeSqlLike(queryLower)}%`;
+
+      const [titleMatches, msgMatches, allMeta] = await Promise.all([
+        client.query<{ run_id: string; title: string; updated_at: string }>(
+          `select run_id, title, updated_at
+           from harness_session_meta
+           where title is not null and lower(title) like ? escape '\\'
+           order by updated_at desc`,
+          [likePattern],
+        ),
+        client.query<{ run_id: string; event: string; at: string }>(
+          `select run_id, event, at
+           from harness_sessions
+           where lower(event) like ? escape '\\'
+           order by at desc, seq desc`,
+          [likePattern],
+        ),
+        client.query<{ run_id: string; title: string | null }>(
+          'select run_id, title from harness_session_meta',
+          [],
+        ),
+      ]);
+
+      const titleByRunId = new Map<string, string>();
+      for (const row of allMeta.rows) {
+        if (row.title && !titleByRunId.has(row.run_id)) {
+          titleByRunId.set(row.run_id, row.title);
+        }
+      }
+
+      const bestBySession = new Map<string, SessionSearchResult>();
+      for (const row of titleMatches.rows) {
+        const existing = bestBySession.get(row.run_id);
+        if (!existing || row.updated_at > existing.matchedAt) {
+          bestBySession.set(row.run_id, {
+            sessionId: row.run_id,
+            title: row.title,
+            snippet: buildSearchSnippet(row.title, queryLower),
+            matchedAt: row.updated_at,
+          });
+        }
+      }
+
+      for (const row of msgMatches.rows) {
+        const texts = extractSearchableTexts(row.event);
+        const matchedText = texts.find(t => t.toLowerCase().includes(queryLower));
+        if (!matchedText) continue;
+        const existing = bestBySession.get(row.run_id);
+        if (!existing || row.at > existing.matchedAt) {
+          const title = titleByRunId.get(row.run_id);
+          bestBySession.set(row.run_id, {
+            sessionId: row.run_id,
+            ...(title ? { title } : {}),
+            snippet: buildSearchSnippet(matchedText, queryLower),
+            matchedAt: row.at,
+          });
+        }
+      }
+
+      return [...bestBySession.values()]
+        .sort((a, b) => b.matchedAt.localeCompare(a.matchedAt))
+        .slice(0, cappedLimit);
+    },
+
+    async recordSessionUsage(sessionId: string, delta: SessionUsageDelta): Promise<SessionUsageRecord> {
+      const now = nowIso();
+      const inputTokens = safeNonNegativeInt(delta.inputTokens);
+      const outputTokens = safeNonNegativeInt(delta.outputTokens);
+      const cacheReadTokens = safeNonNegativeInt(delta.cacheReadTokens);
+      const cacheCreationTokens = safeNonNegativeInt(delta.cacheCreationTokens);
+      const model = delta.model?.trim() || undefined;
+      const deltaUsd =
+        typeof delta.estimatedUsd === 'number' && Number.isFinite(delta.estimatedUsd) && delta.estimatedUsd >= 0
+          ? roundUsd(delta.estimatedUsd)
+          : model
+            ? estimateUsageCost(model, { inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens }).totalUsd
+            : 0;
+
+      await client.query(
+        `insert into session_usage(
+           session_id, model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, estimated_usd, updated_at
+         )
+         values(?, ?, ?, ?, ?, ?, ?, ?)
+         on conflict(session_id) do update set
+           model = coalesce(excluded.model, session_usage.model),
+           input_tokens = session_usage.input_tokens + excluded.input_tokens,
+           output_tokens = session_usage.output_tokens + excluded.output_tokens,
+           cache_read_tokens = session_usage.cache_read_tokens + excluded.cache_read_tokens,
+           cache_creation_tokens = session_usage.cache_creation_tokens + excluded.cache_creation_tokens,
+           estimated_usd = session_usage.estimated_usd + excluded.estimated_usd,
+           updated_at = excluded.updated_at`,
+        [sessionId, model ?? null, inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, deltaUsd, now],
+      );
+
+      return (await store.getSessionUsage(sessionId))!;
+    },
+
+    async getSessionUsage(sessionId: string): Promise<SessionUsageRecord | undefined> {
+      const { rows } = await client.query<{
+        session_id: string;
+        model: string | null;
+        input_tokens: number | bigint;
+        output_tokens: number | bigint;
+        cache_read_tokens: number | bigint;
+        cache_creation_tokens: number | bigint;
+        estimated_usd: number;
+        updated_at: string;
+      }>(
+        `select session_id, model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, estimated_usd, updated_at
+         from session_usage where session_id = ? limit 1`,
+        [sessionId],
+      );
+      const row = rows[0];
+      if (!row) return undefined;
+      return {
+        sessionId: row.session_id,
+        ...(row.model ? { model: row.model } : {}),
+        inputTokens: Number(row.input_tokens ?? 0),
+        outputTokens: Number(row.output_tokens ?? 0),
+        cacheReadTokens: Number(row.cache_read_tokens ?? 0),
+        cacheCreationTokens: Number(row.cache_creation_tokens ?? 0),
+        estimatedUsd: roundUsd(Number(row.estimated_usd ?? 0)),
+        updatedAt: row.updated_at,
+      };
+    },
+
+    async getWorkspaceUsageSummary(): Promise<WorkspaceUsageSummary> {
+      const { rows } = await client.query<{
+        session_count: number | bigint;
+        input_tokens: number | bigint | null;
+        output_tokens: number | bigint | null;
+        cache_read_tokens: number | bigint | null;
+        cache_creation_tokens: number | bigint | null;
+        estimated_usd: number | null;
+      }>(
+        `select
+           count(*) as session_count,
+           coalesce(sum(input_tokens), 0) as input_tokens,
+           coalesce(sum(output_tokens), 0) as output_tokens,
+           coalesce(sum(cache_read_tokens), 0) as cache_read_tokens,
+           coalesce(sum(cache_creation_tokens), 0) as cache_creation_tokens,
+           coalesce(sum(estimated_usd), 0) as estimated_usd
+         from session_usage`,
+        [],
+      );
+      const row = rows[0];
+      const inputTokens = Number(row?.input_tokens ?? 0);
+      const outputTokens = Number(row?.output_tokens ?? 0);
+      const cacheReadTokens = Number(row?.cache_read_tokens ?? 0);
+      const cacheCreationTokens = Number(row?.cache_creation_tokens ?? 0);
+      return {
+        sessionCount: Number(row?.session_count ?? 0),
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        cacheCreationTokens,
+        totalTokens: inputTokens + outputTokens,
+        estimatedUsd: roundUsd(Number(row?.estimated_usd ?? 0)),
+      };
+    },
+
+    async upsertSubagentRun(record: UpsertSubagentRunInput): Promise<PersistedSubagentRun> {
+      const now = nowIso();
+      const createdAt = record.createdAt || now;
+      const updatedAt = record.updatedAt || now;
+      const payloadJson =
+        record.payloadJson !== undefined
+          ? record.payloadJson
+          : record.payload !== undefined
+            ? JSON.stringify(record.payload)
+            : null;
+      await client.query(
+        `insert into subagent_runs(
+           id, session_id, parent_run_id, subagent_name, goal, status, worktree_path, child_session_id, payload_json, created_at, updated_at
+         )
+         values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         on conflict(id) do update set
+           session_id = coalesce(excluded.session_id, subagent_runs.session_id),
+           parent_run_id = coalesce(excluded.parent_run_id, subagent_runs.parent_run_id),
+           subagent_name = excluded.subagent_name,
+           goal = excluded.goal,
+           status = excluded.status,
+           worktree_path = coalesce(excluded.worktree_path, subagent_runs.worktree_path),
+           child_session_id = coalesce(excluded.child_session_id, subagent_runs.child_session_id),
+           payload_json = coalesce(excluded.payload_json, subagent_runs.payload_json),
+           updated_at = excluded.updated_at`,
+        [
+          record.id,
+          record.sessionId ?? null,
+          record.parentRunId ?? null,
+          record.subagentName,
+          record.goal,
+          record.status,
+          record.worktreePath ?? null,
+          record.childSessionId ?? null,
+          payloadJson,
+          createdAt,
+          updatedAt,
+        ],
+      );
+      return (await store.getSubagentRun(record.id))!;
+    },
+
+    async listSubagentRuns(sessionId?: string, limit = 100): Promise<PersistedSubagentRun[]> {
+      type SubagentRow = {
+        id: string;
+        session_id: string | null;
+        parent_run_id: string | null;
+        subagent_name: string;
+        goal: string;
+        status: string;
+        worktree_path: string | null;
+        child_session_id: string | null;
+        payload_json: string | null;
+        created_at: string;
+        updated_at: string;
+      };
+      const cappedLimit = Math.max(1, Math.min(Math.floor(limit), 500));
+      const sql = sessionId
+        ? `select id, session_id, parent_run_id, subagent_name, goal, status, worktree_path, child_session_id, payload_json, created_at, updated_at
+           from subagent_runs
+           where session_id = ? or (session_id is null and parent_run_id = ?)
+           order by created_at desc, rowid desc
+           limit ?`
+        : `select id, session_id, parent_run_id, subagent_name, goal, status, worktree_path, child_session_id, payload_json, created_at, updated_at
+           from subagent_runs
+           order by created_at desc, rowid desc
+           limit ?`;
+      const params = sessionId ? [sessionId, sessionId, cappedLimit] : [cappedLimit];
+      const { rows } = await client.query<SubagentRow>(sql, params);
+      return rows.map(row => {
+        let payload: unknown;
+        if (row.payload_json) {
+          try { payload = JSON.parse(row.payload_json); } catch { /* ignore invalid json */ }
+        }
+        return {
+          id: row.id,
+          ...(row.session_id ? { sessionId: row.session_id } : {}),
+          ...(row.parent_run_id ? { parentRunId: row.parent_run_id } : {}),
+          subagentName: row.subagent_name,
+          goal: row.goal,
+          status: row.status,
+          ...(row.worktree_path ? { worktreePath: row.worktree_path } : {}),
+          ...(row.child_session_id ? { childSessionId: row.child_session_id } : {}),
+          ...(row.payload_json !== null ? { payloadJson: row.payload_json } : {}),
+          ...(payload !== undefined ? { payload } : {}),
+          createdAt: row.created_at,
+          updatedAt: row.updated_at,
+        };
+      });
+    },
+
+    async getSubagentRun(id: string): Promise<PersistedSubagentRun | undefined> {
+      const { rows } = await client.query<{
+        id: string;
+        session_id: string | null;
+        parent_run_id: string | null;
+        subagent_name: string;
+        goal: string;
+        status: string;
+        worktree_path: string | null;
+        child_session_id: string | null;
+        payload_json: string | null;
+        created_at: string;
+        updated_at: string;
+      }>(
+        `select id, session_id, parent_run_id, subagent_name, goal, status, worktree_path, child_session_id, payload_json, created_at, updated_at
+         from subagent_runs where id = ? limit 1`,
+        [id],
+      );
+      const row = rows[0];
+      if (!row) return undefined;
+      let payload: unknown;
+      if (row.payload_json) {
+        try { payload = JSON.parse(row.payload_json); } catch { /* ignore invalid json */ }
+      }
+      return {
+        id: row.id,
+        ...(row.session_id ? { sessionId: row.session_id } : {}),
+        ...(row.parent_run_id ? { parentRunId: row.parent_run_id } : {}),
+        subagentName: row.subagent_name,
+        goal: row.goal,
+        status: row.status,
+        ...(row.worktree_path ? { worktreePath: row.worktree_path } : {}),
+        ...(row.child_session_id ? { childSessionId: row.child_session_id } : {}),
+        ...(row.payload_json !== null ? { payloadJson: row.payload_json } : {}),
+        ...(payload !== undefined ? { payload } : {}),
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+      };
+    },
+
     async saveCheckpoint(cp: FileCheckpoint): Promise<void> {
       const snapshotStatus: CheckpointSnapshotStatus =
         cp.snapshotStatus ?? (cp.existed ? (cp.previousContent !== undefined ? 'stored' : 'expired') : 'none');
@@ -1026,6 +1659,10 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
     },
 
     close(): void {
+      if (sharedDb) {
+        try { sharedDb.close(); } catch { /* ignore */ }
+        sharedDb = undefined;
+      }
       handle.close();
     },
   };

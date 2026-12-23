@@ -1,9 +1,12 @@
 export {
   HarnessSessionController,
   type AllowlistRuleDto,
+  type ApprovalRequestDto,
   type ConnectorDto,
   type ControllerOptions,
+  type EngineKnobConfig,
   type HarnessStreamEvent,
+  type InboxSummaryDto,
   type InstructionsSnapshotDto,
   type MemorySnapshotDto,
   type ModelConnectionTestDto,
@@ -15,5 +18,16 @@ export {
   type VoiceModelsSnapshotDto,
   type WorkspaceFileKind,
   type WorkspaceFileReadResult,
+  type WorkspaceFileTreeNode,
 } from './controller.js';
-export { startHarnessServer, type HarnessHttpServer } from './http.js';
+export {
+  startHarnessServer,
+  type HarnessHttpServer,
+  type StartHarnessServerOptions,
+} from './http.js';
+export {
+  handleExtendedRoutes,
+  type DaemonStatusDto,
+  type ExtendedRouteContext,
+  type RemotePairingDto,
+} from './routes-extended.js';

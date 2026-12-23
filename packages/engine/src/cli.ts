@@ -148,7 +148,7 @@ Commands:
   run <prompt>    run the agent (requires an API key)
   init            create .harness layout in the workspace
   tools           list Grantbound-authorized tools for agent:coder
-  subagent create <name> --prompt <file> [--allow a,b,c]
+  subagent create <name> --prompt <file> [--allow a,b,c] [--model <id>]
                   save a reusable, Grantbound-scoped subagent (own subject + memory)
   subagent list   list saved subagents and their allowed capabilities
   subagent run <name> <goal>
@@ -169,6 +169,7 @@ Options (run):
 Options (subagent):
   --prompt <file>         system prompt file for 'subagent create'
   --allow a,b,c           comma-separated capability ids the subagent may use
+  --model <id>            optional model override for 'subagent create' / 'subagent run'
   --workspace <dir>       workspace root (default: cwd)
 
 Env (OpenAI-compatible providers, including OpenRouter):
@@ -289,7 +290,8 @@ export async function runCli(argv: string[], write: (text: string) => void = tex
         || pol.id.startsWith('taint-guard-')
         || pol.id.endsWith('-owner-all')
         || pol.id.startsWith('mode-')
-        || pol.id.startsWith('session-mode-');
+        || pol.id.startsWith('session-mode-')
+        || pol.id.startsWith('workflow-mode-');
       if (isStrayProtected) {
         grantbound.policy.remove(pol.id);
         continue;
@@ -395,9 +397,13 @@ async function runSubagentCommand(
       name: options.name,
       promptText,
       allow,
+      ...(options.model?.trim() ? { model: options.model.trim() } : {}),
     });
     write(`Created subagent ${spec.name} (${spec.id})\n`);
     write(`  allow: ${spec.allow.join(', ')}\n`);
+    if (spec.model) {
+      write(`  model: ${spec.model}\n`);
+    }
     return 0;
   }
   if (options.subcommand === 'list') {

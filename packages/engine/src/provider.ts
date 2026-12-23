@@ -2,9 +2,24 @@ import { AnthropicModel } from './anthropic-provider.js';
 import { CliModel } from './cli-provider.js';
 import { DEFAULT_MODEL } from './constants.js';
 import type { ChatMessage, ToolCall } from './context.js';
+import type { ContextFillResult } from './pricing.js';
 import { SecretManager } from './secrets.js';
 import { openAiReasoningEffort, type ThinkingLevel } from './thinking.js';
 import { isLoopbackBaseUrl, loadUserConfigSync, type ModelProfile, type ProviderKind } from './user-config.js';
+
+export interface ChatMessageDocument {
+  name?: string;
+  mediaType: string;
+  /** Raw base64 payload (or data: URI) for binary documents such as `application/pdf`, or plain text for `text/*`. */
+  data: string;
+}
+
+declare module './context.js' {
+  interface ChatMessage {
+    /** Optional inline documents (e.g. `application/pdf`) sent as native multimodal content blocks on user turns. */
+    documents?: ChatMessageDocument[];
+  }
+}
 
 export interface ToolSpec {
   name: string;
@@ -16,6 +31,9 @@ export interface TokenUsage {
   inputTokens: number;
   outputTokens: number;
   cachedTokens?: number;
+  cacheCreationTokens?: number;
+  estimatedUsd?: number;
+  contextFill?: ContextFillResult;
 }
 
 export interface AssistantTurn {
@@ -33,6 +51,7 @@ export interface StreamOptions {
 }
 
 export interface LanguageModel {
+  readonly modelName?: string;
   complete(messages: ChatMessage[], tools: ToolSpec[], signal?: AbortSignal): Promise<AssistantTurn>;
   stream?(messages: ChatMessage[], tools: ToolSpec[], options?: StreamOptions): Promise<AssistantTurn>;
   withReasoningEffort?(effort: string): LanguageModel;
@@ -175,7 +194,27 @@ function normalizeReasoningEffort(raw?: string): string | undefined {
   return openAiReasoningEffort(raw);
 }
 
-function serializeOpenAiMessage(message: ChatMessage, codec: ToolNameCodec): Record<string, unknown> {
+function extractTextDocumentContent(data: string): string {
+  if (!data.startsWith('data:')) return data;
+  const commaIdx = data.indexOf(',');
+  if (commaIdx < 0) return data;
+  const header = data.slice(0, commaIdx).toLowerCase();
+  const payload = data.slice(commaIdx + 1);
+  if (header.includes(';base64')) {
+    try {
+      return Buffer.from(payload, 'base64').toString('utf8');
+    } catch {
+      return payload;
+    }
+  }
+  try {
+    return decodeURIComponent(payload);
+  } catch {
+    return payload;
+  }
+}
+
+export function serializeOpenAiMessage(message: ChatMessage, codec: ToolNameCodec): Record<string, unknown> {
   if (message.role === 'tool') {
     return { role: 'tool', content: message.content, tool_call_id: message.toolCallId };
   }
@@ -192,17 +231,42 @@ function serializeOpenAiMessage(message: ChatMessage, codec: ToolNameCodec): Rec
       })),
     };
   }
-  if (message.role === 'user' && message.images && message.images.length > 0) {
+  const hasImages = Boolean(message.images && message.images.length > 0);
+  const hasDocuments = Boolean(message.documents && message.documents.length > 0);
+  if (message.role === 'user' && (hasImages || hasDocuments)) {
     const parts: Array<Record<string, unknown>> = [];
     if (message.content) {
       parts.push({ type: 'text', text: message.content });
     }
-    for (const img of message.images) {
+    for (const img of message.images ?? []) {
       if (img.base64 && img.mimeType) {
         parts.push({
           type: 'image_url',
           image_url: { url: `data:${img.mimeType};base64,${img.base64}` },
         });
+      }
+    }
+    for (const doc of message.documents ?? []) {
+      if (!doc.data || !doc.mediaType) continue;
+      const mediaType = doc.mediaType.trim().toLowerCase();
+      if (mediaType === 'application/pdf') {
+        const fileData = doc.data.startsWith('data:')
+          ? doc.data
+          : `data:application/pdf;base64,${doc.data}`;
+        parts.push({
+          type: 'file',
+          file: {
+            filename: doc.name?.trim() || 'document.pdf',
+            file_data: fileData,
+          },
+        });
+      } else if (mediaType.startsWith('text/')) {
+        const textBody = extractTextDocumentContent(doc.data);
+        const label = doc.name?.trim() ? `[Document: ${doc.name.trim()} (${mediaType})]` : `[Document (${mediaType})]`;
+        parts.push({ type: 'text', text: `${label}\n${textBody}` });
+      } else {
+        const label = doc.name?.trim() || 'attachment';
+        parts.push({ type: 'text', text: `[Attached document: ${label} (${mediaType})]` });
       }
     }
     return {
@@ -228,6 +292,10 @@ export class OpenAiCompatibleModel implements LanguageModel {
       maxTokens?: number;
     },
   ) {}
+
+  get modelName(): string {
+    return this.options.model;
+  }
 
   withReasoningEffort(effort: string): LanguageModel {
     return new OpenAiCompatibleModel({ ...this.options, reasoningEffort: effort });

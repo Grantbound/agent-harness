@@ -53,10 +53,12 @@ declare module 'electron' {
   }
   export interface FrameNavigationDetails {
     url: string;
+    isMainFrame?: boolean;
     preventDefault(): void;
   }
   export interface WebContents {
     getURL(): string;
+    send(channel: string, ...args: unknown[]): void;
     on(event: 'will-navigate', listener: (event: NavigationEvent, url: string) => void): this;
     on(event: 'will-attach-webview', listener: (event: NavigationEvent) => void): this;
     on(event: 'will-frame-navigate', listener: (details: FrameNavigationDetails) => void): this;
@@ -114,12 +116,22 @@ declare module 'electron' {
   };
   export const ipcRenderer: {
     invoke(channel: string, ...args: unknown[]): Promise<unknown>;
+    on(channel: string, listener: (event: unknown, ...args: unknown[]) => void): void;
+    removeListener(channel: string, listener: (event: unknown, ...args: unknown[]) => void): void;
   };
   export const contextBridge: {
     exposeInMainWorld(apiKey: string, api: unknown): void;
   };
   export const shell: {
     openExternal(url: string): Promise<void>;
+    openPath(path: string): Promise<string>;
+    showItemInFolder(fullPath: string): void;
+  };
+  export const nativeTheme: {
+    readonly shouldUseDarkColors: boolean;
+    themeSource: 'system' | 'light' | 'dark';
+    on(event: 'updated', listener: () => void): void;
+    removeListener(event: 'updated', listener: () => void): void;
   };
   export class Notification {
     constructor(options: { title: string; body: string });
@@ -138,16 +150,53 @@ declare module 'electron' {
     expirationDate?: number;
     sameSite?: 'unspecified' | 'no_restriction' | 'lax' | 'strict';
   }
+  export interface OnHeadersReceivedDetails {
+    url: string;
+    resourceType: string;
+    responseHeaders?: Record<string, string[]>;
+  }
+  export interface HeadersReceivedResponse {
+    cancel?: boolean;
+    responseHeaders?: Record<string, string[]>;
+  }
+  export interface OnBeforeSendHeadersDetails {
+    url: string;
+    resourceType: string;
+    requestHeaders: Record<string, string>;
+  }
+  export interface BeforeSendResponse {
+    cancel?: boolean;
+    requestHeaders?: Record<string, string>;
+  }
   export const session: {
     defaultSession: {
       cookies: {
         set(details: CookiesSetDetails): Promise<void>;
       };
+      webRequest: {
+        onHeadersReceived(
+          listener: (
+            details: OnHeadersReceivedDetails,
+            callback: (response: HeadersReceivedResponse) => void,
+          ) => void,
+        ): void;
+        onBeforeSendHeaders(
+          listener: (
+            details: OnBeforeSendHeadersDetails,
+            callback: (response: BeforeSendResponse) => void,
+          ) => void,
+        ): void;
+      };
       setPermissionCheckHandler(
-        handler: (webContents: { getURL(): string } | null, permission: string) => boolean,
+        handler: (webContents: { getURL(): string } | null, permission: string, requestingOrigin?: string) => boolean,
       ): void;
       setPermissionRequestHandler(
-        handler: (webContents: { getURL(): string }, permission: string, callback: (granted: boolean) => void) => void,
+        handler: (
+          webContents: { getURL(): string },
+          permission: string,
+          callback: (granted: boolean) => void,
+          details?: { requestingUrl?: string },
+        ) => void,
       ): void;
     };
   };
