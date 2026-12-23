@@ -4220,7 +4220,7 @@ export class HarnessSessionController {
 
     const writer = new AtifTrajectoryWriter('', {
       sessionId,
-      version: '1.4.0',
+      version: '1.5.0',
       ...(detectedModelName ? { modelName: detectedModelName } : {}),
     });
 

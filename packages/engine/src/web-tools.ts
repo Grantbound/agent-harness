@@ -9,7 +9,7 @@ const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
 const MAX_FETCH_TIMEOUT_MS = 30_000;
 const MAX_WEB_RESPONSE_BYTES = 512 * 1024;
 const MAX_REDIRECTS = 5;
-const USER_AGENT = 'Grantbound-Harness/1.4 (+https://github.com/Grantbound/agent-harness)';
+const USER_AGENT = 'Grantbound-Harness/1.5 (+https://github.com/Grantbound/agent-harness)';
 
 export interface WebToolNetworkOverrides {
   fetchImpl?: typeof fetch;
