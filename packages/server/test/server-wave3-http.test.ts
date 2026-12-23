@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -388,7 +388,7 @@ test('Wave 3 HTTP: Inbox, Workspace tree/write/search/trust, Usage, Session Ergo
     });
     assert.equal(putWtRes.status, 200);
     const getWtRes = (await (await fetch(`${srv.url}/api/sessions/${sid}/worktree`)).json()) as { worktreePath: string | null };
-    assert.equal(getWtRes.worktreePath, wtDir);
+    assert.equal(getWtRes.worktreePath, await realpath(wtDir));
 
     // Plan CRUD + comments + approve (in plan mode -> restores prior mode!)
     const modeRes = await fetch(`${srv.url}/api/policies/mode`, {
