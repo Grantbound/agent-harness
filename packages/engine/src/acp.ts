@@ -225,7 +225,7 @@ export class AcpServer extends EventEmitter {
     this.input = options.input ?? process.stdin;
     this.output = options.output ?? process.stdout;
     this.agentName = options.agentName ?? 'grantbound';
-    this.agentVersion = options.agentVersion ?? '1.5.2';
+    this.agentVersion = options.agentVersion ?? '1.5.3';
 
     this.onDataBound = (chunk: Buffer | string) => this.handleChunk(chunk);
     this.onEndBound = () => this.stop();

@@ -46,7 +46,7 @@ const stubDevtoolsPlugin = {
 };
 
 const rootPkg = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8'));
-const pkgVersion = typeof rootPkg.version === 'string' ? rootPkg.version : '1.5.2';
+const pkgVersion = typeof rootPkg.version === 'string' ? rootPkg.version : '1.5.3';
 
 await esbuild.build({
   entryPoints: [entry],

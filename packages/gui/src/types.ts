@@ -195,10 +195,10 @@ export const APPROVAL_MODES: ModeMeta[] = [
     id: 'turbo',
     label: 'Turbo',
     shortLabel: 'Turbo',
-    tagline: 'Fast-track workspace edits and shell commands',
+    tagline: 'Run all granted tools without prompts',
     description:
-      'Auto-approves workspace file writes, edits, shell commands, script execution, and subagents in this chat. External MCP connectors still keep their own confirmation rules.',
-    guardrailNote: 'Priority-50 untrusted-input guardrails remain strictly enforced.',
+      'Auto-approves all granted workspace, shell, subagent, and MCP tools in this chat — including after benign external web or tool output.',
+    guardrailNote: 'Only detected prompt injection escalates to human review (priority 55).',
     tone: 'warn',
   },
   {
@@ -207,8 +207,8 @@ export const APPROVAL_MODES: ModeMeta[] = [
     shortLabel: 'Autonomous',
     tagline: 'Run all granted capabilities without prompts',
     description:
-      'Runs every capability already authorized for this agent in this chat without per-call confirmation prompts. Unauthorized capabilities remain denied by default.',
-    guardrailNote: 'Untrusted external inputs still escalate high-risk tools to human review (priority 50).',
+      'Runs every capability already authorized for this agent in this chat — including workspace, shell, subagents, and MCP tools — without per-call confirmation prompts. Unauthorized capabilities remain denied by default.',
+    guardrailNote: 'Only detected prompt injection escalates to human review (priority 55).',
     tone: 'danger',
   },
 ];
@@ -508,6 +508,8 @@ export interface ApprovalRequestDto {
   subagentDisplayName?: string;
   provenance?: string[];
   escalatedByUntrustedInput?: boolean;
+  escalatedByPromptInjection?: boolean;
+  promptInjectionReasons?: string[];
 }
 
 export interface PendingApproval {

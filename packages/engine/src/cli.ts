@@ -6,6 +6,7 @@ import { AtifTrajectoryWriter } from './atif.js';
 import { DEFAULT_MAX_TURNS } from './constants.js';
 import { isMemoryPreviewTruncated } from './context.js';
 import { openGrantboundStore } from './grantbound-store.js';
+import { modeContextFor } from './grants.js';
 import { createHarnessCup } from './host.js';
 import { ensureHarnessLayout, loadHarnessState } from './harness-state.js';
 import { runAgentLoop } from './loop.js';
@@ -296,11 +297,14 @@ export async function runCli(argv: string[], write: (text: string) => void = tex
       }
       const isStrayProtected =
         pol.id.startsWith('external-input-guard-')
+        || pol.id.startsWith('prompt-injection-guard-')
         || pol.id.startsWith('taint-guard-')
         || pol.id.endsWith('-owner-all')
         || pol.id.startsWith('mode-')
         || pol.id.startsWith('session-mode-')
-        || pol.id.startsWith('workflow-mode-');
+        || pol.id.startsWith('workflow-mode-')
+        || pol.id.startsWith('sub-mode-')
+        || pol.id.startsWith('mcp-confirm-');
       const resources: string[] = [];
       if (typeof pol.resource?.id === 'string') resources.push(pol.resource.id);
       if (Array.isArray(pol.resource?.ids)) {
@@ -339,7 +343,7 @@ export async function runCli(argv: string[], write: (text: string) => void = tex
     const atifWriter = atifPath
       ? new AtifTrajectoryWriter(atifPath, {
           sessionId,
-          version: process.env.GRANTBOUND_CLI_VERSION ?? '1.5.2',
+          version: process.env.GRANTBOUND_CLI_VERSION ?? '1.5.3',
           modelName: resolvedConfig?.model,
         })
       : undefined;
@@ -380,6 +384,7 @@ export async function runCli(argv: string[], write: (text: string) => void = tex
       session,
       checkpoints: runtime.checkpoints,
       secrets: runtime.secrets,
+      extraContext: () => modeContextFor(runtime.approvalMode),
       filterCapabilities,
       contextWindow,
       atifWriter,

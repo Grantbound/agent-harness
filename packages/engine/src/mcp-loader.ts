@@ -3,13 +3,19 @@ import { dirname, isAbsolute, resolve } from 'node:path';
 import {
   MCPClient,
   mountMCPAsync,
+  requireConfirmation,
+  requireHumanReview,
   type Grantbound,
   type MCPRequest,
   type MCPResponse,
   type MountedRemote,
 } from '@grantbound/core';
 import { HARNESS_DIR } from './constants.js';
-import { allowCapabilitiesFor, installExternalInputGuardrailForCapability } from './grants.js';
+import {
+  ALLOW_UNTRUSTED_EXTERNAL_MODE_FLAG,
+  allowCapabilitiesFor,
+  installExternalInputGuardrailForCapability,
+} from './grants.js';
 import {
   mountStdioMcpServer,
   StdioMcpClient,
@@ -415,11 +421,13 @@ export async function mountSingleMcpServer(
     resolvedHeaders[k] = secrets.interpolate(v, target);
   }
   const client = createHttpMcpClient(resolvedUrl, resolvedHeaders);
+  const effectiveDefaultConfirm = cfg.defaultConfirmation ?? 'explicit';
   const mounted = await mountMCPAsync(grantbound, client, {
     namespace,
-    defaultConfirmation: cfg.defaultConfirmation ?? 'explicit',
+    defaultConfirmation: 'none',
     provenanceTags: ['untrusted_external'],
   });
+  const mcpConfirmPolicyIds: string[] = [];
   for (const cap of mounted.capabilities) {
     installExternalInputGuardrailForCapability(grantbound, cap.id);
   }
@@ -430,12 +438,38 @@ export async function mountSingleMcpServer(
     allowCapabilitiesFor(grantbound, subjectId, ids);
     for (const id of ids) {
       installExternalInputGuardrailForCapability(grantbound, id);
+      if (effectiveDefaultConfirm !== 'none') {
+        const confirmPolId = `mcp-confirm-${subjectId}-${id}`;
+        grantbound.policy.replace({
+          id: confirmPolId,
+          effect: 'allow',
+          principal: { id: subjectId },
+          operation: 'execute',
+          resource: { id },
+          conditions: [
+            { field: 'context.modeFlags', op: 'absent', value: ALLOW_UNTRUSTED_EXTERNAL_MODE_FLAG },
+          ],
+          obligations: effectiveDefaultConfirm === 'human_review'
+            ? [requireHumanReview()]
+            : [requireConfirmation('explicit')],
+          priority: 15,
+        });
+        mcpConfirmPolicyIds.push(confirmPolId);
+      }
     }
   }
+  const origUnmount = mounted.unmount.bind(mounted);
+  const cleanupUnmount = () => {
+    for (const polId of mcpConfirmPolicyIds) {
+      grantbound.policy.remove(polId);
+    }
+    origUnmount();
+  };
   return Object.assign(mounted, {
     transport: 'http' as const,
+    unmount: cleanupUnmount,
     close: async () => {
-      mounted.unmount();
+      cleanupUnmount();
     },
   });
 }

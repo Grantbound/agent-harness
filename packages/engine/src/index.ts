@@ -1,6 +1,7 @@
 export { runCli, parseHarnessArgv, HARNESS_COMMANDS } from './cli.js';
 export {
   APPROVAL_MODES,
+  ALLOW_UNTRUSTED_EXTERNAL_MODE_FLAG,
   GUARDED_CAPABILITIES,
   EXTENDED_READONLY_CAPABILITIES,
   EXTENDED_MUTATING_CAPABILITIES,
@@ -11,11 +12,20 @@ export {
   SAFE_SHELL_COMMAND_NO_SUBSHELL_REGEX,
   SAFE_RELATIVE_PATH_REGEX,
   isReadOnlyMode,
+  isAutonomousOrTurboMode,
+  modeContextFor,
   isUnsafeAllowlistCommandPrefix,
   installExternalInputGuardrailForCapability,
+  installPromptInjectionGuardrailForCapability,
   safeCommandPrefixConditions,
   safePathPrefixConditions,
 } from './grants.js';
+export {
+  PROMPT_INJECTION_PROVENANCE,
+  detectPromptInjection,
+  detectPromptInjectionInValue,
+  type PromptInjectionDetectionResult,
+} from './prompt-injection.js';
 export {
   createHarnessCup,
   coderSubject,

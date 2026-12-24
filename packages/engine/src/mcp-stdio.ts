@@ -3,6 +3,8 @@ import { createHash, randomBytes } from 'node:crypto';
 import {
   defineCapability,
   isSafeRegexPattern,
+  requireConfirmation,
+  requireHumanReview,
   type Capability,
   type ConfirmationMode,
   type ExecutionContext,
@@ -10,7 +12,11 @@ import {
   type JsonSchema,
   type Risk,
 } from '@grantbound/core';
-import { allowCapabilitiesFor, installExternalInputGuardrailForCapability } from './grants.js';
+import {
+  ALLOW_UNTRUSTED_EXTERNAL_MODE_FLAG,
+  allowCapabilitiesFor,
+  installExternalInputGuardrailForCapability,
+} from './grants.js';
 import { validateMcpServerUrl } from './mcp-loader.js';
 import { scrubEnv } from './sandbox.js';
 import { BLOCKED_VAR_NAMES, type SecretManager } from './secrets.js';
@@ -417,7 +423,7 @@ export class StdioMcpClient {
         {
           protocolVersion: '2024-11-05',
           capabilities: {},
-          clientInfo: { name: 'grantbound-agent-harness', version: '1.5.2' },
+          clientInfo: { name: 'grantbound-agent-harness', version: '1.5.3' },
         },
         this.initTimeoutMs,
       );
@@ -619,7 +625,7 @@ export async function mountStdioMcpServer(
       outputSchema: { type: 'object' },
       sideEffects: ['external_mcp'],
       risk: defaultRisk,
-      confirmation: defaultConfirmation,
+      confirmation: 'none',
       idempotency: 'none',
       reversibility: 'irreversible',
       provenanceTags: ['untrusted_external'],
@@ -645,6 +651,7 @@ export async function mountStdioMcpServer(
     registeredIds.push(capId);
   }
 
+  const mcpConfirmPolicyIds: string[] = [];
   const allowList = opts.allow ?? serverConfig.allow;
   if (allowList && allowList.length > 0) {
     const subjectId = opts.subjectId ?? 'agent:coder';
@@ -654,6 +661,24 @@ export async function mountStdioMcpServer(
     allowCapabilitiesFor(cup, subjectId, allowedIds);
     for (const id of allowedIds) {
       installExternalInputGuardrailForCapability(cup, id);
+      if (defaultConfirmation !== 'none') {
+        const confirmPolId = `mcp-confirm-${subjectId}-${id}`;
+        cup.policy.replace({
+          id: confirmPolId,
+          effect: 'allow',
+          principal: { id: subjectId },
+          operation: 'execute',
+          resource: { id },
+          conditions: [
+            { field: 'context.modeFlags', op: 'absent', value: ALLOW_UNTRUSTED_EXTERNAL_MODE_FLAG },
+          ],
+          obligations: defaultConfirmation === 'human_review'
+            ? [requireHumanReview()]
+            : [requireConfirmation('explicit')],
+          priority: 15,
+        });
+        mcpConfirmPolicyIds.push(confirmPolId);
+      }
     }
   }
 
@@ -684,6 +709,9 @@ export async function mountStdioMcpServer(
       return { ok: drifted.length === 0, drifted };
     },
     async unmount(): Promise<void> {
+      for (const polId of mcpConfirmPolicyIds) {
+        cup.policy.remove(polId);
+      }
       for (const capId of registeredIds) {
         const current = cup.getResource(capId);
         if (current?.metadata?.mcpServerId === serverId) {

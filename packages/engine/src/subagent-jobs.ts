@@ -146,6 +146,7 @@ export class SubagentJobManager {
     parentSessionId?: string;
     parentCallId?: string;
     parentRunId?: string;
+    childSessionId?: string;
     worktreePath?: string;
     model?: string;
     goal: string;
@@ -163,6 +164,7 @@ export class SubagentJobManager {
       ...(options.parentSessionId ? { parentSessionId: options.parentSessionId } : {}),
       ...(options.parentCallId ? { parentCallId: options.parentCallId } : {}),
       ...(options.parentRunId ? { parentRunId: options.parentRunId } : {}),
+      ...(options.childSessionId ? { childSessionId: options.childSessionId } : {}),
       ...(options.worktreePath ? { worktreePath: options.worktreePath } : {}),
       ...(options.model ? { model: options.model } : {}),
       goal: options.goal,

@@ -376,6 +376,10 @@ export function App() {
 
   const activeSessionRef = useRef<string | null>(null);
   activeSessionRef.current = activeSessionId;
+  const chatModeRef = useRef<ApprovalMode>(chatMode);
+  chatModeRef.current = chatMode;
+  const draftModeRef = useRef<ApprovalMode>(draftMode);
+  draftModeRef.current = draftMode;
   const streamingTextRef = useRef('');
   const streamingReasoningRef = useRef('');
   const loadSeqRef = useRef(0);
@@ -761,7 +765,11 @@ export function App() {
       if (cfg.config.theme === 'dark' || cfg.config.theme === 'light' || cfg.config.theme === 'system') {
         setThemePreference(cfg.config.theme);
       }
-      if (!sid) setDraftMode(cfg.defaultMode || h.mode);
+      if (!sid && !userInteractedRef.current) {
+        const nextDefault = cfg.defaultMode || h.mode;
+        draftModeRef.current = nextDefault;
+        setDraftMode(nextDefault);
+      }
     }
     const nextSessions = sessRes.sessions ?? [];
     const nextReceipts = r.receipts ?? [];
@@ -941,6 +949,7 @@ export function App() {
       activeSessionRef.current = sessionId;
       setActiveSessionId(sessionId);
       setSessionTitle(detail.title || 'New Chat');
+      chatModeRef.current = detail.approvalMode;
       setChatMode(detail.approvalMode);
       streamingTextRef.current = '';
       streamingReasoningRef.current = '';
@@ -1760,6 +1769,15 @@ export function App() {
     try {
       const updated = await setWorkspaceTrustApi(true);
       setWorkspaceTrust(updated);
+      const currentSid = activeSessionRef.current;
+      if (currentSid) {
+        const detail = await apiJson<SessionDetailDto>(`/api/sessions/${encodeURIComponent(currentSid)}`).catch(() => null);
+        if (detail && activeSessionRef.current === currentSid) {
+          chatModeRef.current = detail.approvalMode;
+          setChatMode(detail.approvalMode);
+        }
+      }
+      await refreshRuntimeState(true, currentSid);
       flashNotice('Workspace marked as trusted.');
     } catch (err) {
       reportError(err, 'Failed to trust workspace');
@@ -1778,6 +1796,8 @@ export function App() {
     streamingReasoningRef.current = '';
     setActiveSessionId(null);
     setSessionTitle('New Chat');
+    draftModeRef.current = defaultM;
+    chatModeRef.current = defaultM;
     setDraftMode(defaultM);
     setChatMode(defaultM);
     setFeed([]);
@@ -1915,19 +1935,20 @@ export function App() {
       modelId?: string;
       thinkingLevel?: ThinkingLevel;
       attachments?: MessageAttachmentDto[];
+      approvalMode?: ApprovalMode;
     },
   ) => {
     userInteractedRef.current = true;
     maybeRequestNotificationPermission();
     setGlobalError(null);
-    const effectiveMode: ApprovalMode = activeSessionId ? chatMode : draftMode;
+    let targetSessionId = activeSessionRef.current;
+    const effectiveMode: ApprovalMode = options?.approvalMode ?? (targetSessionId ? chatModeRef.current : draftModeRef.current);
     const chosenModelId = options?.modelId ?? (selectedModelId || settings?.defaultModelId || undefined);
     const chosenThinking: ThinkingLevel = options?.thinkingLevel ?? selectedThinkingLevel;
     const chosenModelObj = (settings?.models ?? EMPTY_MODELS).find(m => m.id === chosenModelId);
     const chosenAttachments = options?.attachments ?? [];
     const attachmentIds = chosenAttachments.map(a => a.id);
     const titleSeed = trimmed.replace(/\s+/g, ' ').slice(0, 72) || chosenAttachments.map(a => a.name).join(', ').slice(0, 72) || 'Attached files';
-    let targetSessionId = activeSessionId;
     let appendedUserBubble = false;
 
     try {
@@ -1941,7 +1962,9 @@ export function App() {
         activeSessionRef.current = targetSessionId;
         setActiveSessionId(targetSessionId);
         setSessionTitle(titleSeed);
-        setChatMode(created.session.approvalMode ?? effectiveMode);
+        const createdMode = created.session.approvalMode ?? effectiveMode;
+        chatModeRef.current = createdMode;
+        setChatMode(createdMode);
       }
 
       const alreadyRunning = runningSessions.has(targetSessionId);
@@ -2211,18 +2234,22 @@ export function App() {
   };
 
   const handleChangeChatMode = async (mode: ApprovalMode) => {
+    userInteractedRef.current = true;
+    chatModeRef.current = mode;
     setChatMode(mode);
-    if (!activeSessionId) {
+    const currentSid = activeSessionRef.current;
+    if (!currentSid) {
+      draftModeRef.current = mode;
       setDraftMode(mode);
       return;
     }
     try {
-      await apiJson(`/api/sessions/${encodeURIComponent(activeSessionId)}`, {
+      await apiJson(`/api/sessions/${encodeURIComponent(currentSid)}`, {
         method: 'PATCH',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ approvalMode: mode }),
       });
-      await refreshRuntimeState(true, activeSessionId);
+      await refreshRuntimeState(true, currentSid);
     } catch (err) {
       reportError(err, 'Failed to change approval mode');
     }
@@ -2659,10 +2686,14 @@ export function App() {
     });
     setSettings(updated);
     if (updated.defaultMode) {
+      setHealth(prev => (prev ? { ...prev, mode: updated.defaultMode } : prev));
+      draftModeRef.current = updated.defaultMode;
       setDraftMode(updated.defaultMode);
       if (!activeSessionRef.current) {
+        chatModeRef.current = updated.defaultMode;
         setChatMode(updated.defaultMode);
-      } else if (patch.approvalMode && chatMode === prevDefaultMode) {
+      } else if (patch.approvalMode && chatModeRef.current === prevDefaultMode) {
+        chatModeRef.current = updated.defaultMode;
         setChatMode(updated.defaultMode);
         await apiJson(`/api/sessions/${encodeURIComponent(activeSessionRef.current)}`, {
           method: 'PATCH',

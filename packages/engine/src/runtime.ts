@@ -18,6 +18,8 @@ export interface HarnessRuntime {
   checkpoints?: CheckpointManager;
   secrets?: SecretManager;
   approvalMode?: ApprovalMode;
+  /** Optional live mode resolver (per-session in Studio server) so loops and subagents evaluate live mode context. */
+  getApprovalMode?: (sessionId?: string) => ApprovalMode;
   osSandbox?: 'auto' | 'strict' | 'off';
   /** Active lifecycle hooks (e.g. blockedBashPatterns) propagated to subagents and evaluators. */
   hooks?: LifecycleHooks;

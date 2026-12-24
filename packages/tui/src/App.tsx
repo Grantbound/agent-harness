@@ -285,9 +285,13 @@ export function deriveApprovalScope(approval: ApprovalRequest): {
   label: string;
   canAlwaysAllow: boolean;
   escalatedByUntrustedInput: boolean;
+  escalatedByPromptInjection: boolean;
 } {
+  const escalatedByPromptInjection = Boolean(
+    approval.escalatedByPromptInjection || approval.provenance?.includes('prompt_injection'),
+  );
   const escalatedByUntrustedInput = Boolean(
-    approval.escalatedByUntrustedInput || approval.provenance?.includes('untrusted_external'),
+    escalatedByPromptInjection || approval.escalatedByUntrustedInput || approval.provenance?.includes('untrusted_external'),
   );
   const capId = approval.capability.id;
   const inputObj = (approval.input && typeof approval.input === 'object' ? approval.input : {}) as Record<string, unknown>;
@@ -304,12 +308,14 @@ export function deriveApprovalScope(approval: ApprovalRequest): {
         label: `"${sanitizeTerminalText(prefix)}*"`,
         canAlwaysAllow: !escalatedByUntrustedInput,
         escalatedByUntrustedInput,
+        escalatedByPromptInjection,
       };
     }
     return {
       label: sanitizeTerminalText(capId),
       canAlwaysAllow: false,
       escalatedByUntrustedInput,
+      escalatedByPromptInjection,
     };
   }
   if (typeof inputObj.path === 'string' && inputObj.path.trim()) {
@@ -319,6 +325,7 @@ export function deriveApprovalScope(approval: ApprovalRequest): {
       label: `"${sanitizeTerminalText(cleanPath)}"`,
       canAlwaysAllow: !escalatedByUntrustedInput,
       escalatedByUntrustedInput,
+      escalatedByPromptInjection,
     };
   }
   const blocksWildcard = HIGH_RISK_NO_WILDCARD_ALLOWLIST_CAPS.has(capId) || capId.startsWith('mcp.');
@@ -326,6 +333,7 @@ export function deriveApprovalScope(approval: ApprovalRequest): {
     label: `ALL ${sanitizeTerminalText(capId)}`,
     canAlwaysAllow: !escalatedByUntrustedInput && !blocksWildcard,
     escalatedByUntrustedInput,
+    escalatedByPromptInjection,
   };
 }
 
@@ -1569,11 +1577,15 @@ export function TuiApp({ controller, initialModelId, initialThinkingLevel }: Tui
               <Text dimColor>(+{approvalQueue.length - 1} queued)</Text>
             )}
           </Box>
-          {pendingScope?.escalatedByUntrustedInput && (
+          {pendingScope?.escalatedByPromptInjection ? (
+            <Text color="red">
+              Prompt injection detected{pendingApproval.promptInjectionReasons?.length ? ` (${sanitizeTerminalText(pendingApproval.promptInjectionReasons.join(', '))})` : ''} — escalated for human review. Persistent allowlists and Turbo mode are disabled.
+            </Text>
+          ) : pendingScope?.escalatedByUntrustedInput ? (
             <Text color="red">
               Escalated for human review after reading untrusted external content. Persistent allowlists and Turbo mode are disabled.
             </Text>
-          )}
+          ) : null}
           <Text dimColor>
             Format: {pendingApproval.preview.uiHints?.previewFormat ?? 'json'} · Side effects: {pendingApproval.preview.sideEffects.join(', ') || 'none'}
             {pendingSubagent?.subagentRunId ? ` · Subagent run: ${sanitizeTerminalText(pendingSubagent.subagentRunId)}` : ''}

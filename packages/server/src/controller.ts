@@ -77,6 +77,7 @@ import {
   loadUserConfig,
   MCP_CONNECTOR_CATALOG,
   mergeWorktree,
+  modeContextFor,
   modelProfileSecretName,
   mountSingleMcpServer,
   normalizeModelProfileId,
@@ -84,6 +85,7 @@ import {
   nowIso,
   openGrantboundStore,
   probeLocalPorts,
+  PROMPT_INJECTION_PROVENANCE,
   readMcpConfigFile,
   readSkillResource,
   redactUserConfig,
@@ -539,7 +541,22 @@ const FORBIDDEN_SUBAGENT_CAPABILITIES = new Set([
 ]);
 
 function isSystemProtectedPolicyId(id: string): boolean {
-  return id.startsWith('external-input-guard-') || id.startsWith('taint-guard-') || id.endsWith('-owner-all');
+  return (
+    id.startsWith('external-input-guard-')
+    || id.startsWith('prompt-injection-guard-')
+    || id.startsWith('taint-guard-')
+    || id.endsWith('-owner-all')
+  );
+}
+
+function isDerivedModePolicyId(id: string): boolean {
+  return (
+    id.startsWith('mode-')
+    || id.startsWith('session-mode-')
+    || id.startsWith('workflow-mode-')
+    || id.startsWith('sub-mode-')
+    || id.startsWith('mcp-confirm-')
+  );
 }
 
 const POLICY_CATEGORY_ORDER: Record<PolicyCategory, number> = {
@@ -629,12 +646,28 @@ function describePolicy(policy: Policy): { category: PolicyCategory; label: stri
           ? `role:${principal.role}`
           : 'subject';
 
+  if (policy.id.startsWith('prompt-injection-guard-')) {
+    const capId = policy.resource.id;
+    return {
+      category: 'guardrail',
+      label: `Prompt-Injection Guardrail: ${friendlyTarget(capId)}`,
+      description: `Escalates ${capId} to explicit human review in every mode (including Turbo and Autonomous) whenever prompt injection is detected.`,
+    };
+  }
   if (policy.id.startsWith('external-input-guard-')) {
     const capId = policy.resource.id;
     return {
       category: 'guardrail',
       label: `External-Input Guardrail: ${friendlyTarget(capId)}`,
-      description: `Escalates ${capId} to explicit human review whenever untrusted external input enters the chat.`,
+      description: `Escalates ${capId} to explicit human review when untrusted external input enters the chat (skipped in Turbo and Autonomous unless prompt injection is detected).`,
+    };
+  }
+  if (policy.id.startsWith('mcp-confirm-')) {
+    const capId = policy.resource.id;
+    return {
+      category: 'mode',
+      label: `MCP Default Confirmation: ${friendlyTarget(capId)}`,
+      description: `Requires confirmation before ${principalLabel} executes ${capId} in Ask/Allowlist modes (auto-allowed in Turbo and Autonomous unless prompt injection is detected).`,
     };
   }
   if (policy.id.includes('-cap-')) {
@@ -836,14 +869,22 @@ function normalizeApprovalRequestDto(req: ApprovalRequest): ApprovalRequestDto {
     : typeof preview.subagentDisplayName === 'string' && preview.subagentDisplayName
       ? preview.subagentDisplayName
       : undefined;
-  const escalatedByUntrustedInput = Boolean(
-    req.escalatedByUntrustedInput || req.provenance?.includes('untrusted_external'),
+  const escalatedByPromptInjection = Boolean(
+    req.escalatedByPromptInjection || req.provenance?.includes(PROMPT_INJECTION_PROVENANCE),
   );
+  const escalatedByUntrustedInput = Boolean(
+    escalatedByPromptInjection || req.escalatedByUntrustedInput || req.provenance?.includes('untrusted_external'),
+  );
+  const promptInjectionReasons = Array.isArray(req.promptInjectionReasons) && req.promptInjectionReasons.length > 0
+    ? [...req.promptInjectionReasons]
+    : undefined;
 
   return {
     ...req,
     ...(req.provenance && req.provenance.length > 0 ? { provenance: [...req.provenance] } : {}),
     ...(escalatedByUntrustedInput ? { escalatedByUntrustedInput: true } : {}),
+    ...(escalatedByPromptInjection ? { escalatedByPromptInjection: true } : {}),
+    ...(promptInjectionReasons ? { promptInjectionReasons } : {}),
     ...(subagentName ? { subagentName } : {}),
     ...(subagentRunId ? { subagentRunId } : {}),
     ...(subagentDisplayName ? { subagentDisplayName } : {}),
@@ -1035,6 +1076,7 @@ export class HarnessSessionController {
   private readonly pendingImmediateDispatch = new Map<string, QueuedMessageRecord>();
   private readonly steerBuffers = new Map<string, string[]>();
   private readonly sessionModes = new Map<string, ApprovalMode>();
+  private readonly untrustedDowngradedSessionModes = new Map<string, ApprovalMode>();
   private readonly previousModesBeforePlan = new Map<string, ApprovalMode>();
   private readonly sessionWorktrees = new Map<string, string>();
   private readonly knownWorktrees = new Set<string>();
@@ -1122,6 +1164,7 @@ export class HarnessSessionController {
     this.blockedBashPatterns = config.blockedBashPatterns;
     this.startSchedulerEnabled = config.startSchedulerEnabled !== false;
     this.runtime.model = model;
+    this.runtime.getApprovalMode = sid => this.getMode(sid);
     this.runtime.onViewEmitted = view => {
       const existingIdx = this.views.findIndex(v => v.id === view.id);
       if (existingIdx >= 0) {
@@ -1499,7 +1542,7 @@ export class HarnessSessionController {
         }
         continue;
       }
-      if (isSystemProtectedPolicyId(pol.id)) {
+      if (isSystemProtectedPolicyId(pol.id) || isDerivedModePolicyId(pol.id)) {
         grantbound.policy.remove(pol.id, { allowSystem: true });
         continue;
       }
@@ -1586,14 +1629,21 @@ export class HarnessSessionController {
       registerViewResource(grantbound, view, coder.id);
     }
 
-    // Hydrate per-chat approval modes from SQLite (never elevate untrusted workspaces to turbo/autonomous)
+    // Hydrate per-chat approval modes from SQLite (never elevate untrusted workspaces above the user's configured mode)
     const savedSessions = await store.listSessions(coder.id).catch(() => []);
     for (const sess of savedSessions) {
       if (sess.approvalMode && isValidMode(sess.approvalMode)) {
-        const hydratedMode: ApprovalMode =
-          !isTrusted && (sess.approvalMode === 'turbo' || sess.approvalMode === 'autonomous') && options.approvalMode !== sess.approvalMode
-            ? 'ask'
-            : sess.approvalMode;
+        const allowedWithoutTrust =
+          sess.approvalMode === options.approvalMode
+          || (sess.approvalMode === 'turbo' && options.approvalMode === 'autonomous');
+        const downgradedUntrusted =
+          !isTrusted
+          && (sess.approvalMode === 'turbo' || sess.approvalMode === 'autonomous')
+          && !allowedWithoutTrust;
+        const hydratedMode: ApprovalMode = downgradedUntrusted ? 'ask' : sess.approvalMode;
+        if (downgradedUntrusted) {
+          controller.untrustedDowngradedSessionModes.set(sess.runId, sess.approvalMode);
+        }
         controller.sessionModes.set(sess.runId, hydratedMode);
         applySessionApprovalMode(grantbound, sess.runId, hydratedMode, coder.id);
         controller.syncBuiltInPoliciesByPrefix(`session-mode-${coder.id}-${sess.runId}-`);
@@ -1678,16 +1728,104 @@ export class HarnessSessionController {
     return this.approvalMode;
   }
 
+  private syncQueuedMessageModes(sessionId: string, mode: ApprovalMode): void {
+    const queue = this.queuedMessages.get(sessionId);
+    if (queue && queue.length > 0) {
+      for (const item of queue) {
+        item.approvalMode = mode;
+      }
+      this.emitQueueUpdated(sessionId);
+    }
+    const immediate = this.pendingImmediateDispatch.get(sessionId);
+    if (immediate) {
+      immediate.approvalMode = mode;
+    }
+  }
+
+  /**
+   * Re-sync active running subagents' temporary mode policies whenever a parent chat or workspace
+   * switches approval modes (e.g. ask -> turbo/autonomous) so already-running subagents immediately
+   * stop prompting on subsequent tool calls while keeping Priority-50 guardrails intact.
+   */
+  private syncActiveSubagentModes(parentSessionId?: string): void {
+    const jobs = this.runtime.subagentJobs;
+    if (!jobs) return;
+    const running = jobs.list({ status: 'running' }).filter(r => Boolean(r.childSessionId));
+    for (const run of running) {
+      if (parentSessionId) {
+        if (run.parentSessionId !== parentSessionId) continue;
+      } else if (run.parentSessionId && this.sessionModes.has(run.parentSessionId)) {
+        // Workspace default changed, but this subagent's parent chat has its own explicit session mode
+        continue;
+      }
+      const childSessionId = run.childSessionId!;
+      const subPrefix = `sub-mode-${run.subjectId}-${childSessionId}-`;
+      const parentMirrorPrefix = `session-mode-${this.coder.id}-${childSessionId}-`;
+      for (const pol of this.grantbound.policy.list()) {
+        if (pol.id.startsWith(subPrefix) || pol.id.startsWith(parentMirrorPrefix)) {
+          this.grantbound.policy.remove(pol.id);
+        }
+      }
+      const parentCtx = {
+        purpose: 'coding',
+        workspace: this.workspace.root,
+        ...(run.parentSessionId ? { sessionId: run.parentSessionId } : {}),
+        ...modeContextFor(this.getMode(run.parentSessionId)),
+        provenance: run.provenance ?? [],
+      };
+      for (const capId of run.allow) {
+        if (!this.grantbound.getResource(capId)) continue;
+        const parentDecision = this.grantbound.authorizeSync({
+          subject: this.coder,
+          operation: 'execute',
+          resource: { id: capId },
+          purpose: 'coding',
+          context: parentCtx,
+        });
+        if (parentDecision.obligations.length > 0) {
+          this.grantbound.policy.replace({
+            id: `${subPrefix}${capId}`,
+            effect: 'allow',
+            principal: { id: run.subjectId },
+            operation: 'execute',
+            resource: { id: capId },
+            conditions: [{ field: 'context.sessionId', op: 'eq', value: childSessionId }],
+            obligations: parentDecision.obligations,
+            priority: 20,
+          });
+        } else if (
+          parentDecision.effect === 'allow'
+          && run.parentSessionId
+          && run.parentSessionId !== childSessionId
+        ) {
+          this.grantbound.policy.replace({
+            id: `${parentMirrorPrefix}${capId}`,
+            effect: 'allow',
+            principal: { id: this.coder.id },
+            operation: 'execute',
+            resource: { id: capId },
+            conditions: [{ field: 'context.sessionId', op: 'eq', value: childSessionId }],
+            obligations: [],
+            priority: 35,
+          });
+        }
+      }
+    }
+  }
+
   setMode(mode: ApprovalMode, sessionId?: string): void {
     if (sessionId) {
       const prevMode = this.getMode(sessionId);
       if (mode === 'plan' && prevMode !== 'plan') {
         this.previousModesBeforePlan.set(sessionId, prevMode);
       }
+      this.untrustedDowngradedSessionModes.delete(sessionId);
       this.sessionModes.set(sessionId, mode);
       applySessionApprovalMode(this.grantbound, sessionId, mode, this.coder.id);
       this.syncBuiltInPoliciesByPrefix(`session-mode-${this.coder.id}-${sessionId}-`);
       this.syncBuiltInPoliciesByPrefix(`workflow-mode-${this.coder.id}-${sessionId}-`);
+      this.syncQueuedMessageModes(sessionId, mode);
+      this.syncActiveSubagentModes(sessionId);
       void this.store.upsertSessionMeta(this.coder.id, sessionId, { approvalMode: mode }).catch(() => {});
       this.recheckPendingApprovals(sessionId);
       return;
@@ -1697,7 +1835,9 @@ export class HarnessSessionController {
     applyApprovalMode(this.grantbound, mode, this.coder.id);
     this.syncBuiltInPoliciesByPrefix(`mode-${this.coder.id}-`);
     this.syncBuiltInPoliciesByPrefix(`mode-turbo-${this.coder.id}`);
+    this.syncBuiltInPoliciesByPrefix(`mode-autonomous-${this.coder.id}`);
     this.syncBuiltInPoliciesByPrefix(`workflow-mode-${this.coder.id}-`);
+    this.syncActiveSubagentModes();
     this.recheckPendingApprovals();
   }
 
@@ -1707,8 +1847,9 @@ export class HarnessSessionController {
     sessionId?: string,
   ): Promise<AuthorizedView> {
     const sub = subjectKind === 'human' ? this.human : this.coder;
+    const activeMode = this.getMode(sessionId);
     if (subjectKind === 'coder') {
-      const cacheKey = `${this.grantbound.policy.version()}|${sessionId ?? ''}|${goal ?? ''}`;
+      const cacheKey = `${this.grantbound.policy.version()}|${sessionId ?? ''}|${activeMode}|${goal ?? ''}`;
       const now = Date.now();
       if (this.cachedCoderView && this.cachedCoderView.key === cacheKey && this.cachedCoderView.expiresAt > now) {
         return this.cachedCoderView.view;
@@ -1721,6 +1862,7 @@ export class HarnessSessionController {
           channel: 'gui',
           workspace: this.workspace.root,
           ...(sessionId ? { sessionId } : {}),
+          ...modeContextFor(activeMode),
         },
       });
       this.cachedCoderView = { key: cacheKey, expiresAt: now + 3000, view };
@@ -3028,6 +3170,17 @@ export class HarnessSessionController {
         this.connectorStatuses.set(res.value.name, res.value.status);
       }
     }
+    if (this.approvalMode === 'turbo' || this.approvalMode === 'autonomous') {
+      applyApprovalMode(this.grantbound, this.approvalMode, this.coder.id);
+      this.syncBuiltInPoliciesByPrefix(`mode-turbo-${this.coder.id}`);
+      this.syncBuiltInPoliciesByPrefix(`mode-autonomous-${this.coder.id}`);
+    }
+    for (const [sid, sMode] of this.sessionModes.entries()) {
+      if (sMode === 'turbo' || sMode === 'autonomous') {
+        applySessionApprovalMode(this.grantbound, sid, sMode, this.coder.id);
+        this.syncBuiltInPoliciesByPrefix(`session-mode-${this.coder.id}-${sid}-`);
+      }
+    }
     return this.listConnectors();
   }
 
@@ -4106,10 +4259,13 @@ export class HarnessSessionController {
       if (patch.approvalMode === 'plan' && prevMode !== 'plan') {
         this.previousModesBeforePlan.set(sessionId, prevMode);
       }
+      this.untrustedDowngradedSessionModes.delete(sessionId);
       this.sessionModes.set(sessionId, patch.approvalMode);
       applySessionApprovalMode(this.grantbound, sessionId, patch.approvalMode, this.coder.id);
       this.syncBuiltInPoliciesByPrefix(`session-mode-${this.coder.id}-${sessionId}-`);
       this.syncBuiltInPoliciesByPrefix(`workflow-mode-${this.coder.id}-${sessionId}-`);
+      this.syncQueuedMessageModes(sessionId, patch.approvalMode);
+      this.syncActiveSubagentModes(sessionId);
       this.recheckPendingApprovals(sessionId);
     }
     return this.store.upsertSessionMeta(this.coder.id, sessionId, {
@@ -4123,6 +4279,7 @@ export class HarnessSessionController {
     this.pendingImmediateDispatch.delete(sessionId);
     this.steerBuffers.delete(sessionId);
     this.previousModesBeforePlan.delete(sessionId);
+    this.untrustedDowngradedSessionModes.delete(sessionId);
     this.sessionWorktrees.delete(sessionId);
     try {
       this.store.getDatabase().prepare('DELETE FROM session_worktrees WHERE session_id = ?').run(sessionId);
@@ -4485,7 +4642,7 @@ export class HarnessSessionController {
 
     const writer = new AtifTrajectoryWriter('', {
       sessionId,
-      version: '1.5.2',
+      version: '1.5.3',
       ...(detectedModelName ? { modelName: detectedModelName } : {}),
     });
 
@@ -4611,7 +4768,10 @@ export class HarnessSessionController {
     if (decision.approved && decision.alwaysAllow) {
       const capId = pending.request.capability.id;
       const escalatedUntrusted = Boolean(
-        pending.request.escalatedByUntrustedInput || pending.request.provenance?.includes('untrusted_external'),
+        pending.request.escalatedByPromptInjection
+        || pending.request.provenance?.includes(PROMPT_INJECTION_PROVENANCE)
+        || pending.request.escalatedByUntrustedInput
+        || pending.request.provenance?.includes('untrusted_external'),
       );
       const unsafeCmd = typeof decision.commandPrefix === 'string' && decision.commandPrefix.trim()
         ? isUnsafeAllowlistCommandPrefix(decision.commandPrefix.trim())
@@ -4663,12 +4823,15 @@ export class HarnessSessionController {
 
   /**
    * Re-evaluate currently waiting approval requests after a mode switch, allowlist rule update, or trust change.
-   * Never auto-approves requests escalated by untrusted external input or explicit capability confirmation.
+   * Never auto-approves requests escalated by detected prompt injection or explicit capability confirmation.
    */
   private recheckPendingApprovals(sessionId?: string): void {
     for (const [reqId, pending] of [...this.pendingApprovals.entries()]) {
       if (sessionId && pending.sessionId !== sessionId) continue;
-      if (pending.request.escalatedByUntrustedInput || pending.request.provenance?.includes('untrusted_external')) {
+      if (
+        pending.request.escalatedByPromptInjection
+        || pending.request.provenance?.includes(PROMPT_INJECTION_PROVENANCE)
+      ) {
         continue;
       }
       if (pending.request.capability.confirmation !== 'none') continue;
@@ -4685,6 +4848,7 @@ export class HarnessSessionController {
           channel: 'gui',
           workspace: this.workspace.root,
           sessionId: pending.sessionId,
+          ...modeContextFor(this.getMode(pending.sessionId)),
           ...(pending.request.provenance && pending.request.provenance.length > 0 ? { provenance: pending.request.provenance } : {}),
         },
       });
@@ -4865,12 +5029,14 @@ export class HarnessSessionController {
     }
 
     const subjectId = subagentSubjectId(name);
+    const childSessionId = opts.resumeSessionId?.trim() || randomUUID();
     const created = jobs.createRun({
       name,
       displayName,
       subjectId,
       parentSessionId: opts.parentSessionId,
       parentRunId: opts.parentRunId,
+      childSessionId,
       worktreePath,
       model: opts.model?.trim() || saved?.spec.model,
       goal,
@@ -4915,6 +5081,7 @@ export class HarnessSessionController {
           modelName: opts.model?.trim() || saved?.spec.model,
           worktreePath,
           resumeSessionId: opts.resumeSessionId,
+          childSessionId,
           signal: created.controller.signal,
           pollSteerMessages: () => jobs.drainSteer(created.runId),
           callbacks: {
@@ -5200,7 +5367,11 @@ export class HarnessSessionController {
     let nextMode = currentMode;
     if (currentMode === 'plan') {
       const prev = this.previousModesBeforePlan.get(sessionId);
-      nextMode = prev && prev !== 'plan' ? prev : 'allowlist';
+      nextMode = prev && prev !== 'plan'
+        ? prev
+        : this.approvalMode !== 'plan'
+          ? this.approvalMode
+          : 'allowlist';
       this.previousModesBeforePlan.delete(sessionId);
       this.setMode(nextMode, sessionId);
     }
@@ -5420,6 +5591,19 @@ export class HarnessSessionController {
           this.grantbound.policy.replace({ ...cleanPol, priority: restoredPriority });
         }
       }
+      // Restore session modes that were downgraded from turbo/autonomous to ask while the workspace was untrusted
+      for (const [sid, savedMode] of [...this.untrustedDowngradedSessionModes.entries()]) {
+        if (this.sessionModes.get(sid) === 'ask') {
+          this.sessionModes.set(sid, savedMode);
+          applySessionApprovalMode(this.grantbound, sid, savedMode, this.coder.id);
+          this.syncBuiltInPoliciesByPrefix(`session-mode-${this.coder.id}-${sid}-`);
+          this.syncBuiltInPoliciesByPrefix(`workflow-mode-${this.coder.id}-${sid}-`);
+          this.syncQueuedMessageModes(sid, savedMode);
+          this.syncActiveSubagentModes(sid);
+        }
+        this.untrustedDowngradedSessionModes.delete(sid);
+      }
+      this.syncActiveSubagentModes();
       this.recheckPendingApprovals();
       if (this.startSchedulerEnabled && !this.automationScheduler.isRunning()) {
         this.automationScheduler.start();
@@ -5671,10 +5855,12 @@ export class HarnessSessionController {
       if (options.approvalMode === 'plan' && prevMode !== 'plan') {
         this.previousModesBeforePlan.set(sessionId, prevMode);
       }
+      this.untrustedDowngradedSessionModes.delete(sessionId);
       this.sessionModes.set(sessionId, options.approvalMode);
       applySessionApprovalMode(this.grantbound, sessionId, options.approvalMode, this.coder.id);
       this.syncBuiltInPoliciesByPrefix(`session-mode-${this.coder.id}-${sessionId}-`);
       this.syncBuiltInPoliciesByPrefix(`workflow-mode-${this.coder.id}-${sessionId}-`);
+      this.syncActiveSubagentModes(sessionId);
       void this.store.upsertSessionMeta(this.coder.id, sessionId, { approvalMode: options.approvalMode }).catch(() => {});
     }
     const effectiveMode = this.getMode(sessionId);
@@ -5815,6 +6001,7 @@ export class HarnessSessionController {
           secrets,
           initialMessages,
           initialProvenance,
+          extraContext: () => modeContextFor(this.getMode(sessionId)),
           filterCapabilities,
           channel: 'gui',
           onBehalfOf: { id: this.human.id, type: this.human.type },

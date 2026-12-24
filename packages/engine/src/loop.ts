@@ -22,6 +22,7 @@ import {
   type ModelPricingRate,
 } from './pricing.js';
 import type { ChatMessageDocument, LanguageModel, TokenUsage, ToolSpec } from './provider.js';
+import { detectPromptInjectionInValue, PROMPT_INJECTION_PROVENANCE } from './prompt-injection.js';
 import { redactSecretPatterns, type SecretManager } from './secrets.js';
 import { nowIso, SessionLog, type SessionEvent } from './session.js';
 import type { Workspace } from './workspace.js';
@@ -107,6 +108,8 @@ export interface ApprovalRequest {
   obligations: AuthorizedCapability['obligations'];
   provenance?: string[];
   escalatedByUntrustedInput?: boolean;
+  escalatedByPromptInjection?: boolean;
+  promptInjectionReasons?: string[];
 }
 
 export type ApprovalResponse =
@@ -309,6 +312,7 @@ export async function runAgentLoop(options: RunAgentLoopOptions): Promise<LoopRe
   };
 
   const sessionProvenance = new Set<string>(options.initialProvenance ?? []);
+  const promptInjectionReasons = new Set<string>();
   const provenanceKey = () => [...sessionProvenance].sort().join(',');
   const resolvedModelName = modelMeta?.modelId ?? model.modelName ?? modelMeta?.modelLabel ?? '';
   const effectiveContextWindow = contextWindow && contextWindow > 0
@@ -379,18 +383,22 @@ export async function runAgentLoop(options: RunAgentLoopOptions): Promise<LoopRe
         tools,
         provenanceKey: pKey,
         contextGuard: Boolean(ctx.externalInputGuardrail),
+        modeKey: `${String(ctx.approvalMode ?? '')}|${Array.isArray(ctx.modeFlags) ? ctx.modeFlags.join(',') : ''}`,
         unlockedCapsCount: dynamicUnlockedCaps.size,
       };
     };
 
     let projectedView = await projectView();
     const ensureFreshView = async (force = false) => {
-      const ctxGuard = Boolean(resolveContext().externalInputGuardrail);
+      const liveCtx = resolveContext();
+      const ctxGuard = Boolean(liveCtx.externalInputGuardrail);
+      const modeKey = `${String(liveCtx.approvalMode ?? '')}|${Array.isArray(liveCtx.modeFlags) ? liveCtx.modeFlags.join(',') : ''}`;
       if (
         force
         || projectedView.view.policyVersion !== grantbound.policy.version()
         || projectedView.provenanceKey !== provenanceKey()
         || projectedView.contextGuard !== ctxGuard
+        || projectedView.modeKey !== modeKey
         || projectedView.unlockedCapsCount !== dynamicUnlockedCaps.size
       ) {
         projectedView = await projectView();
@@ -804,6 +812,7 @@ export async function runAgentLoop(options: RunAgentLoopOptions): Promise<LoopRe
                 resolveContext,
                 forceConfirmation,
                 sessionProvenance,
+                promptInjectionReasons,
                 authorizedCap: projectedView.byId.get(call.name),
                 actionToken: claimActionToken(call.name),
                 refreshView: ensureFreshView,
@@ -833,6 +842,7 @@ export async function runAgentLoop(options: RunAgentLoopOptions): Promise<LoopRe
             resolveContext,
             forceConfirmation,
             sessionProvenance,
+            promptInjectionReasons,
             authorizedCap: projectedView.byId.get(call.name),
             actionToken: claimActionToken(call.name),
             refreshView: ensureFreshView,
@@ -1024,6 +1034,7 @@ async function dispatchTool(options: {
   resolveContext: () => Record<string, unknown>;
   forceConfirmation?: (call: ToolCall, cap: AuthorizedCapability) => boolean;
   sessionProvenance: Set<string>;
+  promptInjectionReasons: Set<string>;
   authorizedCap?: AuthorizedCapability;
   actionToken?: string;
   refreshView: (force?: boolean) => Promise<{ byId: Map<string, AuthorizedCapability>; availableTokens: Map<string, string> }>;
@@ -1044,6 +1055,7 @@ async function dispatchTool(options: {
     resolveContext,
     forceConfirmation,
     sessionProvenance,
+    promptInjectionReasons,
     refreshView,
     checkpoints,
     signal,
@@ -1145,7 +1157,12 @@ async function dispatchTool(options: {
           preparedRequestId = prepared.request.requestId;
           const reqId = prepared.request.requestId ?? call.id;
           const currentProvenance = [...sessionProvenance];
-          const escalatedByUntrustedInput = sessionProvenance.has('untrusted_external');
+          const escalatedByPromptInjection = sessionProvenance.has(PROMPT_INJECTION_PROVENANCE);
+          const hasHumanReviewObligation = prepared.obligations.some(o => o.type === 'human_review');
+          const escalatedByUntrustedInput =
+            escalatedByPromptInjection
+            || (hasHumanReviewObligation && sessionProvenance.has('untrusted_external'));
+          const injectionReasons = [...promptInjectionReasons];
           inApprovalCallback = true;
           const approval = await callbacks.onApprovalRequired({
             requestId: reqId,
@@ -1157,6 +1174,8 @@ async function dispatchTool(options: {
             obligations: prepared.obligations,
             ...(currentProvenance.length > 0 ? { provenance: currentProvenance } : {}),
             ...(escalatedByUntrustedInput ? { escalatedByUntrustedInput: true } : {}),
+            ...(escalatedByPromptInjection ? { escalatedByPromptInjection: true } : {}),
+            ...(injectionReasons.length > 0 ? { promptInjectionReasons: injectionReasons } : {}),
           });
           inApprovalCallback = false;
           if (!approval.approved) {
@@ -1260,7 +1279,7 @@ async function dispatchTool(options: {
   if (capObj?.provenanceTags) {
     for (const tag of capObj.provenanceTags) {
       sessionProvenance.add(tag);
-      if (tag === 'untrusted_external') producedUntrustedOutput = true;
+      if (tag === 'untrusted_external' || tag === PROMPT_INJECTION_PROVENANCE) producedUntrustedOutput = true;
     }
   }
   if (
@@ -1271,8 +1290,21 @@ async function dispatchTool(options: {
   ) {
     for (const tag of (result as { provenance: unknown[] }).provenance) {
       if (typeof tag === 'string' && tag.trim()) {
-        sessionProvenance.add(tag);
-        if (tag.trim() === 'untrusted_external') producedUntrustedOutput = true;
+        const cleanTag = tag.trim();
+        sessionProvenance.add(cleanTag);
+        if (cleanTag === 'untrusted_external' || cleanTag === PROMPT_INJECTION_PROVENANCE) {
+          producedUntrustedOutput = true;
+        }
+      }
+    }
+  }
+  // Scan raw untrusted output BEFORE fence sanitization strips BiDi overrides or closing tags
+  if (producedUntrustedOutput && receipt.status === 'succeeded') {
+    const rawScan = detectPromptInjectionInValue(result !== undefined ? result : receipt.resultSummary);
+    if (rawScan.detected) {
+      sessionProvenance.add(PROMPT_INJECTION_PROVENANCE);
+      for (const reason of rawScan.reasons) {
+        promptInjectionReasons.add(reason);
       }
     }
   }

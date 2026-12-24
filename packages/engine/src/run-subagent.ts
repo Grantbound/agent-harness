@@ -4,7 +4,7 @@ import type { CheckpointManager } from './checkpoints.js';
 import { DEFAULT_MAX_TURNS } from './constants.js';
 import { buildSystemPrompt, type ChatMessage } from './context.js';
 import type { GrantboundStore } from './grantbound-store.js';
-import { installSubagentResourcePolicies } from './grants.js';
+import { installSubagentResourcePolicies, modeContextFor } from './grants.js';
 import { ensureHarnessLayout, loadHarnessState } from './harness-state.js';
 import { coderSubject } from './host.js';
 import { runAgentLoop, type LifecycleHooks, type LoopCallbacks, type LoopResult } from './loop.js';
@@ -114,6 +114,8 @@ export async function runNamedSubagent(options: {
   worktreePath?: string;
   /** Optional prior child session ID to resume with a follow-up prompt. */
   resumeSessionId?: string;
+  /** Optional explicit child session ID (allows callers to sync live mode policies while the subagent is running). */
+  childSessionId?: string;
   /** Optional soft-steering poller drained between tool rounds without aborting the run. */
   pollSteerMessages?: () => string[];
 }): Promise<RunNamedSubagentResult> {
@@ -130,7 +132,7 @@ export async function runNamedSubagent(options: {
   const sub = subagentSubject(spec.name, options.workspace.root);
   const parent = options.parentSubject ?? coderSubject(options.workspace.root);
   const ttlMs = options.ttlMs ?? 15 * 60_000;
-  const childSessionId = options.resumeSessionId?.trim() || randomUUID();
+  const childSessionId = options.childSessionId?.trim() || options.resumeSessionId?.trim() || randomUUID();
   const execWorkspace = options.worktreePath ? new Workspace(options.worktreePath) : options.workspace;
 
   let addedWorktree = false;
@@ -155,6 +157,8 @@ export async function runNamedSubagent(options: {
   }
 
   // Delegate attenuated, time-boxed, non-redelegable capability grants from parent -> subagent
+  const resolveParentMode = () =>
+    options.runtime?.getApprovalMode?.(options.parentSessionId) ?? options.runtime?.approvalMode;
   const grants: DelegationGrant[] = [];
   const tempPolicyIds: string[] = [];
   try {
@@ -164,6 +168,7 @@ export async function runNamedSubagent(options: {
         purpose: 'coding',
         workspace: options.workspace.root,
         ...(options.parentSessionId ? { sessionId: options.parentSessionId } : {}),
+        ...modeContextFor(resolveParentMode()),
         provenance: options.initialProvenance ?? [],
       };
       const grant = await options.grantbound.delegate({
@@ -280,6 +285,7 @@ export async function runNamedSubagent(options: {
       ...(effectiveHooks ? { hooks: effectiveHooks } : {}),
       onBehalfOf: { id: parent.id, type: parent.type },
       initialProvenance: options.initialProvenance,
+      extraContext: () => modeContextFor(resolveParentMode()),
       ...(initialMessages ? { initialMessages } : {}),
       callbacks: options.callbacks,
       signal: options.signal,
@@ -300,7 +306,15 @@ export async function runNamedSubagent(options: {
       options.runtime.allowedWorktrees.delete(execWorkspace.root);
     }
     // Always revoke temporary delegation grants and obligation policies when subagent finishes
-    for (const polId of tempPolicyIds) {
+    const subModePrefix = `sub-mode-${sub.id}-${childSessionId}-`;
+    const parentMirrorPrefix = `session-mode-${parent.id}-${childSessionId}-`;
+    const idsToRemove = new Set<string>(tempPolicyIds);
+    for (const pol of options.grantbound.policy.list()) {
+      if (pol.id.startsWith(subModePrefix) || pol.id.startsWith(parentMirrorPrefix)) {
+        idsToRemove.add(pol.id);
+      }
+    }
+    for (const polId of idsToRemove) {
       options.grantbound.policy.remove(polId);
     }
     if (isEphemeral) {

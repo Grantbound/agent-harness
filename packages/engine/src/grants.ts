@@ -9,8 +9,11 @@ import {
   type Policy,
 } from '@grantbound/core';
 import type { BuildWorkflowModePoliciesOptions, WorkflowModeName } from './workflow-tools.js';
+import { PROMPT_INJECTION_PROVENANCE } from './prompt-injection.js';
 
 export type ApprovalMode = WorkflowModeName;
+
+export const ALLOW_UNTRUSTED_EXTERNAL_MODE_FLAG = 'allow_untrusted_external' as const;
 
 export const APPROVAL_MODES: readonly ApprovalMode[] = [
   'ask',
@@ -24,6 +27,22 @@ export const APPROVAL_MODES: readonly ApprovalMode[] = [
 
 export function isReadOnlyMode(mode: ApprovalMode): boolean {
   return mode === 'plan' || mode === 'explore' || mode === 'debug';
+}
+
+export function isAutonomousOrTurboMode(mode: ApprovalMode | undefined): boolean {
+  return mode === 'turbo' || mode === 'autonomous';
+}
+
+/**
+ * Build declarative Grantbound context fields for an approval mode.
+ * In `turbo` and `autonomous` modes, benign `untrusted_external` content does not trigger
+ * approval cards — only detected `prompt_injection` (Priority 55) escalates to human review.
+ */
+export function modeContextFor(mode: ApprovalMode | undefined): Record<string, unknown> {
+  if (!mode) return {};
+  return isAutonomousOrTurboMode(mode)
+    ? { approvalMode: mode, modeFlags: [ALLOW_UNTRUSTED_EXTERNAL_MODE_FLAG] }
+    : { approvalMode: mode };
 }
 
 export const GUARDED_CAPABILITIES = [
@@ -228,6 +247,18 @@ function effectiveGuardedCapabilitiesFor(grantbound: Grantbound, subjectId: stri
   return [...result];
 }
 
+/** Collect all capabilities already granted to `subjectId` (never `**`), including guarded, extended, and mounted MCP tools. */
+function allGrantedCapabilitiesFor(grantbound: Grantbound, subjectId: string): string[] {
+  const result = new Set<string>(effectiveGuardedCapabilitiesFor(grantbound, subjectId));
+  const basePrefix = `${subjectId}-cap-`;
+  for (const pol of grantbound.policy.list()) {
+    if (pol.id.startsWith(basePrefix) && pol.effect === 'allow') {
+      result.add(pol.resource.id);
+    }
+  }
+  return [...result];
+}
+
 /** Regex denying shell chaining/substitution/redirection/newline metacharacters in allowlisted commands. */
 export const SAFE_SHELL_COMMAND_NO_METACHARS_REGEX = '^[^;&|`><\\r\\n]+$';
 export const SAFE_SHELL_COMMAND_NO_SUBSHELL_REGEX = '^(?!.*\\$\\()';
@@ -276,7 +307,31 @@ export function safePathPrefixConditions(prefix: string): DeclarativeCondition[]
   ];
 }
 
-/** Register a Priority-50 system external-input guardrail for a capability (including mounted MCP tools). */
+/**
+ * Register a Priority-55 system prompt-injection guardrail for a capability.
+ * Always escalates to `human_review` in EVERY mode (including `turbo` and `autonomous`)
+ * whenever `prompt_injection` provenance is detected in the session.
+ */
+export function installPromptInjectionGuardrailForCapability(grantbound: Grantbound, capabilityId: string): void {
+  grantbound.policy.registerSystemPolicy({
+    id: `prompt-injection-guard-${capabilityId}`,
+    effect: 'escalate',
+    principal: { type: 'agent' },
+    operation: 'execute',
+    resource: { id: capabilityId },
+    conditions: [conditions.provenancePresent(PROMPT_INJECTION_PROVENANCE)],
+    obligations: [requireHumanReview()],
+    priority: 55,
+  });
+}
+
+/**
+ * Register system guardrails for a capability (including mounted MCP tools):
+ * - Priority 50 (`external-input-guard-*`): escalates `untrusted_external` in interactive/restricted modes
+ *   (skipped when `context.modeFlags` includes `allow_untrusted_external`, i.e. `turbo` / `autonomous`).
+ * - Priority 55 (`prompt-injection-guard-*`): ALWAYS escalates detected `prompt_injection` in EVERY mode,
+ *   including `turbo` and `autonomous`.
+ */
 export function installExternalInputGuardrailForCapability(grantbound: Grantbound, capabilityId: string): void {
   grantbound.policy.registerSystemPolicy({
     id: `external-input-guard-${capabilityId}`,
@@ -284,10 +339,14 @@ export function installExternalInputGuardrailForCapability(grantbound: Grantboun
     principal: { type: 'agent' },
     operation: 'execute',
     resource: { id: capabilityId },
-    conditions: [conditions.provenancePresent('untrusted_external')],
+    conditions: [
+      conditions.provenancePresent('untrusted_external'),
+      { field: 'context.modeFlags', op: 'absent', value: ALLOW_UNTRUSTED_EXTERNAL_MODE_FLAG },
+    ],
     obligations: [requireHumanReview()],
     priority: 50,
   });
+  installPromptInjectionGuardrailForCapability(grantbound, capabilityId);
 }
 
 /** Grant a subject discover/inspect/execute/delegate allow policies for a set of
@@ -376,9 +435,16 @@ export function applyApprovalMode(grantbound: Grantbound, mode: ApprovalMode, su
   // Clear prior workspace-level mode policies (preserving any per-session overrides)
   const modePrefix = `mode-${subjectId}-`;
   const turboPrefix = `mode-turbo-${subjectId}`;
+  const autonomousPrefix = `mode-autonomous-${subjectId}`;
   const workflowPrefix = `workflow-mode-${subjectId}-`;
   for (const pol of grantbound.policy.list()) {
-    if (pol.id.startsWith(modePrefix) || pol.id === turboPrefix || pol.id.startsWith(`${turboPrefix}-`)) {
+    if (
+      pol.id.startsWith(modePrefix)
+      || pol.id === turboPrefix
+      || pol.id.startsWith(`${turboPrefix}-`)
+      || pol.id === autonomousPrefix
+      || pol.id.startsWith(`${autonomousPrefix}-`)
+    ) {
       grantbound.policy.remove(pol.id);
       continue;
     }
@@ -421,10 +487,11 @@ export function applyApprovalMode(grantbound: Grantbound, mode: ApprovalMode, su
       });
     }
   } else if (mode === 'turbo') {
-    // Workspace-default turbo allow without confirmation obligations, strictly scoped to guarded capabilities
-    // (never `**`, so unauthorized/restricted capabilities remain denied). Priority 20 matches workspace ask/allowlist
-    // so per-chat ask (28) and allowlist (22) modes always override workspace turbo, and stays below priority-50 guardrails.
-    for (const capId of guarded) {
+    // Workspace-default turbo allow without confirmation obligations for all already-granted capabilities
+    // (never `**`, so unauthorized/restricted capabilities remain denied). Priority 20 beats MCP default
+    // confirmation (15) while per-chat ask (28) and allowlist (22) override workspace turbo.
+    const grantedCaps = allGrantedCapabilitiesFor(grantbound, subjectId);
+    for (const capId of grantedCaps) {
       grantbound.policy.replace({
         id: `mode-turbo-${subjectId}-${capId}`,
         effect: 'allow',
@@ -435,8 +502,23 @@ export function applyApprovalMode(grantbound: Grantbound, mode: ApprovalMode, su
         priority: 20,
       });
     }
+  } else if (mode === 'autonomous') {
+    // Workspace-default autonomous allow without confirmation obligations for all already-granted capabilities
+    // (never `**`). Priority 18 beats MCP default confirmation (15) while per-chat ask (28) and allowlist (22)
+    // still override workspace autonomous.
+    const grantedCaps = allGrantedCapabilitiesFor(grantbound, subjectId);
+    for (const capId of grantedCaps) {
+      grantbound.policy.replace({
+        id: `mode-autonomous-${subjectId}-${capId}`,
+        effect: 'allow',
+        principal: { id: subjectId },
+        operation: 'execute',
+        resource: { id: capId },
+        obligations: [],
+        priority: 18,
+      });
+    }
   }
-  // 'autonomous' relies on the base priority-10 allow policies with no confirmation obligations
 }
 
 /** Remove all per-session approval mode policies for a given chat sessionId. */
@@ -456,20 +538,23 @@ export function clearSessionApprovalMode(
 
 /**
  * Express a per-chat approval mode purely as declarative Grantbound policies conditioned on
- * `context.sessionId === sessionId`, strictly below the priority-50 external-input guardrail.
+ * `context.sessionId === sessionId`, strictly below system guardrails (50+).
  *
- * Priority hierarchy (all < 50 external-input guardrail):
- * - 10: base capability allow (and workspace `autonomous` mode)
+ * Priority hierarchy:
+ * - 10: base capability allow
+ * - 15: MCP connector default confirmation policy (`mcp-confirm-*`)
+ * - 18: workspace default `autonomous` mode (auto-allows all already-granted capabilities)
  * - 20: workspace default mode (`ask`, `allowlist`, `turbo`, and read-only workflow allow)
  * - 22: per-chat `allowlist` mode (asks unless matched by workspace allowlist [25] or chat allowlist [26])
  * - 25: persisted workspace allowlist rules
  * - 26: per-chat allowlist rules
  * - 27: workspace default `plan`/`explore`/`debug` mutating deny
  * - 28: per-chat `ask` mode (asks on every guarded capability, even if on allowlist) & per-chat read-only workflow allow
- * - 32: per-chat `turbo` mode (auto-allows guarded capabilities only)
+ * - 32: per-chat `turbo` mode (auto-allows all already-granted capabilities for subjectId)
  * - 35: per-chat `autonomous` mode (auto-allows all already-granted capabilities for subjectId)
  * - 36: per-chat `plan`/`explore`/`debug` mutating deny
- * - 50: external-input guardrail (always escalates shell/exec/write/edit/revert/subagent/mutating extended tools to human_review)
+ * - 50: external-input guardrail (escalates `untrusted_external` in interactive/restricted modes)
+ * - 55: prompt-injection guardrail (ALWAYS escalates detected `prompt_injection` to `human_review` in every mode)
  */
 export function applySessionApprovalMode(
   grantbound: Grantbound,
@@ -512,7 +597,9 @@ export function applySessionApprovalMode(
       });
     }
   } else if (mode === 'turbo') {
-    for (const capId of guarded) {
+    // Scope strictly to capabilities already granted to subjectId (never '**')
+    const grantedCaps = allGrantedCapabilitiesFor(grantbound, subjectId);
+    for (const capId of grantedCaps) {
       grantbound.policy.replace({
         id: `session-mode-${subjectId}-${sessionId}-${capId}`,
         effect: 'allow',
@@ -526,13 +613,7 @@ export function applySessionApprovalMode(
     }
   } else if (mode === 'autonomous') {
     // Scope strictly to capabilities already granted to subjectId (never '**')
-    const basePrefix = `${subjectId}-cap-`;
-    const grantedCaps = new Set<string>(guarded);
-    for (const pol of grantbound.policy.list()) {
-      if (pol.id.startsWith(basePrefix) && pol.effect === 'allow') {
-        grantedCaps.add(pol.resource.id);
-      }
-    }
+    const grantedCaps = allGrantedCapabilitiesFor(grantbound, subjectId);
     for (const capId of grantedCaps) {
       grantbound.policy.replace({
         id: `session-mode-${subjectId}-${sessionId}-${capId}`,

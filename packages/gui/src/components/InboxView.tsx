@@ -326,7 +326,7 @@ function ApprovalInboxCard({
         </div>
       </div>
 
-      {(approval.escalatedByUntrustedInput || approval.provenance?.includes('untrusted_external')) && (
+      {(approval.escalatedByPromptInjection || approval.provenance?.includes('prompt_injection') || approval.escalatedByUntrustedInput || approval.provenance?.includes('untrusted_external')) && (
         <div
           role="alert"
           style={{
@@ -339,7 +339,19 @@ function ApprovalInboxCard({
             fontWeight: 600,
           }}
         >
-          Untrusted External Input Active — Escalated for human review; &ldquo;Always allow&rdquo; is disabled.
+          {approval.escalatedByPromptInjection || approval.provenance?.includes('prompt_injection')
+            ? (
+              <>
+                Prompt Injection Detected
+                {approval.promptInjectionReasons?.length ? ` (${approval.promptInjectionReasons.join(', ')})` : ''}
+                {' '}— Escalated for human review; &ldquo;Always allow&rdquo; is disabled.
+              </>
+            )
+            : (
+              <>
+                Untrusted External Input Active — Escalated for human review; &ldquo;Always allow&rdquo; is disabled.
+              </>
+            )}
         </div>
       )}
 
@@ -406,7 +418,7 @@ function ApprovalInboxCard({
         </pre>
       )}
 
-      {(isBash || supportsPathPrefix) && !(approval.escalatedByUntrustedInput || approval.provenance?.includes('untrusted_external')) && (
+      {(isBash || supportsPathPrefix) && !(approval.escalatedByPromptInjection || approval.provenance?.includes('prompt_injection') || approval.escalatedByUntrustedInput || approval.provenance?.includes('untrusted_external')) && (
         <div>
           <button
             type="button"
@@ -463,20 +475,23 @@ function ApprovalInboxCard({
       )}
 
       {(() => {
-        const escalated = Boolean(approval.escalatedByUntrustedInput || approval.provenance?.includes('untrusted_external'));
+        const escalatedByInjection = Boolean(approval.escalatedByPromptInjection || approval.provenance?.includes('prompt_injection'));
+        const escalated = Boolean(escalatedByInjection || approval.escalatedByUntrustedInput || approval.provenance?.includes('untrusted_external'));
         const unsafeBashPrefix = isBash && Boolean(cmdPrefix.trim()) && isUnsafeSingleTokenCommandPrefix(cmdPrefix);
         const alwaysAllowDisabled = resolving
           || escalated
           || (isBash && !cmdPrefix.trim())
           || unsafeBashPrefix
           || (supportsPathPrefix && !pathPrefix.trim());
-        const disabledReason = escalated
-          ? 'Disabled while untrusted external input is active in this chat'
-          : unsafeBashPrefix
-            ? "Enter a 2-word prefix (e.g. 'node --test') — bare shell/interpreter prefixes cannot be auto-allowed"
-            : (isBash && !cmdPrefix.trim()) || (supportsPathPrefix && !pathPrefix.trim())
-              ? 'Enter a specific prefix to enable Always allow'
-              : undefined;
+        const disabledReason = escalatedByInjection
+          ? 'Disabled because prompt injection was detected in this chat'
+          : escalated
+            ? 'Disabled while untrusted external input is active in this chat'
+            : unsafeBashPrefix
+              ? "Enter a 2-word prefix (e.g. 'node --test') — bare shell/interpreter prefixes cannot be auto-allowed"
+              : (isBash && !cmdPrefix.trim()) || (supportsPathPrefix && !pathPrefix.trim())
+                ? 'Enter a specific prefix to enable Always allow'
+                : undefined;
         return (
           <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
             <button

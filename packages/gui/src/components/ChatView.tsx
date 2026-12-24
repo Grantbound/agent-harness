@@ -292,6 +292,7 @@ export interface ChatViewProps {
       modelId?: string;
       thinkingLevel?: ThinkingLevel;
       attachments?: MessageAttachmentDto[];
+      approvalMode?: ApprovalMode;
     },
   ) => Promise<void>;
   onRemoveQueuedMessage?: (queueId: string) => Promise<void>;
@@ -461,8 +462,11 @@ function ApprovalPromptCard({
   const writeBytes = isWrite ? new TextEncoder().encode(writeContent).length : 0;
   const writeTruncated = isWrite && !showFullWrite && writeContent.length > 1200;
 
+  const escalatedByPromptInjection = Boolean(
+    approval.escalatedByPromptInjection || approval.provenance?.includes('prompt_injection'),
+  );
   const escalatedByUntrustedInput = Boolean(
-    approval.escalatedByUntrustedInput || approval.provenance?.includes('untrusted_external'),
+    escalatedByPromptInjection || approval.escalatedByUntrustedInput || approval.provenance?.includes('untrusted_external'),
   );
   const unsafeBashPrefix = isBash && Boolean(cmdPrefix.trim()) && isUnsafeSingleTokenCommandPrefix(cmdPrefix);
   const alwaysAllowDisabled = resolving
@@ -526,7 +530,19 @@ function ApprovalPromptCard({
             fontWeight: 600,
           }}
         >
-          Untrusted External Input Active — This action was escalated for human review after reading untrusted external content. Inspect carefully; &ldquo;Always allow&rdquo; is disabled.
+          {escalatedByPromptInjection
+            ? (
+              <>
+                Prompt Injection Detected — Suspicious prompt-injection content
+                {approval.promptInjectionReasons?.length ? ` (${approval.promptInjectionReasons.join(', ')})` : ''}
+                {' '}was detected in untrusted input. Inspect carefully; &ldquo;Always allow&rdquo; is disabled.
+              </>
+            )
+            : (
+              <>
+                Untrusted External Input Active — This action was escalated for human review after reading untrusted external content. Inspect carefully; &ldquo;Always allow&rdquo; is disabled.
+              </>
+            )}
         </div>
       )}
 
@@ -609,13 +625,15 @@ function ApprovalPromptCard({
           className="btn secondary"
           disabled={alwaysAllowDisabled}
           title={
-            escalatedByUntrustedInput
-              ? 'Disabled while untrusted external input is active in this chat'
-              : unsafeBashPrefix
-                ? "Enter a 2-word prefix (e.g. 'node --test') — bare shell/interpreter prefixes cannot be auto-allowed"
-                : (isBash && !cmdPrefix.trim()) || (supportsPathPrefix && !pathPrefix.trim())
-                  ? 'Enter a specific prefix to enable Always allow'
-                  : 'Allows matching actions for the rest of this chat only'
+            escalatedByPromptInjection
+              ? 'Disabled because prompt injection was detected in this chat'
+              : escalatedByUntrustedInput
+                ? 'Disabled while untrusted external input is active in this chat'
+                : unsafeBashPrefix
+                  ? "Enter a 2-word prefix (e.g. 'node --test') — bare shell/interpreter prefixes cannot be auto-allowed"
+                  : (isBash && !cmdPrefix.trim()) || (supportsPathPrefix && !pathPrefix.trim())
+                    ? 'Enter a specific prefix to enable Always allow'
+                    : 'Allows matching actions for the rest of this chat only'
           }
           onClick={() =>
             void submitDecision({
@@ -633,13 +651,15 @@ function ApprovalPromptCard({
           className="btn subtle"
           disabled={alwaysAllowDisabled}
           title={
-            escalatedByUntrustedInput
-              ? 'Disabled while untrusted external input is active in this chat'
-              : unsafeBashPrefix
-                ? "Enter a 2-word prefix (e.g. 'node --test') — bare shell/interpreter prefixes cannot be auto-allowed"
-                : (isBash && !cmdPrefix.trim()) || (supportsPathPrefix && !pathPrefix.trim())
-                  ? 'Enter a specific prefix to enable Always allow'
-                  : 'Saves an editable Allowlist rule for this workspace'
+            escalatedByPromptInjection
+              ? 'Disabled because prompt injection was detected in this chat'
+              : escalatedByUntrustedInput
+                ? 'Disabled while untrusted external input is active in this chat'
+                : unsafeBashPrefix
+                  ? "Enter a 2-word prefix (e.g. 'node --test') — bare shell/interpreter prefixes cannot be auto-allowed"
+                  : (isBash && !cmdPrefix.trim()) || (supportsPathPrefix && !pathPrefix.trim())
+                    ? 'Enter a specific prefix to enable Always allow'
+                    : 'Saves an editable Allowlist rule for this workspace'
           }
           onClick={() =>
             void submitDecision({
@@ -1744,10 +1764,11 @@ export function ChatView({
   const executeSlashCommand = async (cmdName: string, argText: string): Promise<boolean> => {
     const name = cmdName.toLowerCase();
     if (name === 'plan' || name === 'explore' || name === 'debug' || name === 'ask' || name === 'allowlist' || name === 'turbo' || name === 'autonomous') {
-      await onChangeChatMode(name as ApprovalMode);
-      if (name === 'plan') setRightTab('plan');
+      const nextMode = name as ApprovalMode;
+      await onChangeChatMode(nextMode);
+      if (nextMode === 'plan') setRightTab('plan');
       if (argText.trim()) {
-        await sendSafe(argText.trim(), true);
+        await sendSafe(argText.trim(), true, undefined, undefined, nextMode);
       }
       return true;
     }
@@ -1854,6 +1875,7 @@ export function ChatView({
     restoreOnFailure = false,
     attachments?: MessageAttachmentDto[],
     pendingRestore?: PendingAttachment[],
+    approvalModeOverride?: ApprovalMode,
   ) => {
     if (submitting) return;
     setSubmitting(true);
@@ -1862,6 +1884,7 @@ export function ChatView({
         ...(activeModel?.id ? { modelId: activeModel.id } : {}),
         thinkingLevel: selectedThinkingLevel,
         ...(attachments && attachments.length > 0 ? { attachments } : {}),
+        ...(approvalModeOverride ? { approvalMode: approvalModeOverride } : {}),
       });
       if (pendingRestore) {
         for (const att of pendingRestore) revokePreviewUrl(att.previewUrl);

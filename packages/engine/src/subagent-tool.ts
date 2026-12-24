@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   defineCapability,
   subject as makeSubject,
@@ -473,6 +474,7 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
       }
 
       const parentSessionKey = ctxSessionId ?? (typeof context.requestId === 'string' ? context.requestId : undefined);
+      const childSessionId = randomUUID();
       const jobs = getJobManager(runtime);
       const { runId, controller } = jobs.createRun({
         name: resolvedSpec.name,
@@ -481,6 +483,7 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
         parentSessionId: ctxSessionId,
         parentCallId,
         parentRunId,
+        childSessionId,
         worktreePath,
         model: effectiveModelName,
         goal,
@@ -530,6 +533,7 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
             model,
             modelName: effectiveModelName,
             worktreePath,
+            childSessionId,
             parentSubject,
             store: runtime.store,
             checkpoints: runtime.checkpoints,
@@ -802,6 +806,7 @@ export function subagentMessageCapability(workspace: Workspace, runtime: Harness
       }
 
       const parentSessionKey = ctxSessionId ?? target.parentSessionId ?? (typeof context.requestId === 'string' ? context.requestId : undefined);
+      const childSessionId = target.childSessionId?.trim() || randomUUID();
       const { runId: newRunId, controller } = jobs.createRun({
         name: resolvedSpec.name,
         displayName: resolvedSpec.displayName,
@@ -809,6 +814,7 @@ export function subagentMessageCapability(workspace: Workspace, runtime: Harness
         parentSessionId: ctxSessionId ?? target.parentSessionId,
         parentCallId,
         parentRunId: target.runId,
+        childSessionId,
         worktreePath: target.worktreePath,
         model: effectiveModelName,
         goal: message,
@@ -846,6 +852,7 @@ export function subagentMessageCapability(workspace: Workspace, runtime: Harness
             modelName: effectiveModelName,
             worktreePath: target.worktreePath,
             resumeSessionId: target.childSessionId,
+            childSessionId,
             parentSubject,
             store: runtime.store,
             checkpoints: runtime.checkpoints,
