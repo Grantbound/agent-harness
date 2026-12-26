@@ -5,3 +5,5 @@ dist/
 .harness/sessions/
 .harness/artifacts/
 .env
+.audit/
+prototypes/
