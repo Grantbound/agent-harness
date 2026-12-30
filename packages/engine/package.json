@@ -25,6 +25,6 @@
     "test": "npm run build && node --test dist/test/*.test.js"
   },
   "dependencies": {
-    "@grantbound/core": "git+https://github.com/Grantbound/grantbound.git#5c3ed5dcd8ed88e3d21c27647259e069cd3e359d"
+    "@grantbound/core": "git+https://github.com/Grantbound/grantbound.git#370ad9b4e4b488768fab5dd8cc64b2bec1b30565"
   }
 }

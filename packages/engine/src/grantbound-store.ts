@@ -295,13 +295,8 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
       handle.exec('PRAGMA auto_vacuum = INCREMENTAL; VACUUM;');
     } catch { /* ignore */ }
   }
-  handle.exec(GRANTBOUND_SQLITE_SCHEMA);
-  handle.exec(APP_SCHEMA);
-  try {
-    handle.exec('create index if not exists harness_sessions_at_idx on harness_sessions(subject, run_id, at);');
-    handle.exec('create index if not exists harness_sessions_run_id_idx on harness_sessions(run_id);');
-  } catch { /* ignore */ }
-  // Idempotently ensure v0.4/v0.5 columns exist on pre-existing DBs synchronously (fresh DBs already have the full schema)
+  // Idempotently ensure v0.4–v0.7 Grantbound Core columns exist on pre-existing DBs
+  // before GRANTBOUND_SQLITE_SCHEMA creates indexes that reference newer columns (e.g. gb_grants_parent).
   if (dbExisted) {
     for (const ddl of [
       'alter table gb_receipts add column on_behalf_of text',
@@ -310,10 +305,12 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
       'alter table gb_receipts add column provenance text',
       'alter table gb_receipts add column operation text',
       'alter table gb_receipts add column resource_refs text',
+      'alter table gb_receipts add column confirmation text',
       'alter table gb_receipts add column reversible_by text',
       'alter table gb_receipts add column reversed_at text',
       'alter table gb_receipts add column seq integer',
       'alter table gb_receipts add column prev_hash text',
+      'alter table gb_receipts add column content_hash text',
       'alter table gb_receipts add column event_hash text',
       'alter table gb_receipts add column signature text',
       'alter table gb_receipts add column scrubbed integer not null default 0',
@@ -324,9 +321,24 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
       'alter table gb_delegation_grants add column from_subject_json text',
       'alter table gb_delegation_grants add column to_subject_json text',
       'alter table gb_delegation_grants add column obligations text',
+      'alter table gb_delegation_grants add column provenance_json text',
+      'alter table gb_policies add column resource_json text',
       'alter table gb_policies add column system integer not null default 0',
       'alter table gb_policies add column valid_during_starts_at text',
       'alter table gb_policies add column valid_during_ends_at text',
+    ]) {
+      try { handle.exec(ddl); } catch { /* table not created yet or column already exists */ }
+    }
+  }
+  handle.exec(GRANTBOUND_SQLITE_SCHEMA);
+  handle.exec(APP_SCHEMA);
+  try {
+    handle.exec('create index if not exists harness_sessions_at_idx on harness_sessions(subject, run_id, at);');
+    handle.exec('create index if not exists harness_sessions_run_id_idx on harness_sessions(run_id);');
+  } catch { /* ignore */ }
+  // Idempotently ensure harness app columns exist on pre-existing DBs synchronously
+  if (dbExisted) {
+    for (const ddl of [
       'alter table harness_session_meta add column provenance text',
       'alter table harness_checkpoints add column snapshot_status text not null default \'stored\'',
       'alter table harness_checkpoints add column previous_bytes integer not null default 0',

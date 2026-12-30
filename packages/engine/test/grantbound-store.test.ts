@@ -164,3 +164,72 @@ test('openGrantboundStore migrates legacy harness_checkpoints and harness_views 
     store.close();
   }
 });
+
+test('openGrantboundStore migrates pre-v0.7 gb_receipts and gb_delegation_grants tables synchronously', async () => {
+  const { openNodeSqlite } = await import('@grantbound/core');
+  const root = join(tmpdir(), `harness-legacy-v07-${randomUUID()}`);
+  await mkdir(join(root, '.harness'), { recursive: true });
+  const dbPath = join(root, '.harness', 'grantbound.db');
+  const legacy = openNodeSqlite(dbPath);
+  legacy.exec(`
+    create table gb_subjects (
+      id text primary key,
+      subject_type text not null,
+      authenticated integer not null default 1,
+      attributes text not null default '{}'
+    );
+    create table gb_delegation_grants (
+      id text primary key,
+      from_subject_id text not null,
+      to_subject_id text not null,
+      capability_id text not null,
+      operations text not null,
+      expires_at text not null,
+      revoked_at text
+    );
+    create table gb_policies (
+      id text primary key,
+      policy_key text not null unique,
+      effect text not null,
+      principal text not null,
+      operation text not null,
+      resource_id text not null,
+      conditions text not null default '[]',
+      obligations text not null default '[]',
+      priority integer not null,
+      active integer not null default 1
+    );
+    create table gb_receipts (
+      id text primary key,
+      request_id text not null,
+      status text not null,
+      actor_id text not null,
+      actor_type text not null,
+      capability_id text not null,
+      input_hash text,
+      decision text not null,
+      result_summary text,
+      created_at text not null
+    );
+  `);
+  legacy.close?.();
+
+  const workspace = new Workspace(root);
+  const store = openGrantboundStore(workspace);
+  try {
+    await store.ready;
+    const rcptCols = (await store.client.query<{ name: string }>('pragma table_info(gb_receipts)')).rows.map(r => r.name);
+    assert.ok(rcptCols.includes('confirmation'), 'gb_receipts must have v0.7 confirmation column');
+    assert.ok(rcptCols.includes('content_hash'), 'gb_receipts must have content_hash column');
+    const delCols = (await store.client.query<{ name: string }>('pragma table_info(gb_delegation_grants)')).rows.map(r => r.name);
+    assert.ok(delCols.includes('parent_grant_id'), 'gb_delegation_grants must have parent_grant_id column');
+    assert.ok(delCols.includes('provenance_json'), 'gb_delegation_grants must have provenance_json column');
+    const polCols = (await store.client.query<{ name: string }>('pragma table_info(gb_policies)')).rows.map(r => r.name);
+    assert.ok(polCols.includes('resource_json'), 'gb_policies must have resource_json column');
+    const quotas = await store.client.query<{ name: string }>("select name from sqlite_master where type = 'table' and name = 'gb_quotas'");
+    assert.equal(quotas.rows.length, 1, 'gb_quotas table must exist after v0.7 migration');
+  } finally {
+    store.close();
+  }
+});
+

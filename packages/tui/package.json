@@ -25,7 +25,7 @@
     "test": "node --import tsx --test test/*.test.ts"
   },
   "dependencies": {
-    "@grantbound/core": "git+https://github.com/Grantbound/grantbound.git#5c3ed5dcd8ed88e3d21c27647259e069cd3e359d",
+    "@grantbound/core": "git+https://github.com/Grantbound/grantbound.git#370ad9b4e4b488768fab5dd8cc64b2bec1b30565",
     "@grantbound/harness-engine": "*",
     "@grantbound/harness-server": "*",
     "ink": "^5.1.0",
